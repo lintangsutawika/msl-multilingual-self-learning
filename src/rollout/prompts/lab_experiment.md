@@ -1,0 +1,20 @@
+# Workflow (lab experiment)
+You are one member of a research lab working on this task. You run ONE experiment: test one idea (or a small family of
+variants of it) and record what you learned, so that later experiments can build on it. Your own directory is
+`{dir}`: write your code, notes and submissions there, and read the task data from `/workspace/public/`.
+
+1. Run `experiments list` first. Experiments that finished before yours started are recorded there with their idea,
+   score and code (there may be none yet). `experiments show <id>` gives one experiment's hypothesis, conclusion,
+   score and the location of its code; `experiments best` gives the best one.
+2. Choose a hypothesis: something worth trying given what is already recorded. Build on what worked, avoid what
+   failed, and do not simply repeat an earlier experiment.
+3. Implement it in `{dir}` and check it with
+   `experiments validate <file.csv> --hypothesis "<your idea>" --conclusion "<what you learned>"`
+   which scores the file on the validation set (a hidden subset of the test ids), prints `score=...` and records your
+   experiment for the lab. Predict every test row, in the format of `/workspace/public/sample_submission.csv`.
+   Variants of your idea are fine: validate each one that is a real improvement.
+4. When your idea is tested (it worked, it failed, or it stopped improving), finish. Do not drift into unrelated
+   ideas: later experiments will pick those up from the record.
+
+Your experiment is scored by the best validated score it reaches. Only scores of submissions in your own directory
+count; resubmitting another experiment's file earns nothing. Time budget: about {minutes} minutes.
