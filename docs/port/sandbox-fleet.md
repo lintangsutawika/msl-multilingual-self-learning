@@ -120,3 +120,20 @@ watchdog (`memory_mb` of the spec), not a cgroup, so over-packing a host slows e
   `/etc/hosts`. The URL rewrite handles that on the client side. A daemon option for `hosts`/`upstream_ports`
   (hpc_sandbox's PodSpec already has both) would let the in-pod URL stay `llm:39317`. That would be a small
   harnessforge change, but it was not needed.
+
+## Smoke test (2026-11-27)
+
+Fleet `sbh-msl-smoke` (2 rt_HC hosts x 2 slots). The client was one 1-GPU rt_HG job: SGLang Qwen3.5-9B, forwarder and
+dispatcher, `DISPATCH_LAB=1 LAB_K=2 LAB_M=2 LAB_EXP_MAX_ITER=25`. Script: `scripts/hpcsb/fleet_smoke.sh`.
+
+- `scripts/hpcsb/fleet_probe.py` passed from the client node to the host on another node: exec, upload/download
+  round trip, dial-back to a unix socket, and `http://llm:39317` rewritten to the route.
+- Lab rounds `playground-series-s3e1` and `tabular-playground-series-aug-2022` (runs/port-sandbox-smoke) ran
+  pods on the host, with 46 s for a cold start and 1.2 s once warm. All 8 sessions `<trial>-p{1,2}e{1,2}` were in
+  the spool (25 calls each). There were 9 validate results, all with verified signatures (`scores_signed`). The
+  store records were in `agent/trajectory.json`, the verifier ran, and result.json was written. Trainer
+  `_lab_eligible`: 13 segments.
+- Host kill (runs/port-sandbox-kill): `qdel -W force` of the host during phase 1. The client lost the connection at
+  once (`SandboxLostError ... WireError: connection closed`). result.json has `SandboxInfraError`,
+  `infra_failure.json` was written, the dispatcher logged `INFRA FAILURE (sandbox lost; excluded)` 8 s after the
+  kill, and the trainer skipped the round (0 segments).
