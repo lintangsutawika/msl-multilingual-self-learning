@@ -40,6 +40,7 @@ async def main() -> int:
     ap.add_argument("--spec", default=os.environ.get("HPCSB_FLEET_SPEC"))
     ap.add_argument("--image", required=True)
     ap.add_argument("--port", type=int, default=39317)
+    ap.add_argument("--diag", default="", help="extra shell command to run in the pod (output in the JSON)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     out: dict = {"ok": False}
@@ -81,6 +82,9 @@ async def main() -> int:
         r = await sb.exec(["/bin/sh", "-c", "chmod 755 /tmp/probe; python3 /tmp/probe/call.py"], timeout_s=120,
                           env=agent_env)
         out["model_path"] = {"exit": r.exit_code, "stdout": r.stdout[-300:], "stderr": r.stderr[-300:]}
+        if a.diag:
+            d = await sb.exec(["/bin/sh", "-c", a.diag], timeout_s=120)
+            out["diag"] = {"exit": d.exit_code, "stdout": d.stdout[-1500:], "stderr": d.stderr[-800:]}
         out["ok"] = bool(out["roundtrip"] and r.exit_code == 0 and "/sessions/probe-p1e1/v1/models" in r.stdout)
     finally:
         await sb.stop()

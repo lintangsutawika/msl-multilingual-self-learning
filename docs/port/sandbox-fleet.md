@@ -96,6 +96,14 @@ watchdog (`memory_mb` of the spec), not a cgroup, so over-packing a host slows e
 
 ## Gotchas
 
+- **umask 022 on the host jobs (required).** ABCI batch jobs default to umask 027, and the daemon then writes each
+  pod's `/etc/resolv.conf` and `/etc/hosts` as 0640. The task's unprivileged `agent` user cannot read them, so
+  every name lookup fails (`curl: (6) Could not resolve host: astral.sh` in harbor's agent install). The specs set
+  `"launcher": {"extra_args": ["-W", "umask=022"]}`. MHO never hit this because its agents run as root. Root
+  inside the pod cannot fix the files, because they are read-only bind mounts.
+- **Reservation capacity.** rt_HC slots in R9920261300 are capped (`njobs_rt_HC`, 606 in total, shared with other
+  users). When the cap is reached, host jobs wait in Q with "Insufficient amount of resource: njobs_rt_HC". Check
+  with `qstat -f -w <job> | grep comment`.
 - **Shared paths only.** The prepared images (`/groups/gai51740/aci18914wh/msl/hpc-sandbox-images/prepared`), the image
   cache, the fleet state dir and the harnessforge checkout must be visible to every node (`/groups`, `$HOME`).
 - **Two venvs.** The hosts run `~/hf-dev/remote-sandboxes/venv` (Python 3.12, platoon 0.6, hpc-sandbox 0.5.1) with
