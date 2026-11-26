@@ -64,6 +64,8 @@ def cmd_record(a):
     signed = f"score={sm[-1][0]} sig={sm[-1][1]}" if sm else None
     # Credit goes to the experiment that RAN the command (its terminal's LAB_EXP), not to the folder the file is in.
     exp = os.environ.get("LAB_EXP") or (Path.cwd().name if Path.cwd().name.startswith("exp_") else sub.parent.name)
+    # The experiment folder the file is in (also from a subfolder such as exp_x/submissions/), else its directory name.
+    fexp = next((q.name for q in [sub.parent, *sub.parent.parents] if q.name.startswith("exp_")), sub.parent.name)
     rid = f"{exp}-{secrets.token_hex(3)}"  # random suffix: ids reveal no order
     d = STORE / rid
     d.mkdir(parents=True, exist_ok=True)
@@ -75,8 +77,8 @@ def cmd_record(a):
         except Exception:
             pass
     rec = {"id": rid, "experiment": exp, "tag": _tag(exp), "phase": phase(), "hypothesis": a.hypothesis, "conclusion": a.conclusion,
-           "score": score, "signed": signed, "submission": sub.name, "file_experiment": sub.parent.name,
-           "own_file": sub.parent.name == exp, "workdir": str(src), "files": sorted(p.name for p in d.iterdir()),
+           "score": score, "signed": signed, "submission": sub.name, "file_experiment": fexp,
+           "own_file": fexp == exp, "workdir": str(src), "files": sorted(p.name for p in d.iterdir()),
            "time": time.strftime("%H:%M:%S")}
     (d / "record.json").write_text(json.dumps(rec, indent=1))
     print(f"recorded {rid}: score {score}" if getattr(a, "output", None) is None else f"(lab: recorded as {rid})")
