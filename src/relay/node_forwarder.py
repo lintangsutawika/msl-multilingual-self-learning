@@ -27,6 +27,13 @@ Env:
     TRIAL_MAX_SECONDS (optional) the agent's wall-clock limit (task timeout x dispatch
                       --agent-timeout-multiplier); the note then also gives the time left, counted from
                       the trial's first model call
+    FWD_MAX_CONNECTIONS (optional) concurrent upstream calls (default 2048). httpx's default pool is 100
+                      connections, and a call waiting for one counts against RELAY_REQUEST_TIMEOUT: with more than
+                      100 model calls in flight (hundreds of trials against a pool) calls queued here, not in SGLang,
+                      and timed out as 502s.
+    UPSTREAM_HEALTH_PATH (optional, local mode) e.g. /health: the forwarder's own /health then also checks the
+                      upstream (cached 5 s) and reports bridge_connected=false while it is down, so the dispatcher
+                      holds new trials (as it does when the Modal relay loses its bridge). Unset: always healthy.
 
 Inference pool (docs/port/inference-pool.md). Default: one local SGLang at VLLM_LOCAL_URL, as before.
     POOL_SPEC       (optional) an MSL pool spec (configs/pool/*.json): calls go to the pool's router
@@ -602,6 +609,32 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
         log(f"dropping response {frame['id']}: ws send failed ({e})")
 
 
+UPSTREAM_HEALTH_PATH = os.environ.get("UPSTREAM_HEALTH_PATH", "")
+_up_health = {"t": 0.0, "ok": True}
+
+
+async def _upstream_ok(client: httpx.AsyncClient) -> bool:
+    if not UPSTREAM_HEALTH_PATH:
+        return True
+    if time.monotonic() - _up_health["t"] > 5:
+        try:
+            r = await client.get(VLLM_LOCAL_URL + UPSTREAM_HEALTH_PATH, timeout=10,
+                                 headers={"authorization": f"Bearer {BACKEND_API_KEY}"} if BACKEND_API_KEY else {})
+            ok = r.status_code == 200
+        except Exception:
+            ok = False
+        if ok != _up_health["ok"]:
+            log(f"upstream {VLLM_LOCAL_URL}{UPSTREAM_HEALTH_PATH} {'back up' if ok else 'DOWN'}")
+        _up_health.update(t=time.monotonic(), ok=ok)
+    return _up_health["ok"]
+
+
+def _client() -> httpx.AsyncClient:
+    n = int(os.environ.get("FWD_MAX_CONNECTIONS", "2048"))
+    return httpx.AsyncClient(timeout=float(os.environ.get("RELAY_REQUEST_TIMEOUT", "600")),
+                             limits=httpx.Limits(max_connections=n, max_keepalive_connections=min(n, 512)))
+
+
 async def serve_local(client: httpx.AsyncClient) -> None:
     """Local mode (hpc-sandbox, no Modal relay): serve the relay's routes over HTTP on a Unix socket
     (LOCAL_SOCKET; hpc-sandbox pods reach it as an upstream, http://llm:<port>) and/or 127.0.0.1:LOCAL_PORT (host
@@ -615,7 +648,8 @@ async def serve_local(client: httpx.AsyncClient) -> None:
     async def route(request: "web.Request") -> "web.Response":
         nonlocal seq
         if request.path == "/health":
-            return web.json_response({"ok": True, "bridge_connected": True, "mode": "local"})
+            up = await _upstream_ok(client)
+            return web.json_response({"ok": True, "bridge_connected": up, "upstream_ok": up, "mode": "local"})
         if RELAY_SECRET and request.headers.get("authorization", "") != f"Bearer {RELAY_SECRET}":
             return web.json_response({"error": {"message": "unauthorized"}}, status=401)
         seq += 1
@@ -650,7 +684,7 @@ async def main() -> None:
             os.makedirs(CAPTURE_DIR, exist_ok=True)
             log(f"capturing chat completions -> {CAPTURE_DIR} (version file: {WEIGHT_VERSION_FILE or 'none'})")
             threading.Thread(target=_retry_loop, daemon=True).start()
-        async with httpx.AsyncClient(timeout=float(os.environ.get("RELAY_REQUEST_TIMEOUT", "600"))) as client:
+        async with _client() as client:
             await serve_local(client)
         return
     headers = {"Authorization": f"Bearer {RELAY_SECRET}"}
@@ -658,7 +692,7 @@ async def main() -> None:
         os.makedirs(CAPTURE_DIR, exist_ok=True)
         log(f"capturing chat completions -> {CAPTURE_DIR} (version file: {WEIGHT_VERSION_FILE or 'none'})")
         threading.Thread(target=_retry_loop, daemon=True).start()
-    async with httpx.AsyncClient(timeout=float(os.environ.get("RELAY_REQUEST_TIMEOUT", "600"))) as client:
+    async with _client() as client:
         while True:
             try:
                 async with websockets.connect(

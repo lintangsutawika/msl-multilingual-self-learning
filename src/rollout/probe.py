@@ -7,6 +7,9 @@
    append a spool record (ids, logprobs, version, validate score) and strip the
    token ids from what the client received?
 
+Without --local (service mode, SERVE_LOCAL=0: no model server on this node) step 1 is skipped and the model id and
+the tool-call check go through the forwarder instead, so the probe checks forwarder -> pool/upstream -> spool.
+
 Prints one JSON summary to stdout; exits non-zero if any check fails.
 """
 
@@ -29,17 +32,31 @@ def chat(base: str, key: str, model: str, messages: list, extra: dict | None = N
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--local", required=True)
-    ap.add_argument("--api-key-file", required=True)
+    ap.add_argument("--local", default="", help="the local SGLang (omit in service mode: no local server)")
+    ap.add_argument("--api-key-file", default="")
     ap.add_argument("--relay", required=True)
     ap.add_argument("--relay-secret", required=True)
     ap.add_argument("--spool", default="", help="spool dir; empty = capture is off, skip spool checks")
     ap.add_argument("--trial", required=True)
     a = ap.parse_args()
-    key = open(a.api_key_file).read().strip()
     out: dict = {"checks": {}}
     ok = True
-
+    base = f"{a.relay.rstrip('/')}/sessions/{a.trial}"
+    if not a.local:
+        models = httpx.get(f"{base}/v1/models", headers={"Authorization": f"Bearer {a.relay_secret}"}, timeout=30).json()
+        model = out["model"] = models["data"][0]["id"]
+        # The tool-call check through the forwarder (recorded under the probe trial; the trainer skips probe-*).
+        tools = [{"type": "function", "function": {
+            "name": "terminal", "description": "Run a shell command.",
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}}]
+        tresp = chat(base, a.relay_secret, model,
+                     [{"role": "user", "content": "Use the terminal tool to run `validate sub.csv`. Do not explain."}],
+                     {"tools": tools, "tool_choice": "auto", "max_tokens": 2048, "temperature": 0.0})
+        tcalls = tresp["choices"][0]["message"].get("tool_calls") or []
+        out["tool_call"] = {"n_tool_calls": len(tcalls), "first": (tcalls[0].get("function") if tcalls else None)}
+        out["checks"]["relay_tool_call_parsed"] = bool(tcalls)
+        return relay_checks(a, out, model, base)
+    key = open(a.api_key_file).read().strip()
     models = httpx.get(f"{a.local}/v1/models", headers={"Authorization": f"Bearer {key}"}, timeout=30).json()
     model = models["data"][0]["id"]
     out["model"] = model
@@ -69,7 +86,10 @@ def main() -> int:
                         "first": (tcalls[0].get("function") if tcalls else None),
                         "content_head": (tmsg.get("content") or "")[:160]}
     out["checks"]["direct_tool_call_parsed"] = bool(tcalls)
+    return relay_checks(a, out, model, f"{a.relay.rstrip('/')}/sessions/{a.trial}")
 
+
+def relay_checks(a, out: dict, model: str, base: str) -> int:
     # 2. Through the relay with a session path; history contains a validate round.
     spool_file = os.path.join(a.spool or ".", f"{a.trial}.jsonl")
     before = sum(1 for _ in open(spool_file)) if os.path.exists(spool_file) else 0
@@ -82,7 +102,6 @@ def main() -> int:
         {"role": "tool", "tool_call_id": "call_1", "content": "score=0.8731"},
         {"role": "user", "content": "Summarize the result in one sentence."},
     ]
-    base = f"{a.relay.rstrip('/')}/sessions/{a.trial}"
     try:
         rresp = chat(base, a.relay_secret, model, history)
     except Exception as e:

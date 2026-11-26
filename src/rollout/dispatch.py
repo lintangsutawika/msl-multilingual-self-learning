@@ -18,6 +18,16 @@ while the trainer kept stepping on the few long trials still alive) pauses new t
 task_queue/ the trainer writes, and honor dispatch_ctl.json (pause / max in flight).
 
     python src/rollout/dispatch.py --run-dir <MSL_STORE>/rollout --tasks aerial-cactus-identification
+
+Stopping: SIGTERM (scripts/rollout.sh's cleanup, qdel) starts no new trials, passes SIGTERM to every running trial
+(`timeout` relays it to harbor, which stops the trial's sandbox) and exits once they are gone or after
+DISPATCH_STOP_GRACE seconds (default 60). A file <run-dir>/STOP drains instead: no new trials, the running ones finish.
+
+Env (service port, docs/port/README.md): MSL_VENV (python env whose bin/harbor runs the trials; default <repo>/.venv),
+DISPATCH_HARBOR (the harbor executable itself, e.g. a fake one for load tests), MSL_DOTENV (the .env with the verifier
+keys; default <repo>/.env), DISPATCH_LAUNCH_BATCH (at most this many launches per tick, 0 = no limit: a burst of
+hundreds of harbor starts at once is CPU-bound on the client node), DISPATCH_TICK (seconds per loop, default 15),
+DISPATCH_STATUS_SECS (a status line every this many seconds, default 300).
 """
 import argparse
 import json
@@ -32,6 +42,9 @@ from datetime import datetime
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+VENV = Path(os.environ.get("MSL_VENV") or REPO / ".venv")
+HARBOR = os.environ.get("DISPATCH_HARBOR") or str(VENV / "bin" / "harbor")
+DOTENV = Path(os.environ.get("MSL_DOTENV") or REPO / ".env")
 
 
 def read_env(path: Path) -> dict:
@@ -119,12 +132,12 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
         env.setdefault("HPCSB_MAX_STARTING", "8")
     # Task verifiers need KAGGLE_USERNAME/KAGGLE_KEY and SAIL_API_KEY; take them from the
     # repo .env (never printed). Values already in the environment win.
-    for k, v in read_env(REPO / ".env").items():
+    for k, v in read_env(DOTENV).items():
         env.setdefault(k, v)
     env["SAIL_API_KEY"] = env.get("SAIL_API_KEY") or env.get("SAIL_KEY", "")
     env["PYTHONPATH"] = f"{REPO}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(REPO)  # -a src.rollout...
     cmd = [
-        str(REPO / ".venv" / "bin" / "harbor"), "run",
+        HARBOR, "run",
         "-p", str(REPO / a.tasks_dir / task),
         "-a", ("src.rollout.openhands_agent:LabOpenHandsSDK" if LAB else a.agent), "-m", f"litellm_proxy/{a.model}",
         *([x for k in ("LAB_K", "LAB_M", "LAB_EXP_MAX_ITER", "LAB_EXP_MAX_SECONDS") if os.environ.get(k)
@@ -198,7 +211,7 @@ def main() -> int:
     logs = run_dir / "dispatch_logs"
     a.jobs_dir.mkdir(parents=True, exist_ok=True)
     logs.mkdir(parents=True, exist_ok=True)
-    if not HPCSB and not (read_env(REPO / ".env").get("SAIL_KEY") or os.environ.get("SAIL_API_KEY")):
+    if not HPCSB and not (read_env(DOTENV).get("SAIL_KEY") or os.environ.get("SAIL_API_KEY")):
         log("no SAIL key (SAIL_KEY in .env or SAIL_API_KEY)")
         return 1
 
@@ -241,6 +254,21 @@ def main() -> int:
     pending = trials()
     if a.seed is not None:
         random.seed(a.seed)
+    spool_dir = Path(ep.get("SPOOL_DIR") or run_dir / "spool")
+    stop_file = run_dir / "STOP"
+    grace = float(os.environ.get("DISPATCH_STOP_GRACE", "60"))
+    batch = int(os.environ.get("DISPATCH_LAUNCH_BATCH", "0") or 0)
+    tick = float(os.environ.get("DISPATCH_TICK", "15"))
+    status_secs = float(os.environ.get("DISPATCH_STATUS_SECS", "300"))
+    stopping = {"sig": False}
+
+    def on_term(signum, frame):
+        stopping["sig"] = True
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    n_started = n_done = 0
+    last_status = time.time()
+    draining = False
     running: dict[str, subprocess.Popen] = {}
     early_stopped: set[str] = set()
     started: dict[str, float] = {}
@@ -248,6 +276,26 @@ def main() -> int:
     paused = False
     fast_fails, hold_until = 0, 0.0
     while not exhausted or running:
+        if stopping["sig"]:
+            log(f"SIGTERM: stopping {len(running)} running trial(s) (grace {grace:.0f}s)")
+            for p in running.values():
+                if p.poll() is None:
+                    p.send_signal(signal.SIGTERM)
+            deadline = time.time() + grace
+            while time.time() < deadline and any(p.poll() is None for p in running.values()):
+                time.sleep(1)
+            left = [t for t, p in running.items() if p.poll() is None]
+            for t in left:
+                running[t].kill()
+            log(f"stopped; {len(left)} trial(s) killed after the grace period")
+            return 143
+        if not exhausted and stop_file.exists():
+            exhausted = draining = True
+            log(f"{stop_file} found: draining, no new trials; waiting for {len(running)} running")
+        if time.time() - last_status >= status_secs:
+            last_status = time.time()
+            log(f"status: running {len(running)}/{a.max_concurrent}, started {n_started}, done {n_done}"
+                f"{', draining' if draining else ''}{', paused' if paused else ''}{', held' if time.time() < hold_until else ''}")
         if not exhausted and len(running) < a.max_concurrent:
             up = relay_ok(ep)
             if up == paused:
@@ -255,18 +303,23 @@ def main() -> int:
                 log("relay down (no /health or no bridge); pausing new trials" if paused else "relay back; resuming")
         # After a run of launch failures, start one probe trial per pause instead of filling every slot.
         held = time.time() < hold_until
+        launched = 0
         while not paused and not held and not exhausted and len(running) < a.max_concurrent:
+            if batch and launched >= batch:
+                break
             nxt = next(pending, None)
             if nxt is None:
                 exhausted = True
                 break
             running[nxt[1]] = launch(*nxt, ep, a, logs)
             started[nxt[1]] = time.time()
+            launched += 1
+            n_started += 1
             if a.fast_fail_run and fast_fails >= a.fast_fail_run:
                 break
         for trial, p in list(running.items()):
             if (a.stop_after_validates > 0 and trial not in early_stopped and p.poll() is None
-                    and fresh_validates(Path(a.run_dir) / "spool" / f"{trial}.jsonl") >= a.stop_after_validates):
+                    and fresh_validates(spool_dir / f"{trial}.jsonl") >= a.stop_after_validates):
                 p.send_signal(signal.SIGTERM)  # `timeout` relays it to harbor, which stops the sandbox
                 early_stopped.add(trial)
                 log(f"early stop {trial}: {a.stop_after_validates} validate results recorded")
@@ -274,6 +327,7 @@ def main() -> int:
                 secs = time.time() - started.pop(trial)
                 log(f"done {trial} exit={p.returncode} after {secs:.0f}s")
                 del running[trial]
+                n_done += 1
                 if trial in early_stopped:
                     early_stopped.discard(trial)
                     continue  # stopped on purpose, not a launch failure
@@ -287,8 +341,11 @@ def main() -> int:
                     if fast_fails >= a.fast_fail_run > 0:
                         log("launch failures cleared; resuming")
                     fast_fails = 0
-        time.sleep(15)
-    log("all trials finished")
+        # Sleep in small steps so a SIGTERM is handled within a second.
+        t_end = time.time() + tick
+        while time.time() < t_end and not stopping["sig"]:
+            time.sleep(min(1.0, tick))
+    log("drained: all running trials finished" if draining else "all trials finished")
     return 0
 
 
