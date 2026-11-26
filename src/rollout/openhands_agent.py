@@ -91,7 +91,7 @@ class LabOpenHandsSDK(CondensingOpenHandsSDK):
             await environment.upload_file(source_path=here / "prompts" / name, target_path=f"/installed-agent/{name}")
         await environment.upload_file(source_path=here / "experiments_cli.py", target_path="/usr/local/bin/experiments")
         await environment.upload_file(source_path=here / "lab_validate_wrapper.sh", target_path="/tmp/msl-validate-wrapper")
-        await environment.exec(command="chmod 755 /installed-agent/run_agent.py /usr/local/bin/experiments && "
+        await environment.exec(command="chmod 755 /installed-agent/run_agent.py /usr/local/bin/experiments && chmod 644 /installed-agent/*.md && "
                                "mkdir -p /var/lib/msl-lab/store && chmod 1777 /var/lib/msl-lab /var/lib/msl-lab/store && "
                                "if [ -x /usr/local/bin/validate ] && [ ! -e /usr/local/bin/validate.orig ]; then "
                                "mv /usr/local/bin/validate /usr/local/bin/validate.orig && "

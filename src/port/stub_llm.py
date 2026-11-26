@@ -14,6 +14,8 @@ deterministic (one per whitespace word), so a later prompt extends an earlier on
 
 /health, /v1/models, /v1/chat/completions (stream=true is answered as one SSE chunk), /stats (counts, in-flight).
 """
+import os
+from pathlib import Path
 import argparse
 import asyncio
 import json
@@ -122,6 +124,11 @@ def make_app(a) -> web.Application:
             if delay > 0:
                 await asyncio.sleep(delay)
             messages = body.get("messages") or []
+            if os.environ.get("STUB_DUMP_DIR") and len(messages) <= 2:  # first call of a session: keep the prompt
+                first = next((m for m in messages if m.get("role") == "user"), None)
+                if first is not None:
+                    Path(os.environ["STUB_DUMP_DIR"]).mkdir(parents=True, exist_ok=True)
+                    (Path(os.environ["STUB_DUMP_DIR"]) / f"{time.time():.6f}.txt").write_text(text_of(first.get("content")))
             tools = body.get("tools") or []
             content, calls = script(messages, tools) if tools else ("Hi there, friend.", [])
             prompt = "\n".join(f"{m.get('role')}: {text_of(m.get('content'))}" for m in messages)
