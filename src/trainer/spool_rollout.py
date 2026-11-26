@@ -313,6 +313,20 @@ def _hit_limit(trial: str) -> bool:
     return False
 
 
+_INFRA_LOGGED: set[str] = set()
+
+
+def _infra_failed(trial: str) -> bool:
+    """True if the trial's sandbox was lost (src/sandbox/hpc_sandbox_env.py writes <trial dir>/infra_failure.json, e.g.
+    when its sandbox-host job died): an infrastructure failure, never scored or trained on."""
+    if any(TRIALS_DIR.glob(f"{trial}/*/infra_failure.json")) or any(TRIALS_DIR.glob(f"{trial}/infra_failure.json")):
+        if trial not in _INFRA_LOGGED:
+            _INFRA_LOGGED.add(trial)
+            _log(f"skip {trial}: infrastructure failure (sandbox lost)")
+        return True
+    return False
+
+
 def _valid(grade: dict) -> bool:
     return bool(grade.get("valid_submission")) and _to_score(grade.get("score")) is not None
 
@@ -559,7 +573,7 @@ def _eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float]]:
     meta: list[tuple] = []   # per emitted segment: ((task, kind), episode close ts, features)
     for f in sorted(SPOOL_DIR.glob("*.jsonl")):
         trial = f.stem
-        if not _wanted(trial):
+        if not _wanted(trial) or _infra_failed(trial):
             continue
         direction = directions.get(_competition(trial))
         if direction is None:
@@ -740,6 +754,8 @@ def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float
     for base, sessions in groups.items():
         if not any(TRIALS_DIR.glob(f"{base}/*/result.json")):
             continue  # the round is still running
+        if _infra_failed(base):
+            continue  # its sandbox was lost: not a score
         direction = directions.get(_competition(base))
         if direction is None:
             continue
