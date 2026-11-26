@@ -118,4 +118,25 @@ MEASURED
 
 ## Integration with port/pool and port/sandbox (open items)
 
-INTEGRATION
+Joint end-to-end smoke (2026-11-27, `NAME=lab-port-smoke`, all four services together, launched with
+`scripts/port/launch_lab.sh start` from the login node):
+
+- Specs: pool `configs/pool/msl-pool-1node-smoke.json` (1 x rt_HF, PBS launcher; `msl-pool-smoke.json` uses the
+  local launcher and is refused outside a job), fleet `configs/sandboxhost/msl-fleet-joint-smoke.json` (2 rt_HC hosts
+  x 3 slots), `ROUNDS_IN_FLIGHT=6 LAB_K=2 LAB_M=2 LAB_EXP_MAX_ITER=30 LAB_EXP_MAX_SECONDS=900`, trainer
+  `ROLLOUT_BATCH_SIZE=GLOBAL_BATCH_SIZE=8 NUM_ROLLOUT=3 SAVE_INTERVAL=1 KEEP_CKPT=1`, `WANDB_MODE=disabled`.
+- Times: fleet hosts ready ~1 min; pool job queued 5.5 min (rt_HF full), then serving 3.7 min after it started;
+  client probe ok 37 s after start; first sandbox on a fleet host in 41-55 s; lab rounds 408-1565 s; trainer step
+  (train) 18-37 s + HF export ~40 s; watcher swap 24-42 s (8/8 engines, staggered); publish -> pool at new version
+  ~70-100 s.
+- Data: 1047 captured calls by v3, all with prompt/response ids + aligned logprobs, `weight_version_source: engine`
+  over all 8 engines; versions 0/1/2/3 = 763/209/239/276. Calls started after a swap completed: all at the new
+  version; a few started during a swap already carry it (first stagger phase). Floor never above a record's version;
+  no session's version went down. Trainer rollouts used weights of steps [0], [0, 1], [0, 1, 2].
+- Stop: `launch_lab.sh stop --services` -> client SIGTERM stopped 6 running trials in 5 s (0 killed), pool stopped,
+  fleet stopped (14 pods started, 14 stopped, 0 lease expiries); no jobs left.
+
+Open: lab store records are attributed by location (cwd or the submission's directory), not by the experiment that
+ran the command, so a phase-2 experiment validating a phase-1 directory's file creates a record tagged `p1e<k>`
+(seen in the smoke); and a phase-2 session's forwarder-observed score of a copied phase-1 file counts toward its R
+(only store records drop phase-2 scores equal to phase-1 ones).
