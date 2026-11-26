@@ -36,12 +36,12 @@ export PATH="/opt/pbs/bin:${PATH}"
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$REPO"
 S="${MSL_STORE:-/groups/gai51740/aci18914wh/msl/runs}"
-T="${TASKS:-/groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-nokaggle/tasks}"
-D="${DIRECTIONS:-/groups/gai51740/aci18914wh/msl/base/metric_directions_run14.json}"
+T="${TASKS:-/groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle/tasks}"
+D="${DIRECTIONS:-/groups/gai51740/aci18914wh/msl/base/metric_directions_dojo_v2.json}"
 NAME="${NAME:-lab-port}"                 # -> runs rollout-$NAME (client) and trainer-$NAME
 ROLLOUT_RUN="rollout-${NAME}"; TRAINER_RUN="trainer-${NAME}"
 STATE="${S}/${ROLLOUT_RUN}/port-launch.env"   # job ids + specs of this launch (for status/stop)
-EXCLUDE="${EXCLUDE:-covid19-global-forecasting-week-2,covid19-global-forecasting-week-3,covid19-global-forecasting-week-4,demand-forecasting-kernels-only,rossmann-store-sales,walmart-recruiting-store-sales-forecasting,bike-sharing-demand}"
+EXCLUDE="${EXCLUDE:-covid19-global-forecasting-week-2,covid19-global-forecasting-week-3,covid19-global-forecasting-week-4,demand-forecasting-kernels-only,rossmann-store-sales,walmart-recruiting-store-sales-forecasting,bike-sharing-demand,loan-default-prediction,novozymes-enzyme-stability-prediction}"
 QUEUE="${QUEUE:-R9920261300}"; PROJECT="${PROJECT:-gai51740}"; WALLTIME="${WALLTIME:-72:00:00}"
 log() { echo "[launch_lab $(date +%H:%M:%S)] $*"; }
 
@@ -64,6 +64,11 @@ pool_ctl() {
 start() {
   : "${POOL_SPEC:?set POOL_SPEC=<pool.json> (scripts/port/pool.sh)}"
   [ -f "$POOL_SPEC" ] || { log "POOL_SPEC $POOL_SPEC not found"; exit 1; }
+  # A "local" launcher starts the engines where the controller runs: only inside a GPU job (smoke_pool.sh), never
+  # from the login node, which is where this launcher usually runs. Use a PBS spec (msl-pool.json, msl-pool-1node-smoke.json).
+  if [ -z "${PBS_JOBID:-}" ] && python3 -c 'import json,sys; sys.exit(0 if (json.load(open(sys.argv[1]))["spec"].get("launcher") or {}).get("kind") == "local" else 1)' "$POOL_SPEC"; then
+    log "POOL_SPEC $POOL_SPEC uses the local launcher (engines on this node); outside a job use a PBS pool spec"; exit 1
+  fi
   if [ -f "$STATE" ]; then
     # shellcheck disable=SC1090
     . "$STATE"

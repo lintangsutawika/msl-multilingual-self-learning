@@ -1,0 +1,28 @@
+{
+ "_comment": "Joint end-to-end smoke (pool + fleet + client + trainer, scripts/port/launch_lab.sh): 2 hosts x 3 slots = 6 lab rounds in flight (LAB_K=LAB_M=2). Otherwise as msl-fleet-smoke.json.",
+ "fleet_id": "sbh-msl-joint",
+ "state_root": "~/hf-dev/sandboxhosts/state",
+ "hosts": 2,
+ "slots_per_host": 3,
+ "lease_s": 900,
+ "python": "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python",
+ "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-dppo/src",
+ "provider_options": {
+  "image_cache": "/groups/gai51740/aci18914wh/msl/hpc-sandbox-images/cache",
+  "max_starting": 8,
+  "fakeroot": true,
+  "allow_network_none": true
+ },
+ "launcher": {
+  "kind": "pbs",
+  "queue": "R9920261300",
+  "account": "gai51740",
+  "resource_type": "rt_HC",
+  "walltime": "06:00:00",
+  "name_prefix": "mslsbh",
+  "extra_args": [
+   "-W",
+   "umask=022"
+  ]
+ }
+}
