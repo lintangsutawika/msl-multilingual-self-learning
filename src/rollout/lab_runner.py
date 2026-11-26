@@ -27,26 +27,48 @@ from openhands.tools.terminal import TerminalTool
 
 LAB_DIR = Path("/var/lib/msl-lab")
 
-# The lab-mode instructions live in src/rollout/prompts/lab_experiment.md (uploaded next to this runner). They replace
-# the task instruction's "# Workflow" section, which is written for a single agent that iterates in one long context.
-PROMPT_FILE = Path(os.environ.get("LAB_PROMPT_FILE") or "/installed-agent/lab_experiment.md")
-if not PROMPT_FILE.is_file():
-    PROMPT_FILE = Path(__file__).resolve().parent / "prompts" / "lab_experiment.md"
+# The lab prompt is a template, src/rollout/prompts/lab_template.md, with one slot per section of the task's
+# instruction.md: {task}, {metric_direction}, {workflow}, {rules}, plus {other} for any further sections. Every slot is
+# filled from the task's own section, except {workflow}, which is src/rollout/prompts/lab_workflow.md (its own
+# placeholders: {dir}, {minutes}, {direction}); the task's single-agent Workflow is not used. Both files are uploaded
+# next to this runner (LabOpenHandsSDK.install); LAB_PROMPT_DIR overrides where they are read from. LAB_WORKFLOW picks
+# the {workflow} file: lab_workflow.md (default) or original_workflow.md (the dataset's single-agent Workflow, verbatim).
+def _prompt_dir() -> Path:
+    for d in (os.environ.get("LAB_PROMPT_DIR"), "/installed-agent", str(Path(__file__).resolve().parent / "prompts")):
+        if d and (Path(d) / "lab_template.md").is_file():
+            return Path(d)
+    raise FileNotFoundError("lab_template.md not found (LAB_PROMPT_DIR, /installed-agent, prompts/)")
+
+
+def _sections(instruction: str) -> dict[str, str]:
+    """instruction.md split at its top-level `# ` headings: {heading in lower case: section text incl. heading}."""
+    out: dict[str, str] = {}
+    for m in re.finditer(r"(?ms)^# (.+?)\s*$.*?(?=^# |\Z)", instruction):
+        out[m.group(1).strip().lower()] = m.group(0).strip()
+    return out
 
 
 def lab_prompt(instruction: str, d: Path) -> str:
-    """The task instruction for one experiment: its Workflow section replaced by the lab workflow, the single-agent
-    "keep iterating" rule dropped, the time budget set to this experiment's cap, the metric direction filled in, the final-submission path made the
-    experiment's own. Identical for every phase (only the record's contents differ)."""
+    """One experiment's prompt: lab_template.md filled from the task's instruction sections and lab_workflow.md.
+    Identical for every phase (only the record's contents differ)."""
+    pd = _prompt_dir()
     minutes = max(1, round(float(os.environ.get("LAB_EXP_MAX_SECONDS", "5400")) / 60))
     direction = "lower" if os.environ.get("LAB_LOWER_IS_BETTER") == "1" else "higher"
-    lab = (PROMPT_FILE.read_text().replace("{dir}", str(d)).replace("{minutes}", str(minutes))
-           .replace("{direction}", direction).strip())
-    text = instruction
-    m = re.search(r"(?ms)^# Workflow\b.*?(?=^# |\Z)", text)
-    text = text[:m.start()] + lab + "\n\n" + text[m.end():] if m else text.rstrip() + "\n\n" + lab + "\n"
-    text = re.sub(r"(?ms)^- Keep iterating until.*?(?=^- |^# |\Z)", "", text)
-    text = re.sub(r"\b\d+ hours? in total", f"about {minutes} minutes for this experiment", text)
+    wf = os.environ.get("LAB_WORKFLOW") or "lab_workflow.md"  # or original_workflow.md (the task's own)
+    workflow = ((pd / wf).read_text().replace("{dir}", str(d)).replace("{minutes}", str(minutes))
+                .replace("{direction}", direction).strip())
+    sec = _sections(instruction)
+    rules = sec.pop("rules", "")
+    rules = re.sub(r"(?ms)^- Keep iterating until.*?(?=^- |\Z)", "", rules)  # single-agent rule; experiments finish
+    rules = re.sub(r"\b\d+ hours? in total", f"about {minutes} minutes for this experiment", rules).strip()
+    slots = {"{task}": sec.pop("task", ""), "{metric_direction}": sec.pop("metric direction", ""),
+             "{workflow}": workflow, "{rules}": rules}
+    sec.pop("workflow", None)
+    slots["{other}"] = "\n\n".join(sec.values())  # sections the template does not name, kept in their order
+    text = (pd / "lab_template.md").read_text()
+    for k, v in slots.items():
+        text = text.replace(k, v)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip() + "\n"
     return text.replace("/workspace/predictions.csv", f"{d}/predictions.csv")
 
 
