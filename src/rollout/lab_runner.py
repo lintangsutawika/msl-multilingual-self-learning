@@ -27,20 +27,49 @@ from openhands.tools.terminal import TerminalTool
 
 LAB_DIR = Path("/var/lib/msl-lab")
 
-PROTOCOL = """
+# The lab prompt is a template, src/rollout/prompts/lab_template.md, with one slot per section of the task's
+# instruction.md: {task}, {metric_direction}, {workflow}, {rules}, plus {other} for any further sections. Every slot is
+# filled from the task's own section, except {workflow}, which is src/rollout/prompts/lab_workflow.md (its own
+# placeholders: {dir}, {minutes}, {direction}); the task's single-agent Workflow is not used. Both files are uploaded
+# next to this runner (LabOpenHandsSDK.install); LAB_PROMPT_DIR overrides where they are read from. LAB_WORKFLOW picks
+# the {workflow} file: lab_workflow.md (default) or original_workflow.md (the dataset's single-agent Workflow, verbatim).
+def _prompt_dir() -> Path:
+    for d in (os.environ.get("LAB_PROMPT_DIR"), "/installed-agent", str(Path(__file__).resolve().parent / "prompts")):
+        if d and (Path(d) / "lab_template.md").is_file():
+            return Path(d)
+    raise FileNotFoundError("lab_template.md not found (LAB_PROMPT_DIR, /installed-agent, prompts/)")
 
-# Lab protocol (read this)
-You are running ONE experiment on this task, as one member of a research lab. Work only inside your own directory
-`{d}` (write your code, notes and submissions there; read the task data from where the task says).
-- `experiments validate <file.csv> --hypothesis "<what you tried and why>" --conclusion "<what you learned>"`
-  validates the submission and records your experiment for the lab. Your experiment is scored by the best validated
-  score it reaches. Run it at least once, and again whenever you improve.
-- Then finish.{prior}"""
 
-PRIOR = """
-- Experiments that finished before yours started are in the lab's record (there may be none yet). Run
-  `experiments list` (all of them, best first), `experiments show <id>` (hypothesis, conclusion, score, code location)
-  and `experiments best`. Use them: avoid repeating what failed, build on what worked, and aim to beat their scores."""
+def _sections(instruction: str) -> dict[str, str]:
+    """instruction.md split at its top-level `# ` headings: {heading in lower case: section text incl. heading}."""
+    out: dict[str, str] = {}
+    for m in re.finditer(r"(?ms)^# (.+?)\s*$.*?(?=^# |\Z)", instruction):
+        out[m.group(1).strip().lower()] = m.group(0).strip()
+    return out
+
+
+def lab_prompt(instruction: str, d: Path) -> str:
+    """One experiment's prompt: lab_template.md filled from the task's instruction sections and lab_workflow.md.
+    Identical for every phase (only the record's contents differ)."""
+    pd = _prompt_dir()
+    minutes = max(1, round(float(os.environ.get("LAB_EXP_MAX_SECONDS", "5400")) / 60))
+    direction = "lower" if os.environ.get("LAB_LOWER_IS_BETTER") == "1" else "higher"
+    wf = os.environ.get("LAB_WORKFLOW") or "lab_workflow.md"  # or original_workflow.md (the task's own)
+    workflow = ((pd / wf).read_text().replace("{dir}", str(d)).replace("{minutes}", str(minutes))
+                .replace("{direction}", direction).strip())
+    sec = _sections(instruction)
+    rules = sec.pop("rules", "")
+    rules = re.sub(r"(?ms)^- Keep iterating until.*?(?=^- |\Z)", "", rules)  # single-agent rule; experiments finish
+    rules = re.sub(r"\b\d+ hours? in total", f"about {minutes} minutes for this experiment", rules).strip()
+    slots = {"{task}": sec.pop("task", ""), "{metric_direction}": sec.pop("metric direction", ""),
+             "{workflow}": workflow, "{rules}": rules}
+    sec.pop("workflow", None)
+    slots["{other}"] = "\n\n".join(sec.values())  # sections the template does not name, kept in their order
+    text = (pd / "lab_template.md").read_text()
+    for k, v in slots.items():
+        text = text.replace(k, v)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip() + "\n"
+    return text.replace("/workspace/predictions.csv", f"{d}/predictions.csv")
 
 
 def make_agent(model, api_key, base_url, exp=None):
@@ -72,11 +101,6 @@ def cap_terminal():
                 action = action.model_copy(update={"timeout": cap})
             return run(self, action, conversation)
         TerminalExecutor.__call__ = capped
-
-
-def personalize(instruction: str, d: Path) -> str:
-    # The task's single final-submission path becomes this experiment's own; shared data paths stay.
-    return instruction.replace("/workspace/predictions.csv", f"{d}/predictions.csv")
 
 
 def run_experiment(tag, d, prompt, model, api_key, root, trial, logs_dir, results):
@@ -127,7 +151,7 @@ def phase(n, count, instruction, model, api_key, root, trial, logs_dir, results,
         tag, d = f"p{n}e{k}", Path(f"/workspace/exp_{code}")
         tags[d.name] = tag
         (LAB_DIR / "tags.json").write_text(json.dumps(tags))
-        prompt = personalize(instruction, d) + PROTOCOL.format(d=d, prior=PRIOR)
+        prompt = lab_prompt(instruction, d)
         t = threading.Thread(target=run_experiment, args=(tag, d, prompt, model, api_key, root, trial, logs_dir, results))
         t.start()
         threads.append(t)
