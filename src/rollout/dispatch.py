@@ -276,7 +276,9 @@ def main() -> int:
                 log(f"early stop {trial}: {a.stop_after_validates} validate results recorded")
             if p.poll() is not None:
                 secs = time.time() - started.pop(trial)
-                log(f"done {trial} exit={p.returncode} after {secs:.0f}s")
+                infra = any((a.jobs_dir / trial).glob("*/infra_failure.json"))  # hpc_sandbox_env: sandbox lost
+                log(f"done {trial} exit={p.returncode} after {secs:.0f}s" + (" INFRA FAILURE (sandbox lost; excluded)"
+                                                                            if infra else ""))
                 del running[trial]
                 if trial in early_stopped:
                     early_stopped.discard(trial)
