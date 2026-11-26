@@ -1,0 +1,151 @@
+"""MSL lab runner: one task, many experiments, each a fresh-context OpenHands conversation (a sub-agent).
+
+Installed in place of harbor's run_agent.py by src.rollout.openhands_agent:LabOpenHandsSDK. Same CLI as harbor's
+runner (--instruction, --logs-dir, --trajectory-path). Phase 1 runs LAB_K experiments in parallel threads, each in its
+own directory /workspace/exp_p1_<k> and on its own model session <trial>-p1e<k> (so the forwarder captures each
+experiment separately). Phase 2 then runs LAB_M experiments (/workspace/exp_p2_<k>, sessions <trial>-p2e<k>) that can
+read phase 1 through the `experiments` command. Every conversation starts from a fresh context: the task instruction
+plus the lab protocol; earlier experiments are only reachable through `experiments`.
+
+Env: LLM_MODEL, LLM_API_KEY, LLM_BASE_URL (.../sessions/<trial>/v1), LLM_TIMEOUT, LLM_TEMPERATURE, LAB_K (4), LAB_M (4),
+LAB_EXP_MAX_ITER (100), LAB_EXP_MAX_SECONDS (5400), CONDENSER_MAX_EVENTS, CONDENSER_KEEP_FIRST, TERMINAL_MAX_TIMEOUT.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+
+from openhands.sdk import LLM, Agent, AgentContext, Conversation, Tool
+from openhands.tools.file_editor import FileEditorTool
+from openhands.tools.task_tracker import TaskTrackerTool
+from openhands.tools.terminal import TerminalTool
+
+LAB_DIR = Path("/var/lib/msl-lab")
+
+PROTOCOL = """
+
+# Lab protocol (read this)
+You are running ONE experiment on this task, as one member of a research lab. Work only inside your own directory
+`{d}` (write your code, notes and submissions there; read the task data from where the task says).
+- `experiments validate <file.csv> --hypothesis "<what you tried and why>" --conclusion "<what you learned>"`
+  validates the submission and records your experiment for the lab. Your experiment is scored by the best validated
+  score it reaches. Run it at least once, and again whenever you improve.
+- Then finish.{prior}"""
+
+PRIOR = """
+- Earlier experiments on this task are available. Run `experiments list` (all experiments, best first),
+  `experiments show <id>` (hypothesis, conclusion, score, code location) and `experiments best`. Use them: avoid repeating
+  what failed, build on what worked, and aim to beat their scores."""
+
+
+def make_agent(model, api_key, base_url):
+    kw = {"model": model, "api_key": api_key, "base_url": base_url, "timeout": float(os.environ.get("LLM_TIMEOUT", "60"))}
+    if os.environ.get("LLM_TEMPERATURE"):
+        kw["temperature"] = float(os.environ["LLM_TEMPERATURE"])
+    llm = LLM(**kw)
+    agent_kwargs = {"llm": llm, "tools": [Tool(name=TerminalTool.name), Tool(name=FileEditorTool.name),
+                                          Tool(name=TaskTrackerTool.name)],
+                    "agent_context": AgentContext(skills=[])}
+    if os.environ.get("CONDENSER_MAX_EVENTS"):
+        from openhands.sdk.context.condenser import LLMSummarizingCondenser
+        agent_kwargs["condenser"] = LLMSummarizingCondenser(
+            llm=llm.model_copy(update={"usage_id": "condenser"}), max_size=int(os.environ["CONDENSER_MAX_EVENTS"]),
+            keep_first=int(os.environ.get("CONDENSER_KEEP_FIRST", "4")))
+    return Agent(**agent_kwargs)
+
+
+def cap_terminal():
+    if os.environ.get("TERMINAL_MAX_TIMEOUT"):
+        from openhands.tools.terminal.impl import TerminalExecutor
+        cap, run = float(os.environ["TERMINAL_MAX_TIMEOUT"]), TerminalExecutor.__call__
+
+        def capped(self, action, conversation=None):
+            if action.timeout is not None and action.timeout > cap:
+                action = action.model_copy(update={"timeout": cap})
+            return run(self, action, conversation)
+        TerminalExecutor.__call__ = capped
+
+
+def personalize(instruction: str, d: Path) -> str:
+    # The task's single final-submission path becomes this experiment's own; shared data paths stay.
+    return instruction.replace("/workspace/predictions.csv", f"{d}/predictions.csv")
+
+
+def run_experiment(tag, d, prompt, model, api_key, root, trial, logs_dir, results):
+    d.mkdir(parents=True, exist_ok=True)
+    log = logs_dir / tag
+    log.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    status = "ok"
+    try:
+        agent = make_agent(model, api_key, f"{root}{trial}-{tag}/v1")
+        conv = Conversation(agent=agent, workspace=str(d),
+                            max_iteration_per_run=int(os.environ.get("LAB_EXP_MAX_ITER", "100")))
+        timer = threading.Timer(float(os.environ.get("LAB_EXP_MAX_SECONDS", "5400")), conv.pause)
+        timer.daemon = True
+        timer.start()
+        conv.send_message(prompt)
+        conv.run()
+        timer.cancel()
+        with open(log / "events.jsonl", "w") as fh:
+            for ev in conv.state.events:
+                try:
+                    fh.write(json.dumps({"type": type(ev).__name__, "text": str(ev)[:20000]}) + "\n")
+                except Exception:
+                    pass
+    except Exception as e:  # one experiment failing must not stop the others
+        status = f"error: {type(e).__name__}: {e}"[:500]
+    results[tag] = {"dir": str(d), "seconds": round(time.time() - t0), "status": status}
+    print(f"[lab] {tag} done in {results[tag]['seconds']}s ({status})", flush=True)
+
+
+def phase(n, count, instruction, model, api_key, root, trial, logs_dir, results):
+    (LAB_DIR / "phase").write_text(str(n))
+    threads = []
+    for k in range(1, count + 1):
+        tag, d = f"p{n}e{k}", Path(f"/workspace/exp_p{n}_{k}")
+        prompt = personalize(instruction, d) + PROTOCOL.format(d=d, prior=PRIOR if n > 1 else "")
+        t = threading.Thread(target=run_experiment, args=(tag, d, prompt, model, api_key, root, trial, logs_dir, results))
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--instruction", required=True)
+    ap.add_argument("--logs-dir", required=True)
+    ap.add_argument("--trajectory-path", required=True)
+    a = ap.parse_args()
+    model, api_key, base_url = os.environ.get("LLM_MODEL"), os.environ.get("LLM_API_KEY"), os.environ.get("LLM_BASE_URL", "")
+    m = re.match(r"^(.*/sessions/)([^/]+)/v1/?$", base_url)
+    if not (model and api_key and m):
+        print(f"lab runner: need LLM_MODEL, LLM_API_KEY and LLM_BASE_URL=.../sessions/<trial>/v1 (got {base_url!r})", file=sys.stderr)
+        sys.exit(1)
+    root, trial = m.group(1), m.group(2)
+    logs_dir = Path(a.logs_dir)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    cap_terminal()
+    (LAB_DIR / "direction.json").write_text(json.dumps({"lower_is_better": os.environ.get("LAB_LOWER_IS_BETTER") == "1"}))
+    K, M = int(os.environ.get("LAB_K", "4")), int(os.environ.get("LAB_M", "4"))
+    print(f"[lab] trial {trial}: phase 1 = {K} experiments, phase 2 = {M} experiments", flush=True)
+    results: dict = {}
+    phase(1, K, a.instruction, model, api_key, root, trial, logs_dir, results)
+    phase(2, M, a.instruction, model, api_key, root, trial, logs_dir, results)
+    store = []
+    for f in sorted((LAB_DIR / "store").glob("*/record.json")):
+        try:
+            store.append(json.loads(f.read_text()))
+        except Exception:
+            pass
+    Path(a.trajectory_path).write_text(json.dumps({"lab": True, "trial": trial, "experiments": results, "store": store}, indent=1))
+    print(f"[lab] done: {len(results)} experiments, {len(store)} records", flush=True)
+
+
+if __name__ == "__main__":
+    main()

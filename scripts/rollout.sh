@@ -83,11 +83,17 @@ echo 0 > "${RUN_DIR}/weight_version"
 
 PIDS=()
 cleanup() {
-  log "shutting down (stopping relay app ${RELAY_APP})"
   for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
-  # -y: without a terminal `modal app stop` asks for confirmation and aborts, which
-  # left the app (and its pinned container) running.
-  uv run modal app stop -y "${RELAY_APP}" >/dev/null 2>&1 || log "could not stop relay app ${RELAY_APP}; stop it by hand"
+  if [ "${SANDBOX:-sail}" = hpcsb ]; then
+    log "shutting down (hpc-sandbox mode: no relay app)"
+    [ -n "${LOCAL_DIR:-}" ] && rm -rf "$LOCAL_DIR"
+    case "${HPC_SANDBOX_SCRATCH:-}" in */msl-hpcsb-*) rm -rf "$HPC_SANDBOX_SCRATCH";; esac
+  else
+    log "shutting down (stopping relay app ${RELAY_APP})"
+    # -y: without a terminal `modal app stop` asks for confirmation and aborts, which
+    # left the app (and its pinned container) running.
+    uv run modal app stop -y "${RELAY_APP}" >/dev/null 2>&1 || log "could not stop relay app ${RELAY_APP}; stop it by hand"
+  fi
   rm -f "${RUN_DIR}/endpoint.env"
 }
 trap cleanup EXIT TERM INT
@@ -125,26 +131,54 @@ done
 curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null || { log "sglang not healthy after 30 min"; exit 1; }
 log "sglang healthy"
 
-# 2. Per-job Modal relay (public /v1 + /sessions/<trial>/v1 only; no admin routes).
+# 2. Endpoint for the agents. SANDBOX=hpcsb: trials run in hpc-sandbox pods on this node and reach the forwarder
+#    over a Unix socket (pod upstream "llm"); no Modal relay. Otherwise: per-job Modal relay (public /v1 +
+#    /sessions/<trial>/v1 only; no admin routes) for SAIL sandboxes.
 RELAY_SECRET="$(openssl rand -hex 16)"
-DEPLOY_OUT="$(RELAY_APP_NAME="$RELAY_APP" RELAY_SECRET_NAME="$RELAY_APP" RELAY_SECRET="$RELAY_SECRET" \
-  uv run modal deploy src/relay/public_api.py 2>&1)" || { echo "$DEPLOY_OUT"; log "relay deploy failed"; exit 1; }
-RELAY_URL="$(printf '%s' "$DEPLOY_OUT" | grep -oE 'https://[a-zA-Z0-9._-]+\.modal\.run' | head -1)"
-[ -n "$RELAY_URL" ] || { echo "$DEPLOY_OUT"; log "could not parse relay URL"; exit 1; }
-log "relay deployed: ${RELAY_URL}"
+export SANDBOX="${SANDBOX:-sail}"
+if [ "$SANDBOX" = hpcsb ]; then
+  LOCAL_DIR="/dev/shm/msl-${JOBTAG}-${RUN_NAME}"; mkdir -p "$LOCAL_DIR"; chmod 700 "$LOCAL_DIR"
+  LOCAL_SOCKET="${LOCAL_DIR}/llm.sock"; LOCAL_PORT="$((PORT + 200))"; AGENT_PORT=39317
+  RELAY_URL="http://127.0.0.1:${LOCAL_PORT}"   # host side: health check, startup probe
+  AGENT_URL="http://llm:${AGENT_PORT}"         # inside the pods
+  HPCSB_UPSTREAMS="llm=${LOCAL_SOCKET}@${AGENT_PORT}"
+  # Sandbox scratch (image extraction, per-sandbox writable roots): the job's node-local disk. Not /dev/shm, which is
+  # mounted noexec (singularity cannot run a sandbox from it).
+  export HPC_SANDBOX_SCRATCH="${HPC_SANDBOX_SCRATCH:-${PBS_LOCALDIR:-/local/${PBS_JOBID:-$JOBTAG}}/msl-hpcsb-${RUN_NAME}}"
+  mkdir -p "$HPC_SANDBOX_SCRATCH"
+  log "sandbox scratch ${HPC_SANDBOX_SCRATCH}: $(df -h --output=avail,size "$HPC_SANDBOX_SCRATCH" | tail -1 | xargs) (avail/size)"
+  # The job environment sets APPTAINER_TMPDIR to the unexpanded string "$PBS_LOCALDIR/apptainer_tmp", so image
+  # extraction failed ("could not create temp dir"). Give singularity/apptainer a real temp dir in the scratch.
+  export APPTAINER_TMPDIR="$HPC_SANDBOX_SCRATCH/tmp" SINGULARITY_TMPDIR="$HPC_SANDBOX_SCRATCH/tmp"; mkdir -p "$APPTAINER_TMPDIR"
+  log "hpc-sandbox mode: forwarder on unix:${LOCAL_SOCKET} (pods: ${AGENT_URL}) and ${RELAY_URL}"
+else
+  DEPLOY_OUT="$(RELAY_APP_NAME="$RELAY_APP" RELAY_SECRET_NAME="$RELAY_APP" RELAY_SECRET="$RELAY_SECRET" \
+    uv run modal deploy src/relay/public_api.py 2>&1)" || { echo "$DEPLOY_OUT"; log "relay deploy failed"; exit 1; }
+  RELAY_URL="$(printf '%s' "$DEPLOY_OUT" | grep -oE 'https://[a-zA-Z0-9._-]+\.modal\.run' | head -1)"
+  [ -n "$RELAY_URL" ] || { echo "$DEPLOY_OUT"; log "could not parse relay URL"; exit 1; }
+  log "relay deployed: ${RELAY_URL}"
+  AGENT_URL="$RELAY_URL"; HPCSB_UPSTREAMS=""; LOCAL_SOCKET=""; LOCAL_PORT=""
+fi
 
-# 3. Forwarder: relay bridge + per-call capture into the shared spool.
-RELAY_WS_URL="wss://${RELAY_URL#https://}/bridge" RELAY_SECRET="$RELAY_SECRET" \
-  VLLM_LOCAL_URL="http://127.0.0.1:${PORT}" BACKEND_API_KEY="$API_KEY" \
-  CAPTURE_DIR="$FWD_CAPTURE_DIR" WEIGHT_VERSION_FILE="${RUN_DIR}/weight_version" MAX_GEN_TOKENS="$MAX_GEN_TOKENS" EPISODE_BUDGET="$EPISODE_BUDGET" TRIAL_MAX_STEPS="$TRIAL_MAX_STEPS" TRIAL_MAX_SECONDS="$TRIAL_MAX_SECONDS" \
-  uv run --with websockets --with httpx python src/relay/node_forwarder.py > "${LOG_DIR}/forwarder.log" 2>&1 &
-FWD_PID=$!; PIDS+=("$FWD_PID")
+# 3. Forwarder: relay bridge (or local server) + per-call capture into the shared spool.
+start_forwarder() {
+  RELAY_WS_URL="$( [ "$SANDBOX" = hpcsb ] || echo "wss://${RELAY_URL#https://}/bridge")" RELAY_SECRET="$RELAY_SECRET" \
+    LOCAL_SOCKET="$LOCAL_SOCKET" LOCAL_PORT="$LOCAL_PORT" \
+    VLLM_LOCAL_URL="http://127.0.0.1:${PORT}" BACKEND_API_KEY="$API_KEY" \
+    CAPTURE_DIR="$FWD_CAPTURE_DIR" WEIGHT_VERSION_FILE="${RUN_DIR}/weight_version" MAX_GEN_TOKENS="$MAX_GEN_TOKENS" EPISODE_BUDGET="$EPISODE_BUDGET" TRIAL_MAX_STEPS="$TRIAL_MAX_STEPS" TRIAL_MAX_SECONDS="$TRIAL_MAX_SECONDS" \
+    uv run --with websockets --with httpx --with aiohttp python src/relay/node_forwarder.py >> "${LOG_DIR}/forwarder.log" 2>&1 &
+  FWD_PID=$!; PIDS+=("$FWD_PID")
+}
+start_forwarder
 
 # Endpoint for dispatchers/agents (secret: owner-only).
 umask 077
 cat > "${RUN_DIR}/endpoint.env" <<EOF
 RELAY_URL=${RELAY_URL}
 RELAY_SECRET=${RELAY_SECRET}
+SANDBOX=${SANDBOX}
+AGENT_URL=${AGENT_URL}
+HPCSB_UPSTREAMS=${HPCSB_UPSTREAMS}
 ROLLOUT_JOB=${JOBTAG}
 SPOOL_DIR=${SPOOL_DIR}
 EOF
@@ -196,11 +230,7 @@ while true; do
   fi
   if ! kill -0 "$FWD_PID" 2>/dev/null; then
     log "forwarder exited; restarting"
-    RELAY_WS_URL="wss://${RELAY_URL#https://}/bridge" RELAY_SECRET="$RELAY_SECRET" \
-      VLLM_LOCAL_URL="http://127.0.0.1:${PORT}" BACKEND_API_KEY="$API_KEY" \
-      CAPTURE_DIR="$FWD_CAPTURE_DIR" WEIGHT_VERSION_FILE="${RUN_DIR}/weight_version" MAX_GEN_TOKENS="$MAX_GEN_TOKENS" EPISODE_BUDGET="$EPISODE_BUDGET" TRIAL_MAX_STEPS="$TRIAL_MAX_STEPS" TRIAL_MAX_SECONDS="$TRIAL_MAX_SECONDS" \
-      uv run --with websockets --with httpx python src/relay/node_forwarder.py >> "${LOG_DIR}/forwarder.log" 2>&1 &
-    FWD_PID=$!; PIDS+=("$FWD_PID")
+    start_forwarder
   fi
   if [ -n "$WATCH_PID" ] && ! kill -0 "$WATCH_PID" 2>/dev/null; then log "weight watcher exited; restarting"; start_watcher; fi
   sleep 30

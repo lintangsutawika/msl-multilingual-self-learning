@@ -15,6 +15,7 @@ seconds, whatever timeout the model asked for.
     harbor run -a src.rollout.openhands_agent:CondensingOpenHandsSDK \\
         --ae CONDENSER_MAX_EVENTS=120 ...
 """
+import os
 from pathlib import Path
 
 from harbor.agents.installed import openhands_sdk as _sdk
@@ -63,9 +64,34 @@ def runner_source() -> str:
 
 
 class CondensingOpenHandsSDK(OpenHandsSDK):
+    # Pin the in-sandbox openhands-sdk/-tools install (harbor installs the latest by default). 1.63.0 (2026-11-19)
+    # imports litellm.llms.openai.chat.gpt_5_transformation, which the resolved litellm lacks, so every agent died
+    # at import. All runs up to then used 1.62.0. Override with OPENHANDS_SDK_VERSION.
+    def __init__(self, *args, version=None, **kwargs):
+        super().__init__(*args, version=version or os.environ.get("OPENHANDS_SDK_VERSION", "1.62.0"), **kwargs)
+
     async def install(self, environment) -> None:
         await super().install(environment)
         local = self.logs_dir / "run_agent.py"
         local.write_text(runner_source())
         await environment.upload_file(source_path=local, target_path="/installed-agent/run_agent.py")
         await environment.exec(command="chmod +x /installed-agent/run_agent.py", user="root")
+
+
+class LabOpenHandsSDK(CondensingOpenHandsSDK):
+    """MSL lab mode: one trial = one task's lab round. The runner (src/rollout/lab_runner.py) runs LAB_K fresh-context
+    experiments in parallel, then LAB_M that can read them through the `experiments` command
+    (src/rollout/experiments_cli.py), each on its own model session <trial>-p<phase>e<k>."""
+
+    async def install(self, environment) -> None:
+        await super().install(environment)
+        here = Path(__file__).resolve().parent
+        await environment.upload_file(source_path=here / "lab_runner.py", target_path="/installed-agent/run_agent.py")
+        await environment.upload_file(source_path=here / "experiments_cli.py", target_path="/usr/local/bin/experiments")
+        await environment.upload_file(source_path=here / "lab_validate_wrapper.sh", target_path="/tmp/msl-validate-wrapper")
+        await environment.exec(command="chmod 755 /installed-agent/run_agent.py /usr/local/bin/experiments && "
+                               "mkdir -p /var/lib/msl-lab/store && chmod 1777 /var/lib/msl-lab /var/lib/msl-lab/store && "
+                               "if [ -x /usr/local/bin/validate ] && [ ! -e /usr/local/bin/validate.orig ]; then "
+                               "mv /usr/local/bin/validate /usr/local/bin/validate.orig && "
+                               "install -m 755 /tmp/msl-validate-wrapper /usr/local/bin/validate; fi",
+                               user="root")

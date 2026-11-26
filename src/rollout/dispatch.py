@@ -91,9 +91,32 @@ def fresh_validates(spool: Path) -> int:
     return n
 
 
+LAB = os.environ.get("DISPATCH_LAB") == "1"  # one trial = one task's lab round (src/rollout/lab_runner.py)
+
+
+def lab_lower(task: str) -> bool:
+    """Metric direction for the lab's `experiments` ranking, from LAB_DIRECTIONS (the trainer's METRIC_DIRECTIONS)."""
+    try:
+        return json.load(open(os.environ["LAB_DIRECTIONS"])).get(task) == "lower"
+    except Exception:
+        return False
+
+
+HPCSB = os.environ.get("SANDBOX") == "hpcsb"  # trials in hpc-sandbox pods on this node instead of SAIL
+HPCSB_ENV = "src.sandbox.hpc_sandbox_env:HpcSandboxEnvironment"
+MSL_IMAGES = "/groups/gai51740/aci18914wh/msl/hpc-sandbox-images"
+
+
 def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
-    base = f"{ep['RELAY_URL'].rstrip('/')}/sessions/{trial}/v1"
+    # SAIL: the agent calls the public Modal relay. hpc-sandbox: the pod reaches the local forwarder as the upstream
+    # "llm" (HPCSB_UPSTREAMS = llm=<unix socket>@<port>), so AGENT_URL is http://llm:<port>.
+    base = f"{(ep['AGENT_URL'] if HPCSB else ep['RELAY_URL']).rstrip('/')}/sessions/{trial}/v1"
     env = dict(os.environ)
+    if HPCSB:
+        env["HPCSB_UPSTREAMS"] = ep["HPCSB_UPSTREAMS"]
+        env.setdefault("HPCSB_PREPARED_DIR", f"{MSL_IMAGES}/prepared")   # scripts/hpcsb/build_prepared.py
+        env.setdefault("HPC_SANDBOX_IMAGE_CACHE", f"{MSL_IMAGES}/cache")
+        env.setdefault("HPCSB_MAX_STARTING", "8")
     # Task verifiers need KAGGLE_USERNAME/KAGGLE_KEY and SAIL_API_KEY; take them from the
     # repo .env (never printed). Values already in the environment win.
     for k, v in read_env(REPO / ".env").items():
@@ -103,8 +126,12 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
     cmd = [
         str(REPO / ".venv" / "bin" / "harbor"), "run",
         "-p", str(REPO / a.tasks_dir / task),
-        "-a", a.agent, "-m", f"litellm_proxy/{a.model}",
-        "-e", "sail.harbor:SailboxEnvironment",
+        "-a", ("src.rollout.openhands_agent:LabOpenHandsSDK" if LAB else a.agent), "-m", f"litellm_proxy/{a.model}",
+        *([x for k in ("LAB_K", "LAB_M", "LAB_EXP_MAX_ITER", "LAB_EXP_MAX_SECONDS") if os.environ.get(k)
+           for x in ("--ae", f"{k}={os.environ[k]}")] if LAB else []),
+        *(["--ae", f"LAB_LOWER_IS_BETTER={int(lab_lower(task))}",
+           "--override-memory-mb", str(int(os.environ.get("LAB_MEMORY_MB", "65536")))] if LAB else []),
+        "-e", HPCSB_ENV if HPCSB else "sail.harbor:SailboxEnvironment",
         "-n", "1",
         "--ae", f"LLM_API_KEY={ep['RELAY_SECRET']}",
         "--ae", f"LLM_BASE_URL={base}",
@@ -171,7 +198,7 @@ def main() -> int:
     logs = run_dir / "dispatch_logs"
     a.jobs_dir.mkdir(parents=True, exist_ok=True)
     logs.mkdir(parents=True, exist_ok=True)
-    if not (read_env(REPO / ".env").get("SAIL_KEY") or os.environ.get("SAIL_API_KEY")):
+    if not HPCSB and not (read_env(REPO / ".env").get("SAIL_KEY") or os.environ.get("SAIL_API_KEY")):
         log("no SAIL key (SAIL_KEY in .env or SAIL_API_KEY)")
         return 1
 
@@ -180,6 +207,10 @@ def main() -> int:
     tasks = []
     names = ([d.name for d in sorted((REPO / a.tasks_dir).iterdir()) if (d / "task.toml").is_file()]
              if a.tasks == "all" else [x for x in a.tasks.split(",") if x])
+    # DISPATCH_EXCLUDE=task1,task2: skip these tasks (e.g. time-series forecasting tasks whose validation split is not
+    # comparable to their Kaggle leaderboard, so leaderboard percentiles saturate).
+    _excl = {x for x in os.environ.get("DISPATCH_EXCLUDE", "").split(",") if x}
+    names = [t for t in names if t not in _excl]
     for t in names:
         if (REPO / a.tasks_dir / t / "environment" / "public").is_dir():
             tasks.append(t)

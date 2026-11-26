@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""`experiments`: the lab's shared experiment store (MSL lab runner).
+
+  experiments validate FILE --hypothesis TEXT --conclusion TEXT   validate FILE and record this experiment
+  experiments list                       all recorded experiments, best score first   (phase 2 only)
+  experiments show ID                    one experiment: hypothesis, conclusion, score, code location (phase 2 only)
+  experiments best                       the best experiment so far (phase 2 only)
+"""
+import argparse, json, os, re, shutil, subprocess, sys, time
+from pathlib import Path
+
+LAB = Path("/var/lib/msl-lab")
+STORE = LAB / "store"
+SCORE = re.compile(r"score=([-+0-9.eE]+|nan|inf)\b")
+
+
+def phase() -> int:
+    try:
+        return int((LAB / "phase").read_text().strip())
+    except Exception:
+        return 1
+
+
+def records():
+    out = []
+    for f in STORE.glob("*/record.json"):
+        try:
+            out.append(json.loads(f.read_text()))
+        except Exception:
+            pass
+    return out
+
+
+def lower_is_better() -> bool:
+    try:
+        return json.loads((LAB / "direction.json").read_text()).get("lower_is_better", False)
+    except Exception:
+        return False
+
+
+def ranked(rs):
+    scored = [r for r in rs if r.get("score") is not None]
+    rest = [r for r in rs if r.get("score") is None]
+    return sorted(scored, key=lambda r: r["score"], reverse=not lower_is_better()) + rest
+
+
+def cmd_record(a):
+    sub = Path(a.submission).resolve()
+    if not sub.is_file():
+        print(f"experiments: no such file: {a.submission}", file=sys.stderr); return 2
+    if getattr(a, "output", None) is not None:  # called by the `validate` wrapper with the grader's output
+        class _R: pass
+        r = _R(); r.stdout = Path(a.output).read_text(errors="replace"); r.stderr = ""
+    else:
+        grader = "/usr/local/bin/validate.orig" if Path("/usr/local/bin/validate.orig").exists() else "validate"
+        r = subprocess.run([grader, str(sub)], capture_output=True, text=True)
+        sys.stdout.write(r.stdout); sys.stderr.write(r.stderr)
+    m = SCORE.findall(r.stdout)
+    score = float(m[-1]) if m else None
+    exp = Path.cwd().name if Path.cwd().name.startswith("exp_") else Path(a.submission).resolve().parent.name
+    rid = f"{exp}-{int(time.time() * 1000) % 10**9}"
+    d = STORE / rid
+    d.mkdir(parents=True, exist_ok=True)
+    src = sub.parent
+    for f in list(src.glob("*.py")) + list(src.glob("*.md")) + [sub]:
+        try:
+            if f.is_file() and f.stat().st_size < 2_000_000:
+                shutil.copy(f, d / f.name)
+        except Exception:
+            pass
+    rec = {"id": rid, "experiment": exp, "phase": phase(), "hypothesis": a.hypothesis, "conclusion": a.conclusion,
+           "score": score, "submission": sub.name, "workdir": str(src), "files": sorted(p.name for p in d.iterdir()),
+           "time": time.strftime("%H:%M:%S")}
+    (d / "record.json").write_text(json.dumps(rec, indent=1))
+    print(f"recorded {rid}: score {score}" if getattr(a, "output", None) is None else f"(lab: recorded as {rid})")
+    return 0 if score is not None else 1
+
+
+def gate():
+    if phase() < 2:
+        print("No earlier experiments are available for this experiment. Work from the task description.")
+        return False
+    return True
+
+
+def cmd_list(a):
+    if not gate(): return 0
+    rs = [r for r in ranked(records()) if r.get("phase", 1) < phase()]
+    if not rs:
+        print("No experiments recorded yet."); return 0
+    for r in rs:
+        print(f"{r['id']}  score={r['score']}  {r['hypothesis'][:150]}")
+    return 0
+
+
+def cmd_show(a):
+    if not gate(): return 0
+    for r in records():
+        if r["id"] == a.id and r.get("phase", 1) < phase():
+            print(json.dumps(r, indent=1)); print(f"code and submission copies: {STORE / r['id']}"); return 0
+    print(f"experiments: no experiment {a.id}"); return 1
+
+
+def cmd_best(a):
+    if not gate(): return 0
+    rs = [r for r in ranked(records()) if r.get("phase", 1) < phase() and r.get("score") is not None]
+    if not rs:
+        print("No scored experiments yet."); return 0
+    r = rs[0]
+    print(json.dumps(r, indent=1)); print(f"code and submission copies: {STORE / r['id']}"); return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="experiments", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    p = sp.add_parser("validate"); p.add_argument("submission")
+    p.add_argument("--hypothesis", required=True); p.add_argument("--conclusion", required=True); p.set_defaults(f=cmd_record)
+    p = sp.add_parser("_autorecord"); p.add_argument("submission"); p.add_argument("output")
+    p.set_defaults(f=cmd_record, hypothesis="(not stated: plain validate)", conclusion="(not stated)")
+    sp.add_parser("list").set_defaults(f=cmd_list)
+    p = sp.add_parser("show"); p.add_argument("id"); p.set_defaults(f=cmd_show)
+    sp.add_parser("best").set_defaults(f=cmd_best)
+    a = ap.parse_args()
+    sys.exit(a.f(a))
+
+
+if __name__ == "__main__":
+    main()

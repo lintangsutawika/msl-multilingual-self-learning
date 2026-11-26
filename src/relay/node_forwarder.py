@@ -1,5 +1,6 @@
 """
-Node-side bridge for the Modal reverse relay (harbor/relay/public_api.py).
+Node-side bridge for the Modal reverse relay (harbor/relay/public_api.py), or (LOCAL_SOCKET /
+LOCAL_PORT set) a local HTTP server for hpc-sandbox trials (see serve_local).
 
 Runs on the vLLM node (same Slurm job as the server). Dials OUT to the relay's
 WebSocket and holds it open; for each request frame the relay forwards, it calls
@@ -32,6 +33,7 @@ Run (deps resolved by uv):
 """
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -46,7 +48,7 @@ from pathlib import Path
 import httpx
 import websockets
 
-RELAY_WS_URL = os.environ["RELAY_WS_URL"]
+RELAY_WS_URL = os.environ.get("RELAY_WS_URL", "")  # unused in local mode (LOCAL_SOCKET / LOCAL_PORT)
 RELAY_SECRET = os.environ["RELAY_SECRET"]
 VLLM_LOCAL_URL = os.environ.get("VLLM_LOCAL_URL", "http://localhost:8000").rstrip("/")
 BACKEND_API_KEY = os.environ.get("BACKEND_API_KEY", "")  # injected into forwarded (sglang) calls
@@ -417,6 +419,8 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
     # event loop -- a synchronous json.dumps of a large payload here would block the
     # loop and starve the WebSocket keepalive (missed pongs -> the relay drops us
     # with a 1011). See main()'s ping settings.
+    if ws is None:  # local mode (serve_local): the HTTP handler returns the response itself
+        return resp
     payload = await asyncio.to_thread(json.dumps, resp)
     # Serialize sends: concurrent handle() tasks writing the same socket would
     # interleave frames and trip a 1002 protocol error on the relay. If the socket
@@ -429,7 +433,57 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
         log(f"dropping response {frame['id']}: ws send failed ({e})")
 
 
+async def serve_local(client: httpx.AsyncClient) -> None:
+    """Local mode (hpc-sandbox, no Modal relay): serve the relay's routes over HTTP on a Unix socket
+    (LOCAL_SOCKET; hpc-sandbox pods reach it as an upstream, http://llm:<port>) and/or 127.0.0.1:LOCAL_PORT (host
+    side: the dispatcher's health check, the startup probe). Each request becomes the frame the relay would have
+    sent, so capture, budget notes and the token cap are unchanged. Requests need Authorization: Bearer
+    RELAY_SECRET, as through the relay."""
+    from aiohttp import web
+
+    seq = 0
+
+    async def route(request: "web.Request") -> "web.Response":
+        nonlocal seq
+        if request.path == "/health":
+            return web.json_response({"ok": True, "bridge_connected": True, "mode": "local"})
+        if RELAY_SECRET and request.headers.get("authorization", "") != f"Bearer {RELAY_SECRET}":
+            return web.json_response({"error": {"message": "unauthorized"}}, status=401)
+        seq += 1
+        frame = {"id": seq, "method": request.method, "path": request.path, "query": request.query_string,
+                 "body": await request.text()}
+        resp = await handle(None, None, frame, client)
+        return web.Response(status=resp["status"], text=resp["body"],
+                            content_type=(resp["content_type"] or "application/json").split(";")[0].strip())
+
+    app = web.Application(client_max_size=1 << 30)
+    app.router.add_route("*", "/{tail:.*}", route)
+    runner = web.AppRunner(app, keepalive_timeout=75)
+    await runner.setup()
+    sock, port = os.environ.get("LOCAL_SOCKET"), os.environ.get("LOCAL_PORT")
+    if sock:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(sock)
+        os.makedirs(os.path.dirname(sock), exist_ok=True)
+        await web.UnixSite(runner, sock).start()
+        os.chmod(sock, 0o600)  # only our uid (the pods' relays run as our uid)
+        log(f"local mode: listening on unix:{sock}")
+    if port:
+        await web.TCPSite(runner, "127.0.0.1", int(port)).start()
+        log(f"local mode: listening on http://127.0.0.1:{port}")
+    log(f"local mode: forwarding to {VLLM_LOCAL_URL}")
+    await asyncio.Event().wait()
+
+
 async def main() -> None:
+    if os.environ.get("LOCAL_SOCKET") or os.environ.get("LOCAL_PORT"):
+        if CAPTURE_DIR:
+            os.makedirs(CAPTURE_DIR, exist_ok=True)
+            log(f"capturing chat completions -> {CAPTURE_DIR} (version file: {WEIGHT_VERSION_FILE or 'none'})")
+            threading.Thread(target=_retry_loop, daemon=True).start()
+        async with httpx.AsyncClient(timeout=float(os.environ.get("RELAY_REQUEST_TIMEOUT", "600"))) as client:
+            await serve_local(client)
+        return
     headers = {"Authorization": f"Bearer {RELAY_SECRET}"}
     if CAPTURE_DIR:
         os.makedirs(CAPTURE_DIR, exist_ok=True)

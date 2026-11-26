@@ -12,12 +12,13 @@ import miles.utils.external_utils.command_utils as U
 class ScriptArgs(U.ExecuteTrainConfig):
     mode: str = "train"
     run_id: str = U.create_run_id()
-    megatron_model_type: str = "qwen3.5-9B"
+    # MEGATRON_MODEL_TYPE picks MILES' scripts/models/<type>.py (default 9B); set HF_CHECKPOINT, REF_LOAD, HF_BASE_DIR to match
+    megatron_model_type: str = os.environ.get("MEGATRON_MODEL_TYPE", "qwen3.5-9B")
     num_gpus_per_node: int = int(os.environ.get("NUM_GPUS", "8"))
     megatron_path: str = "/root/Megatron-LM"
     skip_prepare: bool = True
     base_dir: str = "/root"
-    model_name: str = "qwen3.5-9B"
+    model_name: str = os.environ.get("MEGATRON_MODEL_TYPE", "qwen3.5-9B")
     # Keep the Hub id: --critic-load reuses this, and a local HF dir there makes MILES take its
     # HF loader (bridge mode only). HF exports get config/tokenizer copied by the publisher instead.
     hf_checkpoint: str = os.environ.get("HF_CHECKPOINT", "Qwen/Qwen3.5-9B")
@@ -46,6 +47,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     miles_host_ip: str = os.environ.get("MILES_HOST_IP", "")
     wandb_key: str = os.environ.get("WANDB_KEY", "")
     wandb_project: str = os.environ.get("WANDB_PROJECT", "msl-lifelong")
+    wandb_entity: str = os.environ.get("WANDB_ENTITY", "lintang-collab")   # W&B team (MILES --wandb-team)
     wandb_run_name: str = os.environ.get("WANDB_RUN_NAME", "trainer")
 
 def cleanup():
@@ -95,6 +97,15 @@ def execute(args: ScriptArgs):
     lp_args = ("--use-tis --tis-clip %s --tis-clip-low %s " % (os.environ.get("TIS_CLIP", "2.0"), os.environ.get("TIS_CLIP_LOW", "0"))
                if os.environ.get("USE_TIS") == "1" else "--use-rollout-logprobs ")
     ppo_args = ("--advantage-estimator ppo --critic-load %s %s" % (critic_load, offload) + lp_args + "--use-kl-loss --kl-loss-coef %s --kl-loss-type low_var_kl --entropy-coef 0.0 --eps-clip 0.2 --eps-clip-high 0.28 " % (os.environ.get("KL_COEF", "0.01"),))
+    if os.environ.get("CRITIC_FREE") == "1" and os.environ.get("TASK_BASELINE") != "1":
+        # Critic-free with advantages computed in the spool itself (e.g. SPOOL_REWARD=lab): grpo without reward
+        # normalization uses each sample's reward unchanged as its advantage.
+        ppo_args = ("--advantage-estimator grpo --disable-rewards-normalization %s" % offload + lp_args + "--use-kl-loss --kl-loss-coef %s --kl-loss-type low_var_kl --entropy-coef 0.0 --eps-clip 0.2 --eps-clip-high 0.28 " % (os.environ.get("KL_COEF", "0.01"),))
+    if os.environ.get("TASK_BASELINE") == "1":
+        # Critic-free: the spool subtracts a per-task moving-average baseline from each reward
+        # (SPOOL_TASK_BASELINE); grpo without reward normalization uses that number as every token's advantage.
+        ppo_args = ("--advantage-estimator grpo --disable-rewards-normalization %s" % offload + lp_args + "--use-kl-loss --kl-loss-coef %s --kl-loss-type low_var_kl --entropy-coef 0.0 --eps-clip 0.2 --eps-clip-high 0.28 " % (os.environ.get("KL_COEF", "0.01"),))
+        os.environ["SPOOL_TASK_BASELINE"] = "1"
     optimizer_args = ("--optimizer adam --lr %s " % os.environ.get("LR", "1e-6") + "--lr-decay-style constant --weight-decay 0.1 --adam-beta1 0.9 --adam-beta2 0.98 ")
     if os.environ.get("ONLINE_MODE"):
         # Online: the trainer never generates. The rollout fn reads closed episodes that the rollout job's
@@ -109,7 +120,8 @@ def execute(args: ScriptArgs):
             "--rollout-function-path %s "
             "--prompt-data %s --input-key prompt --metadata-key metadata "
             "--rollout-shuffle "
-            "--global-batch-size %s --rollout-batch-size %s --num-rollout %s " % (fn, args.prompt_data, os.environ.get("ROLLOUT_BATCH_SIZE", "8"), os.environ.get("ROLLOUT_BATCH_SIZE", "8"), os.environ.get("NUM_ROLLOUT", "16"))
+            "--global-batch-size %s --rollout-batch-size %s --num-rollout %s " % (fn, args.prompt_data, os.environ.get("GLOBAL_BATCH_SIZE") or os.environ.get("ROLLOUT_BATCH_SIZE", "8"), os.environ.get("ROLLOUT_BATCH_SIZE", "8"), os.environ.get("NUM_ROLLOUT", "16"))
+        # GLOBAL_BATCH_SIZE < ROLLOUT_BATCH_SIZE: several optimizer steps per rollout (actor and critic), e.g. 128 / 32 = 4
         )
         print("[run_train] ONLINE_MODE: rollout-function-path=%s spool=%s" % (fn, os.environ.get("SPOOL_DIR", "")), flush=True)
     else:
@@ -119,14 +131,29 @@ def execute(args: ScriptArgs):
     wandb_args = ""
     if os.environ.get("WANDB_MODE") != "disabled":
         wandb_args = "--use-wandb --wandb-project %s --wandb-group %s " % (args.wandb_project, args.wandb_run_name)
+        if args.wandb_entity:
+            wandb_args += "--wandb-team %s " % args.wandb_entity
         key = args.wandb_key or os.environ.get("WANDB_API_KEY", "")
         if key:
             wandb_args += "--wandb-key %s " % key
     # SEED (env): Megatron/MILES --seed; unset keeps MILES' default (1234)
     seed_args = ("--seed %s " % os.environ["SEED"]) if os.environ.get("SEED") else ""
-    train_args = ckpt_args + perf_args + ppo_args + optimizer_args + ingest_args + misc_args + wandb_args + seed_args
+    # BF16_GRADS=1: bf16 gradient buffers (--grad-reduce-in-bf16 --main-grads-dtype bf16) instead of fp32
+    # accumulation; halves the DDP grad buffer. Needed for 27B on one 8xH200 node: the fp32 buffer
+    # (39.4 GiB/GPU) plus the colocated critic (62.9 GiB) ran out of memory at init (2026-11-17).
+    if os.environ.get("BF16_GRADS") == "1":
+        misc_args = misc_args.replace("--accumulate-allreduce-grads-in-fp32 ", "--grad-reduce-in-bf16 --main-grads-dtype bf16 ")
+    # CRITIC_ONLY_STEPS=N: value-function warm-up (MILES --num-critic-only-steps): the first N steps train only the
+    # critic, the actor stays frozen (so the rollout keeps serving the base policy). CRITIC_LR: separate critic lr.
+    critic_args = ("--num-critic-only-steps %s " % os.environ["CRITIC_ONLY_STEPS"]) if os.environ.get("CRITIC_ONLY_STEPS") else ""
+    if os.environ.get("CRITIC_ONLY_STEPS"):  # the spool counts staleness from the first actor step
+        os.environ["SPOOL_CRITIC_ONLY_STEPS"] = os.environ["CRITIC_ONLY_STEPS"]
+    critic_args += ("--critic-lr %s " % os.environ["CRITIC_LR"]) if os.environ.get("CRITIC_LR") else ""
+    # OBSERVE_ENTROPY=1: log the policy entropy (train/entropy_loss) without adding it to the loss (entropy coef stays 0)
+    critic_args += "--observe-training-entropy " if os.environ.get("OBSERVE_ENTROPY") == "1" else ""
+    train_args = ckpt_args + perf_args + ppo_args + optimizer_args + ingest_args + misc_args + wandb_args + seed_args + critic_args
     _msl_src = str(Path(__file__).resolve().parent)
-    extra_env_vars = {"PYTHONPATH": ":".join([_msl_src, args.megatron_path, *agentic_pythonpath_dirs(), str(U.repo_base_dir)]), **harbor_env_vars(args), "PYTORCH_CUDA_ALLOC_CONF": os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"), "EPISODE_CHECKER_MODULE": "src.episode.mlebench", **{k: v for k, v in os.environ.items() if k.startswith("SPOOL_") or k in ("METRIC_DIRECTIONS", "HF_BASE_DIR", "KEEP_HF", "KEEP_HF_EVERY", "KEEP_CKPT")}}
+    extra_env_vars = {"PYTHONPATH": ":".join([_msl_src, args.megatron_path, *agentic_pythonpath_dirs(), str(U.repo_base_dir)]), **harbor_env_vars(args), "PYTORCH_CUDA_ALLOC_CONF": os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"), "EPISODE_CHECKER_MODULE": "src.episode.mlebench", **{k: v for k, v in os.environ.items() if k.startswith("SPOOL_") or k in ("METRIC_DIRECTIONS", "HF_BASE_DIR", "KEEP_HF", "KEEP_HF_EVERY", "KEEP_CKPT", "CRITIC_TRAIN_ITERS")}}
     U.execute_train(train_args=train_args, config=args, num_gpus_per_node=args.num_gpus_per_node, megatron_model_type=args.megatron_model_type, megatron_path=args.megatron_path, extra_env_vars=extra_env_vars, train_script="train_async.py")
 
 @U.dataclass_cli

@@ -117,6 +117,7 @@ Env:
 from __future__ import annotations
 
 import bisect
+import re
 import csv
 import json
 import os
@@ -131,6 +132,15 @@ _INCLUDE = [p for p in os.environ.get("SPOOL_INCLUDE", "").split(",") if p]
 _EXCLUDE_DEFAULT = ("probe-", "test-")
 MAX_TOKENS = int(os.environ.get("SPOOL_MAX_TOKENS", "262144"))
 MAX_STALENESS = os.environ.get("SPOOL_MAX_STALENESS")
+# With critic warm-up (MILES --num-critic-only-steps C) the actor stays the base model until step C and no new
+# weights are published, so every call carries weight_version 0. Count staleness in actor steps: any version
+# below C is the base policy as of step C (otherwise all data is "stale" from step MAX_STALENESS+1 and the
+# trainer waits forever).
+CRITIC_ONLY_STEPS = int(os.environ.get("SPOOL_CRITIC_ONLY_STEPS") or 0)
+
+
+def _eff_version(v):
+    return max(v, CRITIC_ONLY_STEPS)
 POLL_SECS = float(os.environ.get("SPOOL_POLL_SECS", "30"))
 TRIALS_DIR = Path(os.environ.get("SPOOL_TRIALS_DIR", str(SPOOL_DIR.parent / "trials")))
 REWARD = os.environ.get("SPOOL_REWARD", "percentile")  # "percentile" | "binary" (validate episodes)
@@ -164,6 +174,30 @@ ITER_CAP_REWARD = float(ITER_CAP_REWARD) if ITER_CAP_REWARD not in (None, "") el
 QUIT_REWARD = os.environ.get("SPOOL_QUIT_REWARD")
 QUIT_REWARD = float(QUIT_REWARD) if QUIT_REWARD not in (None, "") else None
 MAX_EPISODE = int(os.environ.get("SPOOL_MAX_EPISODE", "0") or 0)
+# SPOOL_TASK_BASELINE=1: critic-free advantages. Each training segment's reward becomes reward - b, where b is the
+# mean reward of the last SPOOL_BASELINE_N completed episodes of the same task and episode kind (first validate vs
+# later ones) that closed BEFORE this episode, shrunk toward the mean over all tasks with SPOOL_BASELINE_PRIOR
+# pseudo-episodes. Pair with --advantage-estimator grpo --disable-rewards-normalization (no critic), so the adjusted
+# reward is used as the advantage of every token unchanged (REINFORCE/PPO with a per-task moving-average baseline).
+TASK_BASELINE = os.environ.get("SPOOL_TASK_BASELINE") == "1"
+BASELINE_N = int(os.environ.get("SPOOL_BASELINE_N", "16"))
+BASELINE_PRIOR = float(os.environ.get("SPOOL_BASELINE_PRIOR", "3"))
+# SPOOL_ADV_CENTER=1: after the task baseline, subtract the mean advantage of the eligible segments, so a reward that
+# drifts over the run (sota: the record only rises, the trailing baseline lags) does not push everything down.
+ADV_CENTER = os.environ.get("SPOOL_ADV_CENTER") == "1"
+# SPOOL_BASELINE=regression (with SPOOL_TASK_BASELINE=1): the baseline is a ridge regression of an episode's reward on
+# features of its situation (task mean so far, episode number, the trial's best so far, calls and hours used), fitted
+# only on episodes that closed before it. Default "task": the per-task moving average.
+BASELINE_KIND = os.environ.get("SPOOL_BASELINE", "task")
+# No-validate stretches (so not validating is not a free escape from the training signal; with the regression baseline
+# a reward-0 episode gets about the advantage of a poor validate, no fixed penalty constant):
+#   SPOOL_NOVAL_CAP=N   N consecutive calls without a validate close an episode with reward 0 (0 = off)
+#   SPOOL_NOVAL_END=1   a finished trial's calls after its last validate form a final episode with reward 0
+NOVAL_CAP = int(os.environ.get("SPOOL_NOVAL_CAP", "0") or 0)
+NOVAL_END = os.environ.get("SPOOL_NOVAL_END") == "1"
+# SPOOL_REWARD=absolute: every validated episode earns the leaderboard percentile of its own score (not the gain over
+# the trial's best). A re-validation that repeats a score this trial already had earns 0 (no new information), so a
+# good submission cannot be farmed by validating it again.
 INVALID_REWARD = os.environ.get("SPOOL_INVALID_REWARD")
 INVALID_REWARD = float(INVALID_REWARD) if INVALID_REWARD not in (None, "") else None
 
@@ -201,7 +235,12 @@ def _log(msg: str) -> None:
     print(f"[spool_rollout] {msg}", flush=True)
 
 
+_EXCLUDE_TASKS = {x for x in os.environ.get("SPOOL_EXCLUDE_TASKS", "").split(",") if x}  # tasks never trained on
+
+
 def _wanted(trial: str) -> bool:
+    if _EXCLUDE_TASKS and trial.split("__")[0] in _EXCLUDE_TASKS:
+        return False
     if _INCLUDE:
         return any(trial.startswith(p) for p in _INCLUDE)
     return not trial.startswith(_EXCLUDE_DEFAULT) and trial != "_untagged"
@@ -347,7 +386,8 @@ def _closed_episodes(records: list[dict], lower_is_better: bool,
                      final_val: float | None = None,
                      iter_cap: bool = False, quit_early: bool = False,
                      invalid: bool = False,
-                     sota: tuple[list[float], list[float]] | None = None) -> list[tuple[list[dict], float]]:
+                     sota: tuple[list[float], list[float]] | None = None,
+                     ended: bool = False) -> list[tuple[list[dict], float]]:
     """(calls, reward) for every closed episode of a trial, in trial order.
 
     A call whose new tool output carries a signed score closes the episode made of the calls
@@ -422,6 +462,9 @@ def _closed_episodes(records: list[dict], lower_is_better: bool,
                     if percentile:
                         prev = _percentile(board, best, lower_is_better) if scores else 0.0
                         reward = max(0.0, _percentile(board, mean, lower_is_better) - prev)
+                    elif REWARD == "absolute" and board:
+                        repeat = any(abs(mean - x) <= 1e-12 * max(1.0, abs(x)) for x in scores)
+                        reward = 0.0 if repeat else _percentile(board, mean, lower_is_better)
                     elif REWARD == "sota" and board and sota is not None:
                         # the record before this call: best validate percentile of any trial's earlier call
                         i_rec = bisect.bisect_left(sota[0], float(rec.get("ts") or 0.0))
@@ -432,7 +475,7 @@ def _closed_episodes(records: list[dict], lower_is_better: bool,
                                        > _percentile(board, best, lower_is_better))
                     elif scores:
                         reward = float(mean < best if lower_is_better else mean > best)
-                    if not percentile and REWARD != "sota" and reward > 0 and IMPROVE_DECAY == "harmonic":
+                    if not percentile and REWARD not in ("sota", "absolute") and reward > 0 and IMPROVE_DECAY == "harmonic":
                         n_improved += 1
                         reward /= n_improved
                     first = not scores
@@ -442,10 +485,16 @@ def _closed_episodes(records: list[dict], lower_is_better: bool,
                 truncated = penalty is not None
                 if truncated:
                     reward = penalty
-                if episode and (percentile or REWARD == "sota" or not first or truncated):  # binary: skip the first-score episode
+                if episode and (percentile or REWARD in ("sota", "absolute") or not first or truncated):  # binary: skip the first-score episode
                     out.append((episode, reward))
                 episode = []
         episode.append(rec)
+        if NOVAL_CAP and len(episode) >= NOVAL_CAP:  # a long stretch without a validate: reward 0
+            out.append((episode, 0.0))
+            episode = []
+    if NOVAL_END and ended and final_reward is None and len(episode) >= 3:  # stopped validating, then the trial ended
+        out.append((episode, 0.0))
+        episode = []
     if final_reward is not None and episode:
         if FINAL_REWARD == "val_delta" and board:
             best = (min(scores) if lower_is_better else max(scores)) if scores else None
@@ -501,9 +550,13 @@ def _seq_len(seg: list[dict]) -> int:
 
 def _eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float]]:
     """Unconsumed (segment, reward) pairs from closed episodes, oldest first, for trainer step `step`."""
+    if REWARD == "lab":
+        return _lab_eligible(consumed, step)
     directions = _directions()
     timeline = _sota_timeline(directions) if REWARD == "sota" else {}
     out: list[tuple[list[dict], float]] = []
+    hist: list[tuple] = []   # (close ts, (task, kind), reward, features) of completed episodes
+    meta: list[tuple] = []   # per emitted segment: ((task, kind), episode close ts, features)
     for f in sorted(SPOOL_DIR.glob("*.jsonl")):
         trial = f.stem
         if not _wanted(trial):
@@ -529,13 +582,23 @@ def _eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float]]:
                                     timeline.get(_competition(trial)))
         if MAX_EPISODE > 0:
             # validate episodes only (no final episode), the first MAX_EPISODE of them
+            ended = NOVAL_END and any(TRIALS_DIR.glob(f"{trial}/*/result.json"))
             episodes = _closed_episodes(records, direction == "lower", None, board,
-                                        sota=timeline.get(_competition(trial)))[:MAX_EPISODE]
+                                        sota=timeline.get(_competition(trial)), ended=ended)[:MAX_EPISODE]
             final = None
         if final is not None and episodes:
             _FINAL_IDS.update(c["id"] for c in episodes[-1][0])
-        for (calls, reward, complete), (_, own) in zip(_returns(episodes, final is not None), episodes):
-            steps = [c["weight_version"] for c in calls if c.get("weight_version") is not None]
+        t_start = min(((r.get("ts") or 0) for r in records), default=0.0)
+        best_so_far, calls_so_far = 0.0, 0
+        for ep_i, ((calls, reward, complete), (_, own)) in enumerate(zip(_returns(episodes, final is not None), episodes)):
+            ep_key = (_competition(trial), 0 if ep_i == 0 else 1)
+            ep_close = max((c.get("ts") or 0) for c in calls)
+            ep_feat = (_competition(trial), ep_i, best_so_far, calls_so_far, (ep_close - t_start) / 3600.0)
+            best_so_far = best_so_far + own if REWARD == "percentile" else max(best_so_far, own)
+            calls_so_far += len(calls)
+            if complete:
+                hist.append((ep_close, ep_key, reward, ep_feat))
+            steps = [_eff_version(c["weight_version"]) for c in calls if c.get("weight_version") is not None]
             if not complete:
                 # Waiting for the next episode's reward. Released with the sum so far on its
                 # last step before going stale, rather than dropped (no limit: it waits).
@@ -550,16 +613,216 @@ def _eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float]]:
                 if _seq_len(seg) > MAX_TOKENS:
                     continue
                 if MAX_STALENESS:
-                    steps = [c["weight_version"] for c in seg if c.get("weight_version") is not None]
+                    steps = [_eff_version(c["weight_version"]) for c in seg if c.get("weight_version") is not None]
                     if steps and step - min(steps) > int(MAX_STALENESS):
                         continue
                 _EPISODE_OF[seg[0]["id"]] = calls[0]["id"]
                 out.append((seg, reward))
+                meta.append((ep_key, ep_close, ep_feat))
+    if TASK_BASELINE and out:
+        out = _subtract_task_baseline(out, meta, hist)
     if os.environ.get("SPOOL_SORT") == "longest":  # memory tests: worst case first
         out.sort(key=lambda x: -_seq_len(x[0]))
     else:
         out.sort(key=lambda x: x[0][0].get("ts", 0))
     return out
+
+
+def _regression_baselines(meta, hist) -> list[float]:
+    """SPOOL_BASELINE=regression: for each emitted segment, the ridge prediction of its episode's reward from the
+    episodes that closed before it. Features: 1, the task's mean reward so far (shrunk to the global mean with
+    SPOOL_BASELINE_PRIOR pseudo-episodes), one-hot episode number (2..5), the trial's best so far, its square, best x
+    episode number, log(1 + calls so far), hours since the trial started. One time-ordered pass with running X'X and
+    X'y; below 50 earlier episodes the shrunk task mean is used."""
+    import math
+    import numpy as np
+
+    def feats(f, tmean):
+        _, k, best, calls, hours = f
+        return [1.0, tmean, *[1.0 if k == j else 0.0 for j in range(1, 5)], best, best * best, best * k,
+                math.log1p(calls), hours]
+
+    events = sorted([(h[0], 1, i) for i, h in enumerate(hist)] + [(m[1], 0, i) for i, m in enumerate(meta)])
+    d = 11
+    xtx, xty, n = np.zeros((d, d)), np.zeros(d), 0
+    task_sum: dict[str, float] = {}
+    task_n: dict[str, int] = {}
+    g_sum, cache = 0.0, {}
+    out = [0.0] * len(meta)
+    for t, is_hist, i in events:
+        f = hist[i][3] if is_hist else meta[i][2]
+        task = f[0]
+        g = g_sum / n if n else 0.0
+        tmean = (task_sum.get(task, 0.0) + BASELINE_PRIOR * g) / (task_n.get(task, 0) + BASELINE_PRIOR)
+        x = np.array(feats(f, tmean))
+        if not is_hist:
+            if n < 50:
+                out[i] = tmean
+            else:
+                if cache.get("n") != n:
+                    cache["w"] = np.linalg.solve(xtx + np.eye(d), xty); cache["n"] = n
+                out[i] = float(x @ cache["w"])
+            continue
+        r = hist[i][2]
+        xtx += np.outer(x, x); xty += x * r; n += 1
+        task_sum[task] = task_sum.get(task, 0.0) + r; task_n[task] = task_n.get(task, 0) + 1
+        g_sum += r
+    return out
+
+
+def _lab_score(records: list[dict], board, lower_is_better: bool) -> float:
+    """Best leaderboard percentile among the signed scores this session's OWN validate calls produced: a score counts
+    only in the call right after one whose tool call ran `validate <file>` (so a score read from someone else's log
+    does not count). 0 if it never validated."""
+    best = 0.0
+    ordered = sorted(records, key=lambda r: r.get("ts", 0))
+    for i, rec in enumerate(ordered):
+        raw = rec.get("observed_validate_scores") or []
+        if not raw:
+            continue
+        parent = next((p for p in reversed(ordered[:i]) if _extends(p, rec)), None)
+        if not (parent and parent.get("calls_validate")):
+            continue
+        for x in raw:
+            v = _to_score(x)
+            if v is not None and board:
+                best = max(best, _percentile(board, v, lower_is_better))
+    return best
+
+
+def _lab_store(base: str) -> list[dict]:
+    """The lab round's experiment records (the runner writes them into the trial's trajectory.json), each with
+    `_verified` = its score string if its signed line verifies against the task's score key, else None."""
+    import hashlib, hmac
+    comp = _competition(base)
+    key = None
+    for d in (os.environ.get("SCORE_KEYS_DIR"), str(TASKS_DIR)):
+        f = Path(d) / comp / "environment" / "score_key" if d else None
+        if f and f.is_file():
+            key = f.read_bytes().strip(); break
+    out = []
+    for t in TRIALS_DIR.glob(f"{base}/*/agent/trajectory.json"):
+        try:
+            store = json.loads(t.read_text()).get("store") or []
+        except Exception:
+            continue
+        for rec in store:
+            line = rec.get("signed") or ""
+            m = re.match(r"score=(\S+)\s+sig=([0-9a-f]{16})$", line)
+            ok = None
+            if m and key is not None:
+                want = hmac.new(key, f"{comp}:{m.group(1)}".encode(), hashlib.sha256).hexdigest()[:16]
+                ok = m.group(1) if hmac.compare_digest(m.group(2), want) else None
+            out.append({**rec, "_verified": ok})
+    return out
+
+
+def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float]]:
+    """SPOOL_REWARD=lab (src/rollout/lab_runner.py): once a lab round (trial) has ended, every phase-2 experiment's
+    segments get advantage R - mean(R of the phase-1 experiments), R = _lab_score. Phase-1 experiments are context
+    only and are not trained on. Use with CRITIC_FREE=1 (the advantage is passed as the reward)."""
+    import re as _re
+    tag_re = _re.compile(r"^(.*)-p([12])e(\d+)$")
+    directions = _directions()
+    groups: dict[str, dict[str, list[dict]]] = {}
+    for f in sorted(SPOOL_DIR.glob("*.jsonl")):
+        m = tag_re.match(f.stem)
+        if not m or not _wanted(m.group(1)):
+            continue
+        recs = []
+        for line in f.read_text().splitlines():
+            try:
+                recs.append(json.loads(line))
+            except Exception:
+                continue
+        groups.setdefault(m.group(1), {})[f"p{m.group(2)}e{m.group(3)}"] = recs
+    out: list[tuple[list[dict], float]] = []
+    for base, sessions in groups.items():
+        if not any(TRIALS_DIR.glob(f"{base}/*/result.json")):
+            continue  # the round is still running
+        direction = directions.get(_competition(base))
+        if direction is None:
+            continue
+        board = _leaderboard(_competition(base))
+        R = {tag: _lab_score(recs, board, direction == "lower") for tag, recs in sessions.items()}
+        # Scores recorded through `experiments validate` (the signed line is kept in the record): they also count when
+        # the validate was the experiment's last call, which the forwarder never sees. Signatures are verified with
+        # the task's key; a phase-2 score exactly equal to a phase-1 score is ignored (a copied record, not a result).
+        p1_scores: set[str] = set()
+        store = _lab_store(base)
+        for rec in store:
+            if str(rec.get("experiment", "")).startswith("exp_p1_") and rec.get("_verified"):
+                p1_scores.add(rec["_verified"])
+        for rec in store:
+            m2 = _re.match(r"^exp_p([12])_(\d+)$", str(rec.get("experiment", "")))
+            v = rec.get("_verified")
+            if not (m2 and v) or (m2.group(1) == "2" and v in p1_scores):
+                continue
+            tag = f"p{m2.group(1)}e{m2.group(2)}"
+            x = _to_score(v)
+            if x is not None and board and tag in R:
+                R[tag] = max(R[tag], _percentile(board, x, direction == "lower"))
+        prior = [r for tag, r in R.items() if tag.startswith("p1")]
+        if not prior:
+            continue
+        mean_prior = sum(prior) / len(prior)
+        for tag, recs in sessions.items():
+            if not tag.startswith("p2") or any(r.get("capture_gap") for r in recs):
+                continue
+            adv = R[tag] - mean_prior
+            calls = sorted(recs, key=lambda r: r.get("ts", 0))
+            _STATS[calls[0]["id"]] = {"reward": R[tag], "calls": len(calls), "partial": False} if calls else None
+            for seg in _segments(calls):
+                if seg[0]["id"] in consumed:
+                    continue
+                if not all(c.get("ids_logprobs_aligned") and c.get("response_token_ids") for c in seg):
+                    continue
+                if _seq_len(seg) > MAX_TOKENS:
+                    continue
+                if MAX_STALENESS:
+                    steps = [_eff_version(c["weight_version"]) for c in seg if c.get("weight_version") is not None]
+                    if steps and step - min(steps) > int(MAX_STALENESS):
+                        continue
+                _EPISODE_OF[seg[0]["id"]] = calls[0]["id"]
+                out.append((seg, adv))
+        _log(f"lab round {base}: phase-1 R {[round(r, 3) for t, r in sorted(R.items()) if t.startswith('p1')]} "
+             f"mean {mean_prior:.3f}; phase-2 R {[round(r, 3) for t, r in sorted(R.items()) if t.startswith('p2')]}")
+    out.sort(key=lambda x: x[0][0].get("ts", 0))
+    return out
+
+
+def _subtract_task_baseline(out, meta, hist):
+    """reward - b from episodes that closed before each segment's episode (see SPOOL_TASK_BASELINE / SPOOL_BASELINE)."""
+    if BASELINE_KIND == "regression":
+        bs = _regression_baselines(meta, hist)
+        adjusted = [(seg, reward - b) for (seg, reward), b in zip(out, bs)]
+        if ADV_CENTER and adjusted:
+            mean_adv = sum(a for _, a in adjusted) / len(adjusted)
+            adjusted = [(seg, a - mean_adv) for seg, a in adjusted]
+        _log(f"regression baseline: {len(out)} segments, mean reward {sum(r for _, r in out) / len(out):.3f}, "
+             f"mean baseline {sum(bs) / len(bs):.3f}, mean advantage {sum(a for _, a in adjusted) / len(adjusted):+.3f}")
+        return adjusted
+    hist.sort(key=lambda h: h[0])
+    times = [h[0] for h in hist]
+    by_key: dict[tuple, list[tuple[float, float]]] = {}
+    for t, k, r, _f in hist:
+        by_key.setdefault(k, []).append((t, r))
+    cum = [0.0]
+    for _, _, r, _f in hist:
+        cum.append(cum[-1] + r)
+    adjusted, bs = [], []
+    for (seg, reward), (key, close, _feat) in zip(out, meta):
+        n_all = bisect.bisect_left(times, close)               # episodes that closed strictly before this one
+        g = cum[n_all] / n_all if n_all else 0.0               # global mean so far
+        prev = [r for t, r in by_key.get(key, []) if t < close][-BASELINE_N:]
+        b = (sum(prev) + BASELINE_PRIOR * g) / (len(prev) + BASELINE_PRIOR) if (prev or n_all) else 0.0
+        adjusted.append((seg, reward - b)); bs.append(b)
+    if ADV_CENTER and adjusted:
+        mean_adv = sum(a for _, a in adjusted) / len(adjusted)
+        adjusted = [(seg, a - mean_adv) for seg, a in adjusted]
+    _log(f"task baseline: {len(out)} segments, mean reward {sum(r for _, r in out) / len(out):.3f}, "
+         f"mean baseline {sum(bs) / len(bs):.3f}, mean advantage {sum(a for _, a in adjusted) / len(adjusted):+.3f}")
+    return adjusted
 
 
 def _load_consumed() -> set[str]:
