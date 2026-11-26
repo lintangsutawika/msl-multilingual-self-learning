@@ -9,8 +9,11 @@
 # PHASES (default "trial lab load"):
 #   trial  two real harbor trials (CondensingOpenHandsSDK) through stub -> forwarder -> spool; grading; job-style end
 #   lab    one lab round (DISPATCH_LAB=1, K=M=1)
-#   load   forwarder load (synthetic sessions at several concurrencies) and dispatcher load (fake harbor, many trials),
-#          then SIGTERM shutdown of a client with trials in flight
+#   load   forwarder load: synthetic sessions at several concurrencies (and once with a 100-connection pool)
+#   disp   dispatcher load: fake harbor (real harbor import), DISP_CONCURRENT trials, then SIGTERM with all in flight
+#   pool   slow upstream (20 s per call), 512 sessions: forwarder connection pool 2048 vs httpx's old default 100
+#   cpu    CPU share of forwarder / stub / load generator at saturation (which one is the limit)
+#   real8  8 real trials at once (local pods): harbor process RSS/CPU on the client
 # Results: logs/port-smoke-<job>/ (summary.txt) and runs/port-smoke-<job>-*/.
 set -uo pipefail
 export PATH="/opt/pbs/bin:${PATH}"
@@ -20,7 +23,7 @@ JOBTAG="${PBS_JOBID:-local-$$}"; JOBTAG="${JOBTAG%%.*}"
 OUT="${REPO_ROOT}/logs/port-smoke-${JOBTAG}"; mkdir -p "$OUT"
 S="${MSL_STORE:-/groups/gai51740/aci18914wh/msl/runs}"
 T="${TASKS:-/groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-nokaggle/tasks}"
-PHASES="${PHASES:-trial lab load}"
+PHASES="${PHASES:-trial lab load disp}"
 SUM="$OUT/summary.txt"
 say() { echo "[smoke $(date +%H:%M:%S)] $*" | tee -a "$SUM"; }
 MAIN_CHECKOUT="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
@@ -130,17 +133,19 @@ if [[ " $PHASES " == *" load "* ]]; then
     --turns "${LOAD_TURNS:-10}" --history-kb "${LOAD_HISTORY_KB:-200}" --spool "$S/$RUN-pool100/spool" --tag lt512old 2>&1 | sed 's/^/[pool=100] /' | tee -a "$SUM"
   kill -TERM "$CLIENT_PID"; wait "$CLIENT_PID"
   stop_stub
+fi
 
-  say "== phase load: dispatcher with fake harbor (FAKE_HARBOR_IMPORT=1: real import cost)"
+if [[ " $PHASES " == *" disp "* ]]; then
+  say "== phase disp: dispatcher with fake harbor (FAKE_HARBOR_IMPORT=1: real import cost)"
   start_stub 1.0 1.0 64
   printf '#!/bin/bash\nexec %q %q "$@"\n' "$PY" "$REPO_ROOT/src/port/fake_harbor.py" > "$OUT/fake_harbor"; chmod +x "$OUT/fake_harbor"
   RUN="port-smoke-${JOBTAG}-disp"
   N="${DISP_CONCURRENT:-256}"
   client "$RUN" "$OUT/client-disp.log" SANDBOX=hpcsb PORT=30040 DISPATCH_HARBOR="$OUT/fake_harbor" FAKE_HARBOR_IMPORT=1 \
-    FAKE_HARBOR_BASE=http://127.0.0.1:30240 FAKE_HARBOR_CALLS=6 FAKE_HARBOR_SECS=10 \
+    FAKE_HARBOR_BASE=http://127.0.0.1:30240 FAKE_HARBOR_CALLS=6 FAKE_HARBOR_SECS="${FAKE_SECS:-40}" \
     DISPATCH_TASKS=all DISPATCH_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" DISPATCH_ROUNDS=0 DISPATCH_MAX_CONCURRENT="$N" \
     DISPATCH_LAUNCH_BATCH="${DISP_BATCH:-64}" DISPATCH_TICK=5 DISPATCH_STATUS_SECS=20 DISPATCH_STOP_GRACE=30
-  for i in $(seq 1 30); do
+  for i in $(seq 1 "${DISP_SAMPLES:-30}"); do
     sleep 10
     say "t=$((i * 10))s harbor procs $(pgrep -fc fake_harbor.py) rss $(ps -u "$USER" -o rss=,args= | grep fake_harbor.py | grep -v grep | awk '{s+=$1} END {printf "%.1f GB", s/1048576}') load $(cut -d' ' -f1 /proc/loadavg) mem_used $(free -g | awk '/Mem:/{print $3}') GB"
   done
@@ -157,6 +162,56 @@ print(f"  fake trials finished: {len(res)}, calls ok {sum(r['calls_ok'] for r in
       f"records {sum(sum(1 for _ in open(f)) for f in sp)}")
 PY
   curl -s "http://127.0.0.1:${STUB_PORT}/stats" | tee -a "$SUM"; echo | tee -a "$SUM"
+  stop_stub
+fi
+if [[ " $PHASES " == *" pool "* ]]; then
+  say "== phase pool: slow upstream (20 s/call), 512 sessions x 3 calls"
+  start_stub 20 0 16
+  for conns in 2048 100; do
+    RUN="port-smoke-${JOBTAG}-pool${conns}"
+    client "$RUN" "$OUT/client-pool$conns.log" SANDBOX=hpcsb PORT=30050 FWD_MAX_CONNECTIONS=$conns RELAY_REQUEST_TIMEOUT=120
+    for _ in $(seq 1 60); do [ -f "$S/$RUN/endpoint.env" ] && grep -q "probe ok\|PROBE FAILED" "$OUT/client-pool$conns.log" && break; sleep 5; done
+    "$PY" src/port/load_forwarder.py --url http://127.0.0.1:30250 --endpoint-env "$S/$RUN/endpoint.env" --sessions 512 \
+      --turns 3 --history-kb 10 --spool "$S/$RUN/spool" --tag pool$conns 2>&1 | sed "s/^/[FWD_MAX_CONNECTIONS=$conns RELAY_REQUEST_TIMEOUT=120] /" | tee -a "$SUM"
+    kill -TERM "$CLIENT_PID"; wait "$CLIENT_PID"
+  done
+  stop_stub
+fi
+
+if [[ " $PHASES " == *" cpu "* ]]; then
+  say "== phase cpu: 512 sessions, 200 KB histories, CPU per process"
+  start_stub 1.5 1.0 64
+  RUN="port-smoke-${JOBTAG}-cpu"
+  client "$RUN" "$OUT/client-cpu.log" SANDBOX=hpcsb PORT=30060
+  for _ in $(seq 1 60); do [ -f "$S/$RUN/endpoint.env" ] && grep -q "probe ok\|PROBE FAILED" "$OUT/client-cpu.log" && break; sleep 5; done
+  "$PY" src/port/load_forwarder.py --url http://127.0.0.1:30260 --endpoint-env "$S/$RUN/endpoint.env" --sessions 512 \
+    --turns 10 --history-kb 200 --spool "$S/$RUN/spool" --tag cpu 2>&1 | tee -a "$SUM" &
+  LG=$!
+  for i in 1 2 3 4 5 6; do
+    sleep 15
+    say "cpu% (top 3 s): $(top -b -n 2 -d 3 -u "$USER" | awk '/^top -/{n++} n==2 && /python|node_forw/' | sort -k9 -rn | head -4 | awk '{printf "%s %s%% | ", $1, $9}')"
+    ps -u "$USER" -o pid=,pcpu=,args= | grep -E "node_forwarder|stub_llm|load_forwarder" | grep -v grep | awk '{printf "  pid %s avg %s%% %s %s\n", $1, $2, $4, $5}' | tee -a "$SUM"
+  done
+  wait $LG
+  kill -TERM "$CLIENT_PID"; wait "$CLIENT_PID"
+  stop_stub
+fi
+
+if [[ " $PHASES " == *" real8 "* ]]; then
+  say "== phase real8: 8 real trials at once, local pods"
+  start_stub 3 3
+  RUN="port-smoke-${JOBTAG}-real8"
+  client "$RUN" "$OUT/client-real8.log" SANDBOX=hpcsb PORT=30070 DISPATCH_TASKS=playground-series-s3e5,playground-series-s3e22,playground-series-s3e3,playground-series-s3e9,home-data-for-ml-course,tabular-playground-series-jul-2021,poker-rule-induction,playground-series-s3e1 \
+    DISPATCH_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" DISPATCH_ROUNDS=1 DISPATCH_MAX_CONCURRENT=8 MAX_ITERATIONS=20 DISPATCH_TRIAL_TIMEOUT=3600 DISPATCH_TICK=5
+  T0=$(date +%s)
+  while kill -0 "$CLIENT_PID" 2>/dev/null; do
+    sleep 15
+    n=$(ps -u "$USER" -o args= | grep -c "[b]in/harbor run")
+    [ "$n" -gt 0 ] && say "t=$(( $(date +%s) - T0 ))s harbor run procs $n, rss $(ps -u "$USER" -o rss=,args= | grep '[b]in/harbor run' | awk '{s+=$1} END {printf "%.2f GB", s/1048576}'), cpu $(ps -u "$USER" -o pcpu=,args= | grep '[b]in/harbor run' | awk '{s+=$1} END {printf "%.0f%%", s}') (avg since start), load $(cut -d' ' -f1 /proc/loadavg)"
+  done
+  wait "$CLIENT_PID"
+  say "real8 client exited after $(( $(date +%s) - T0 ))s; leftover procs: $(procs | wc -l)"
+  check_run "$S/$RUN" | grep -E "result|spool" 
   stop_stub
 fi
 say "done"

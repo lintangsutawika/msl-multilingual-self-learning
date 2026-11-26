@@ -276,8 +276,8 @@ start_watcher() {
 }
 WATCH_PID=""
 if [ -n "${LATEST_FILE:-}" ]; then
-  if [ -z "${POOL_SPEC:-}" ] && [ -z "$UPSTREAM_ADMIN_FILE" ]; then
-    log "LATEST_FILE set but no admin key for ${UPSTREAM} (UPSTREAM_ADMIN_KEY_FILE): NOT hot-swapping weights"
+  if [ -z "${POOL_SPEC:-}" ] && { [ -z "$UPSTREAM_ADMIN_FILE" ] || [ -z "$UPSTREAM_KEY_FILE" ]; }; then
+    log "LATEST_FILE set but no keys for ${UPSTREAM} (UPSTREAM_API_KEY_FILE + UPSTREAM_ADMIN_KEY_FILE): NOT hot-swapping weights"
   else start_watcher; log "weight watcher on ${LATEST_FILE}"; fi
 fi
 
