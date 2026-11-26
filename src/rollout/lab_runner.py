@@ -36,10 +36,12 @@ if not PROMPT_FILE.is_file():
 
 def lab_prompt(instruction: str, d: Path) -> str:
     """The task instruction for one experiment: its Workflow section replaced by the lab workflow, the single-agent
-    "keep iterating" rule dropped, the time budget set to this experiment's cap, the final-submission path made the
+    "keep iterating" rule dropped, the time budget set to this experiment's cap, the metric direction filled in, the final-submission path made the
     experiment's own. Identical for every phase (only the record's contents differ)."""
     minutes = max(1, round(float(os.environ.get("LAB_EXP_MAX_SECONDS", "5400")) / 60))
-    lab = PROMPT_FILE.read_text().replace("{dir}", str(d)).replace("{minutes}", str(minutes)).strip()
+    direction = "lower" if os.environ.get("LAB_LOWER_IS_BETTER") == "1" else "higher"
+    lab = (PROMPT_FILE.read_text().replace("{dir}", str(d)).replace("{minutes}", str(minutes))
+           .replace("{direction}", direction).strip())
     text = instruction
     m = re.search(r"(?ms)^# Workflow\b.*?(?=^# |\Z)", text)
     text = text[:m.start()] + lab + "\n\n" + text[m.end():] if m else text.rstrip() + "\n\n" + lab + "\n"

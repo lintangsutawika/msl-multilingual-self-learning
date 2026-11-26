@@ -16,5 +16,5 @@ variants of it) and record what you learned, so that later experiments can build
 4. When your idea is tested (it worked, it failed, or it stopped improving), finish. Do not drift into unrelated
    ideas: later experiments will pick those up from the record.
 
-Your experiment is scored by the best validated score it reaches. Only scores of submissions in your own directory
+Your experiment is scored by the best validated score it reaches ({direction} is better for this task). Only scores of submissions in your own directory
 count; resubmitting another experiment's file earns nothing. Time budget: about {minutes} minutes.
