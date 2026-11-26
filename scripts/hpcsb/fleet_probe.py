@@ -1,8 +1,8 @@
 """End-to-end probe of a sandbox-host fleet from this node, without a model or harbor.
 
 Starts one pod on the fleet (HPCSB_FLEET_SPEC or --spec) from a prepared image, then checks exec, upload/download, the
-upstream dial-back and the in-pod name/port mapping that HpcSandboxEnvironment sets up: a tiny HTTP server on a unix
-socket here plays the forwarder, and the pod calls it as http://llm:39317/... Prints one JSON line; exit 0 if all ok.
+upstream dial-back and the URL mapping that HpcSandboxEnvironment applies: a tiny HTTP server on a unix
+socket here plays the forwarder, and the pod calls it through LLM_BASE_URL=http://llm:39317/... as rewritten by the env Prints one JSON line; exit 0 if all ok.
 
     .venv/bin/python scripts/hpcsb/fleet_probe.py --spec configs/sandboxhost/msl-fleet-smoke.json \
         --image /groups/gai51740/aci18914wh/msl/hpc-sandbox-images/prepared/<sig>.sif
@@ -64,20 +64,22 @@ async def main() -> int:
             await sb.download("/tmp/probe", Path(td) / "dir")
             out["roundtrip"] = ((Path(td) / "back.txt").read_text() == "hello fleet\n"
                                 and (Path(td) / "dir" / "up.txt").is_file())
-        # the env's own setup of names + port relay, on this sandbox
+        # the env's own URL mapping (http://llm:39317 -> the pod's route), applied as its exec() does
         env = hse.HpcSandboxEnvironment.__new__(hse.HpcSandboxEnvironment)
-        env._sandbox, env._exec_timeout_s, env.logger = sb, 600.0, logging.getLogger("probe")
+        env._sandbox = sb
         env._upstreams = hse.parse_upstreams(f"llm={sock}@{a.port}")
-        env._infra = None
-        env._remote = True
-        await env._remote_upstream_names()
+        env._remote_upstream_urls()
+        agent_env = {k: env._rewrite(v) for k, v in
+                     {"LLM_BASE_URL": f"http://llm:{a.port}/sessions/probe-p1e1/v1"}.items()}
+        out["rewritten"] = agent_env["LLM_BASE_URL"]
         with tempfile.TemporaryDirectory() as td:
             call = Path(td) / "call.py"
-            call.write_text("import urllib.request\nprint(urllib.request.urlopen("
-                            f"'http://llm:{a.port}/sessions/probe-p1e1/v1/models', timeout=30).read().decode())\n")
+            call.write_text("import os, urllib.request\nprint(urllib.request.urlopen("
+                            "os.environ['LLM_BASE_URL'] + '/models', timeout=30).read().decode())\n")
             call.chmod(0o644)
             await sb.upload(call, "/tmp/probe/call.py")
-        r = await sb.exec(["/bin/sh", "-c", "chmod 755 /tmp/probe; python3 /tmp/probe/call.py"], timeout_s=120)
+        r = await sb.exec(["/bin/sh", "-c", "chmod 755 /tmp/probe; python3 /tmp/probe/call.py"], timeout_s=120,
+                          env=agent_env)
         out["model_path"] = {"exit": r.exit_code, "stdout": r.stdout[-300:], "stderr": r.stderr[-300:]}
         out["ok"] = bool(out["roundtrip"] and r.exit_code == 0 and "/sessions/probe-p1e1/v1/models" in r.stdout)
     finally:

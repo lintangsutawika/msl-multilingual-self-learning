@@ -69,9 +69,9 @@ instead of this node. HPCSB_LOCAL_SLOTS=<n> (default 0) keeps up to n pods of th
 flock count, held for the pod's life); the rest go to the fleet. Everything else is the same trial: prepared images
 (read in place from /groups, not staged), replayed build steps and COPYs (uploaded), CMD/ENTRYPOINT, the sudo bridge,
 uploads/downloads. Upstreams (`llm` = the forwarder's unix socket here) are relayed by the host back to this process
-over TCP (token-authenticated dial-back); the pod gets them on the fleet's route ports (127.0.0.1:18080...), so after
-start we map each upstream name to 127.0.0.1 in /etc/hosts and run src/sandbox/msl_port_relay.py as root to serve
-http://<name>:<port> (e.g. http://llm:39317) unchanged. HPCSB_PLACE_TIMEOUT_S (default 3600): how long a start waits
+over TCP (token-authenticated dial-back); the pod gets them on the fleet's route ports (127.0.0.1:18080...) and its
+/etc/hosts is read-only, so every exec's env and command get http://<name>:<port> (http://llm:39317, as in the agent's
+LLM_BASE_URL) rewritten to the route. HPCSB_PLACE_TIMEOUT_S (default 3600): how long a start waits
 for a free fleet slot.
 
 Infrastructure failures: a lost sandbox (its fleet host died or was stopped, or hpc-sandbox reports the local sandbox
@@ -109,9 +109,6 @@ _STAGED: dict[str, Path] = {}
 _STAGE_LOCKS: dict[str, asyncio.Lock] = {}
 #: Written into the trial dir when the trial's sandbox was lost (an infrastructure failure, never a score).
 INFRA_MARKER = "infra_failure.json"
-#: Pod files of the remote-pod port relay (see the module docstring).
-_RELAY_PATH = "/opt/msl-relay/relay.py"
-_RELAY_LOG = "/var/log/msl-relay.log"
 
 
 class SandboxInfraError(RuntimeError):
@@ -463,6 +460,7 @@ class HpcSandboxEnvironment(BaseEnvironment):
         self._local_slot: int | None = None
         self._lost_sandbox: Any = None
         self._infra: str | None = None
+        self._url_rewrites: list[tuple[str, str]] = []
 
     # --- harbor contract -----------------------------------------------------------------------
 
@@ -639,7 +637,7 @@ class HpcSandboxEnvironment(BaseEnvironment):
             await self._run_setup_files()
             await self._upload_environment_dir_after_start()
             if self._remote:
-                await self._remote_upstream_names()
+                self._remote_upstream_urls()
             await self._msl_post_start()
             if not self.capabilities.mounted:
                 # MSL: harbor writes the agent's log as the task's (unprivileged) agent user: > /logs/agent/steps.jsonl.
@@ -728,35 +726,22 @@ class HpcSandboxEnvironment(BaseEnvironment):
         self.logger.info(f"hpc-sandbox: pod {self._sandbox.id} on fleet {client.spec['fleet_id']} "
                          f"{self._sandbox.host.label} in {time.monotonic() - t0:.1f}s")
 
-    async def _remote_upstream_names(self) -> None:
-        """A fleet pod has its upstreams on the fleet's route ports (http://127.0.0.1:18080...) and no host aliases:
-        resolve each upstream name to 127.0.0.1 and relay its agent-facing port (llm:39317) to the route port, so
-        the pod looks like a local one to the agent."""
-        if not self._upstreams or not getattr(self._sandbox, "routes", None):
-            return
-        pairs: list[str] = []
+    def _remote_upstream_urls(self) -> None:
+        """A fleet pod has its upstreams on the fleet's route ports (http://127.0.0.1:18080...), no host aliases and a
+        read-only /etc/hosts, so http://llm:39317 does not resolve in it. Every exec's environment and command get
+        http://<name>:<port> rewritten to the route (LLM_BASE_URL reaches the agent through the exec env)."""
+        self._url_rewrites = []
         for name, (_, port) in self._upstreams.items():
-            route = self._sandbox.routes.get(name)
+            route = (getattr(self._sandbox, "routes", None) or {}).get(name)
             if not route:
                 raise RuntimeError(f"fleet pod has no route for upstream {name!r} (routes {self._sandbox.routes})")
-            rport = int(route.rstrip("/").rsplit(":", 1)[1])
-            if port and port != rport:
-                pairs.append(f"{port}:{rport}")
-        names = " ".join(shlex.quote(n) for n in self._upstreams)
-        script = (f"for n in {names}; do grep -qE \"[[:space:]]$n( |$)\" /etc/hosts || "
-                  "printf '127.0.0.1\\t%s\\n' \"$n\" >> /etc/hosts || exit 3; done")
-        if pairs:
-            await self._root_exec(f"mkdir -p {Path(_RELAY_PATH).parent}", timeout_s=60)
-            await self._sandbox.upload(Path(__file__).resolve().parent / "msl_port_relay.py", _RELAY_PATH)
-            script += (f" && chown -R root:root {Path(_RELAY_PATH).parent} && chmod 700 {Path(_RELAY_PATH).parent} && "
-                       "PY=$(command -v python3 || echo /usr/local/bin/python3) && "
-                       f"nohup setsid \"$PY\" -I {_RELAY_PATH} {' '.join(pairs)} > {_RELAY_LOG} 2>&1 < /dev/null & "
-                       f"for i in $(seq 1 100); do grep -q relaying {_RELAY_LOG} 2>/dev/null && exit 0; sleep 0.1; done; "
-                       f"echo 'port relay did not start' >&2; cat {_RELAY_LOG} >&2; exit 1")
-        r = await self._root_exec(script, timeout_s=60)
-        if r.exit_code != 0:
-            raise RuntimeError(f"upstream names/port relay in the fleet pod failed (exit {r.exit_code}): "
-                               f"{(r.stderr or r.stdout or '')[-500:]}")
+            if port:
+                self._url_rewrites.append((f"//{name}:{port}", "//" + route.rstrip("/").split("//", 1)[1]))
+
+    def _rewrite(self, text: str) -> str:
+        for old, new in self._url_rewrites:
+            text = text.replace(old, new)
+        return text
 
     # --- infrastructure failures ------------------------------------------------------------------
 
@@ -874,10 +859,14 @@ class HpcSandboxEnvironment(BaseEnvironment):
             who = (f"$(getent passwd {resolved} | cut -d: -f1)" if isinstance(resolved, int)
                    else shlex.quote(str(resolved)))
             command = f"su {who} -s /bin/bash -c {shlex.quote(command)}"
+        merged = self._merge_env(env) or None
+        if self._url_rewrites:  # fleet pod: http://llm:39317 -> its route (see _remote_upstream_urls)
+            command = self._rewrite(command)
+            merged = {k: self._rewrite(v) for k, v in merged.items()} if merged else merged
         r = await self._guard(self._sandbox.exec(
             ["/bin/sh", "-c", _BASH_OR_SH, "sh", command],
             timeout_s=float(timeout_sec) if timeout_sec else self._exec_timeout_s,
-            env=self._merge_env(env) or None,
+            env=merged,
             cwd=cwd,
         ))
         if r.timed_out:

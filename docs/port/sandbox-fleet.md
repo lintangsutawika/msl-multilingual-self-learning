@@ -11,8 +11,8 @@ pod runs changes.
  harbor run ... -e src.sandbox.hpc_sandbox_env:HpcSandboxEnvironment            python -m harnessforge.sandboxhost serve
    start/exec/upload/download/stop ------------- TCP, HMAC token ----------->   PodSingularityProvider -> pod
    UpstreamRelay (one per harbor process) <------ dial-back per model call --   pod 127.0.0.1:18080 -> host socket
-     -> forwarder unix socket (llm.sock) -> SGLang; spool                       in pod: llm -> 127.0.0.1 (/etc/hosts),
-                                                                                  msl_port_relay 39317 -> 18080
+     -> forwarder unix socket (llm.sock) -> SGLang; spool                       exec env: http://llm:39317
+                                                                                  rewritten to http://127.0.0.1:18080
 ```
 
 ## Interface
@@ -23,7 +23,7 @@ pod runs changes.
 | `HPCSB_LOCAL_SLOTS` | default 0. With a fleet, up to this many pods of the batch job stay on the local node (a node-wide flock count, held for the pod's life). The rest go to the fleet. |
 | `HPCSB_PLACE_TIMEOUT_S` | default 3600. How long a start waits for a free fleet slot. harbor's environment-start timeout (600 s) applies too, so size the fleet so that this wait is not needed. |
 | `HPCSB_MAX_STARTING` | the client-side start cap. dispatch.py's default is 32 with a fleet and 8 without. Each host also caps its own starts (`provider_options.max_starting`). |
-| spec template | `configs/sandboxhost/msl-fleet.json` (fleet_id `sbh-msl`, 16 hosts x 4 slots, rt_HC, 72 h). Smoke test: `configs/sandboxhost/msl-fleet-smoke.json` (`sbh-msl-smoke`, 2 x 1, 6 h). |
+| spec template | `configs/sandboxhost/msl-fleet.json` (fleet_id `sbh-msl`, 16 hosts x 4 slots, rt_HC, 72 h). Smoke test: `configs/sandboxhost/msl-fleet-smoke.json` (`sbh-msl-smoke`, 2 x 2, 6 h). |
 | control | `scripts/sandbox_fleet.sh start|status|wait|drain|stop <spec>` (login-node safe). |
 | infra marker | `<trial dir>/infra_failure.json`. The trainer skips these trials (`spool_rollout._infra_failed`). |
 
@@ -75,10 +75,11 @@ watchdog (`memory_mb` of the spec), not a cgroup, so over-packing a host slows e
 4. **Model calls.** `HPCSB_UPSTREAMS` names the forwarder's unix socket. The host makes its own socket for it and
    relays each connection over TCP to the `UpstreamRelay` that this harbor process runs (token-authenticated
    dial-back), which connects it to `llm.sock`. Inside the pod the fleet exposes the upstream at
-   `127.0.0.1:18080`. The env therefore adds `127.0.0.1 llm` to the pod's `/etc/hosts` and starts
-   `src/sandbox/msl_port_relay.py` as root (`/opt/msl-relay`, log `/var/log/msl-relay.log`) to relay 39317 to
-   18080, so `http://llm:39317/sessions/<trial>-p<phase>e<k>/v1` works unchanged and the spool gets the same session
-   ids.
+   `127.0.0.1:18080`, and the pod's `/etc/hosts` is read-only (no `llm` alias can be added). So for a fleet pod the
+   env rewrites `http://llm:39317` to `http://127.0.0.1:18080` in every `exec`'s environment and command (harbor
+   passes `LLM_BASE_URL` to the agent through the exec env). The session path is unchanged, so the forwarder files
+   calls under the same session ids `<trial>-p<phase>e<k>`. Anything that hard-codes `llm:39317` in a file inside
+   the pod, and does not get it from the environment, will not resolve.
 5. **End.** The agent's logs and trajectory are downloaded and `tests/` is uploaded and run, all through the same
    calls. Then the pod is stopped. If the harbor process dies without stopping it, the host stops it after
    `lease_s` (900 s) without a renewal. The client renews every 60 s.
@@ -101,11 +102,13 @@ watchdog (`memory_mb` of the spec), not a cgroup, so over-packing a host slows e
   `harnessforge_src` = `~/hf-dev/train/harnessforge-dppo/src`. That checkout belongs to MHO, so do not edit it. The
   client imports only `harnessforge.sandboxhost.{wire,net,fleet}` (stdlib-only) from the same checkout. That way the
   client and the hosts always speak the same protocol, and our harbor venv needs no platoon.
-- **python3 in the image.** The port relay and the sudo bridge need `python3` in the task image. All MLE-Dojo images
-  have it.
+- **python3 in the image.** The sudo bridge needs `python3` in the task image, as it does for local pods. All
+  MLE-Dojo images have it.
 - **Secrets on the wire.** Uploads (including `score_key`) and the exec environment (the relay secret as
   `LLM_API_KEY`) cross the cluster network in plaintext TCP, authenticated by the fleet token. This is the same as
   MHO.
 - **PBS logs** appear only when a host job ends. Watch `hosts/<i>.json` (`status`) instead.
-- **No daemon change was needed.** The fleet's pods have fixed route ports (18080...) and no host aliases. We fix
-  that inside the pod (step 4), not in harnessforge.
+- **No daemon change was needed.** The fleet's pods have fixed route ports (18080...), no host aliases and a read-only
+  `/etc/hosts`. The URL rewrite handles that on the client side. A daemon option for `hosts`/`upstream_ports`
+  (hpc_sandbox's PodSpec already has both) would let the in-pod URL stay `llm:39317`. That would be a small
+  harnessforge change, but it was not needed.
