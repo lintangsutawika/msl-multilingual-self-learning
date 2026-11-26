@@ -19,7 +19,7 @@ policy {id, path, base_model}, spec {nodes, gpus_per_node, tp, served_name, max_
 launcher}) plus optional "msl": {"router_api_key": false}. See configs/pool/msl-pool.json.
 
 CLI (stdlib only; run with python >= 3.10, e.g. ~/.local/bin/python3.12; scripts/port/pool.sh wraps it):
-    msl_pool.py start   <spec> [--no-wait]
+    msl_pool.py start   <spec> [--no-wait] [--from-latest <trainer run>/LATEST]
     msl_pool.py wait    <spec>
     msl_pool.py status  <spec> [--json]
     msl_pool.py versions <spec>                  # {engine_url: weight_version}, floor
@@ -273,7 +273,15 @@ def resync(cfg: dict[str, Any], extra_files: list[str | Path] = ()) -> dict[str,
 
 
 # ----------------------------------------------------------------------------- lifecycle
-def start(cfg: dict[str, Any], *, wait: bool = True) -> str:
+def start(cfg: dict[str, Any], *, wait: bool = True, from_latest: str | None = None) -> str:
+    """from_latest: a trainer LATEST file; the engines then start on that checkpoint and version (a pool
+    restarted mid-run must not serve the base model as version 0 until the watcher's first swap)."""
+    if from_latest:
+        lt = json.loads(Path(from_latest).read_text())
+        pol = dict(cfg["policy"])
+        pol.setdefault("base_model", pol["path"])
+        pol.update(id=str(int(lt["version"])), path=str(lt["path"]))
+        cfg = {**cfg, "policy": pol}
     d = pool_dir(cfg)
     if d.exists() and d.pool().get("status") not in ("stopped", None):
         raise PoolError(f"pool {cfg['pool_id']!r} already exists at {d.dir} (stop it first)")
@@ -297,9 +305,43 @@ def start(cfg: dict[str, Any], *, wait: bool = True) -> str:
     return f"submitted {d.pool().get('jobs')}"
 
 
+def _reap_local(procs: list[tuple[str, int]]) -> list[int]:
+    """Local launcher only: the node agent kills its engines one by one (up to 30 s each) but LocalLauncher
+    SIGKILLs the agent's group after 30 s, which orphaned engines (they hold their GPUs). Kill whatever of
+    this host's engine/router processes is still alive (checked by command line, so a reused pid is safe)."""
+    import signal
+    import socket
+    killed = []
+    for host, pid in procs:
+        if host != socket.gethostname() or not pid:
+            continue
+        try:
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        except OSError:
+            continue
+        if "keyed_launch.py" in cmd or "sglang" in cmd:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+                killed.append(pid)
+            except (ProcessLookupError, PermissionError):
+                pass
+    return killed
+
+
 def stop(cfg: dict[str, Any]) -> None:
     p = get_pool(cfg)
+    procs = []
+    for n in pool_dir(cfg).nodes().values():
+        procs += [(n.get("host"), e.get("pid")) for e in n.get("engines", [])]
+    r = pool_dir(cfg).router()
+    if r:
+        procs.append((r.get("host"), r.get("pid")))
     p.stop()
+    if (cfg.get("spec", {}).get("launcher") or {}).get("kind") == "local":
+        time.sleep(5)
+        killed = _reap_local(procs)
+        if killed:
+            log(f"killed {len(killed)} orphaned engine/router process groups: {killed}")
     shutil.rmtree(key_dir(cfg), ignore_errors=True)
 
 
@@ -311,6 +353,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-wait", action="store_true")
     ap.add_argument("--no-drain", action="store_true")
     ap.add_argument("--no-stagger", action="store_true", help="load: all engines at once")
+    ap.add_argument("--from-latest", help="start: serve the checkpoint a trainer LATEST file names, as its version")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--version-file", action="append", default=[],
                     help="load/resync: also write the floor version here (e.g. <run>/weight_version)")
@@ -318,7 +361,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = read_spec(a.spec)
     try:
         if a.cmd == "start":
-            print(start(cfg, wait=not a.no_wait))
+            print(start(cfg, wait=not a.no_wait, from_latest=a.from_latest))
         elif a.cmd == "wait":
             p = get_pool(cfg)
             p.wait_ready()

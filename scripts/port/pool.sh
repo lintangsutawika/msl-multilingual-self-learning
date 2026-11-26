@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # MSL inference pool CLI (multi-node SGLang engines + sglang-router; see docs/port/inference-pool.md).
 #
-#   POOL_SPEC=configs/pool/msl-pool.json scripts/port/pool.sh start [--no-wait]
+#   POOL_SPEC=configs/pool/msl-pool.json scripts/port/pool.sh start [--no-wait] [--from-latest <trainer run>/LATEST]
 #   scripts/port/pool.sh status [--json]          # nodes, engines, per-engine weight_version, floor
 #   scripts/port/pool.sh versions                 # {engine: weight_version}, pool version, floor (JSON)
 #   scripts/port/pool.sh load <hf_dir> <version> [--no-drain] [--version-file <run>/weight_version]

@@ -66,5 +66,19 @@ CLIENT send "${C[@]}" --tag after --n 8
 CLIENT check --spool "$SMOKE/spool" --tag after --expect-version "$SWAP_VERSION"
 echo "run weight_version file: $(cat "$SMOKE/weight_version")"
 POOL status
+
+log "5. single-node mode unchanged (no POOL_SPEC): forwarder -> one engine, version from WEIGHT_VERSION_FILE"
+PD="$(python3 -c "import json,sys; c=json.load(open(sys.argv[1])); print(c['state_root'] + '/' + c['pool_id'])" "$POOL_SPEC")"
+KEYF="$(dirname "$PD")/.keys/$(basename "$PD")/api_key"
+ENG="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['engines'][0]['url'])" "$PD/nodes/0.json")"
+echo 7 > "$SMOKE/weight_version_single"
+env -u POOL_SPEC RELAY_SECRET="$(cat "$SMOKE/relay_secret")" LOCAL_PORT="$((PORT + 1))" CAPTURE_DIR="$SMOKE/spool" \
+  VLLM_LOCAL_URL="$ENG" BACKEND_API_KEY="$(cat "$KEYF")" WEIGHT_VERSION_FILE="$SMOKE/weight_version_single" \
+  uv run --no-project --python 3.12 --with websockets --with httpx --with aiohttp python src/relay/node_forwarder.py \
+  > "$SMOKE/forwarder_single.log" 2>&1 &
+PIDS+=($!)
+for i in $(seq 60); do curl -sf "http://127.0.0.1:$((PORT + 1))/health" >/dev/null && break; sleep 2; done
+CLIENT send --forwarder "http://127.0.0.1:$((PORT + 1))" --secret-file "$SMOKE/relay_secret" --tag single --n 4
+CLIENT check --spool "$SMOKE/spool" --tag single --expect-version 7   # sources must be {null: 4}
 if [ "${KEEP_POOL:-0}" != 1 ]; then log "pool stop"; POOL stop; fi
 log "done"
