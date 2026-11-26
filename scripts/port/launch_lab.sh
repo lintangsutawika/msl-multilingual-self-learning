@@ -55,7 +55,7 @@ fleet_ctl() {
   PYTHONPATH="$src" "$py" -m harnessforge.sandboxhost "$1" --spec "$HPCSB_FLEET_SPEC" "${@:2}"
 }
 # Pool: scripts/port/pool.sh {start|status|stop|load} with POOL_SPEC in the environment.
-# TODO(port/pool): adjust if pool.sh takes the spec as an argument; `status` must exit 0 only when the router serves.
+# (pool.sh reads POOL_SPEC from the environment; readiness is `pool.sh wait`.)
 pool_ctl() {
   [ -f scripts/port/pool.sh ] || { log "scripts/port/pool.sh missing: merge port/pool first"; return 2; }
   POOL_SPEC="$POOL_SPEC" bash scripts/port/pool.sh "$@"
@@ -78,13 +78,14 @@ start() {
   else
     log "no HPCSB_FLEET_SPEC: sandboxes run on the client node only"
   fi
-  log "pool: start ${POOL_SPEC}"
-  pool_ctl start
-  local waited=0
-  until pool_ctl status >/dev/null 2>&1; do
-    [ "$waited" -ge "${POOL_WAIT:-2400}" ] && { log "pool not serving after ${waited}s; see: POOL_SPEC=$POOL_SPEC scripts/port/pool.sh status"; exit 1; }
-    sleep 30; waited=$((waited + 30))
-  done
+  # A resumed run must serve the trainer's latest weights, not the base as v0 (pool.sh start --from-latest).
+  local from=()
+  [ -s "$S/trainer-$NAME/LATEST" ] && from=(--from-latest "$S/trainer-$NAME/LATEST")
+  log "pool: start ${POOL_SPEC} ${from[*]}"
+  pool_ctl start --no-wait "${from[@]}"
+  # `pool.sh status` always exits 0; `wait` blocks until every engine is routed and serving.
+  timeout "${POOL_WAIT:-2400}" bash -c 'POOL_SPEC="$0" bash scripts/port/pool.sh wait' "$POOL_SPEC" >/dev/null \
+    || { log "pool not serving after ${POOL_WAIT:-2400}s; see: POOL_SPEC=$POOL_SPEC scripts/port/pool.sh status"; exit 1; }
   log "pool serving"
   if [ -n "${HPCSB_FLEET_SPEC:-}" ]; then
     waited=0

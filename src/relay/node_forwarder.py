@@ -618,13 +618,13 @@ async def _upstream_ok(client: httpx.AsyncClient) -> bool:
         return True
     if time.monotonic() - _up_health["t"] > 5:
         try:
-            r = await client.get(VLLM_LOCAL_URL + UPSTREAM_HEALTH_PATH, timeout=10,
+            r = await client.get(_upstream_base() + UPSTREAM_HEALTH_PATH, timeout=10,
                                  headers={"authorization": f"Bearer {BACKEND_API_KEY}"} if BACKEND_API_KEY else {})
             ok = r.status_code == 200
         except Exception:
             ok = False
         if ok != _up_health["ok"]:
-            log(f"upstream {VLLM_LOCAL_URL}{UPSTREAM_HEALTH_PATH} {'back up' if ok else 'DOWN'}")
+            log(f"upstream {_upstream_base()}{UPSTREAM_HEALTH_PATH} {'back up' if ok else 'DOWN'}")
         _up_health.update(t=time.monotonic(), ok=ok)
     return _up_health["ok"]
 
