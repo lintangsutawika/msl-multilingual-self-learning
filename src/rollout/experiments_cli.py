@@ -6,7 +6,7 @@
   experiments show ID                    one experiment: hypothesis, conclusion, score, code location
   experiments best                       the best experiment so far
 """
-import argparse, json, os, re, shutil, subprocess, sys, time
+import secrets, argparse, json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 
 LAB = Path("/var/lib/msl-lab")
@@ -58,7 +58,7 @@ def cmd_record(a):
     m = SCORE.findall(r.stdout)
     score = float(m[-1]) if m else None
     exp = Path.cwd().name if Path.cwd().name.startswith("exp_") else Path(a.submission).resolve().parent.name
-    rid = f"{exp}-{int(time.time() * 1000) % 10**9}"
+    rid = f"{exp}-{secrets.token_hex(3)}"  # random suffix: ids reveal no order
     d = STORE / rid
     d.mkdir(parents=True, exist_ok=True)
     src = sub.parent
@@ -83,6 +83,11 @@ def _tag(exp: str):
         return None
 
 
+def _public(r: dict) -> dict:
+    """What an experiment sees of a record: no time, phase or session tag (nothing that reveals order)."""
+    return {k: v for k, v in r.items() if k not in ("time", "phase", "tag", "signed")}
+
+
 def gate():
     return True  # same tool in every phase; the record simply holds only experiments that finished earlier
 
@@ -101,7 +106,7 @@ def cmd_show(a):
     if not gate(): return 0
     for r in records():
         if r["id"] == a.id and r.get("phase", 1) < phase():
-            print(json.dumps(r, indent=1)); print(f"code and submission copies: {STORE / r['id']}"); return 0
+            print(json.dumps(_public(r), indent=1)); print(f"code and submission copies: {STORE / r['id']}"); return 0
     print(f"experiments: no experiment {a.id}"); return 1
 
 
@@ -111,7 +116,7 @@ def cmd_best(a):
     if not rs:
         print("No earlier scored experiments yet."); return 0
     r = rs[0]
-    print(json.dumps(r, indent=1)); print(f"code and submission copies: {STORE / r['id']}"); return 0
+    print(json.dumps(_public(r), indent=1)); print(f"code and submission copies: {STORE / r['id']}"); return 0
 
 
 def main():
