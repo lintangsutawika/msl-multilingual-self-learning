@@ -10,6 +10,7 @@ plus the lab protocol; earlier experiments are only reachable through `experimen
 Env: LLM_MODEL, LLM_API_KEY, LLM_BASE_URL (.../sessions/<trial>/v1), LLM_TIMEOUT, LLM_TEMPERATURE, LAB_K (4), LAB_M (4),
 LAB_EXP_MAX_ITER (100), LAB_EXP_MAX_SECONDS (5400), CONDENSER_MAX_EVENTS, CONDENSER_KEEP_FIRST, TERMINAL_MAX_TIMEOUT.
 """
+import secrets
 import argparse
 import json
 import os
@@ -103,14 +104,24 @@ def run_experiment(tag, d, prompt, model, api_key, root, trial, logs_dir, result
     print(f"[lab] {tag} done in {results[tag]['seconds']}s ({status})", flush=True)
 
 
+def _code(taken: set) -> str:
+    alphabet = "abcdefghijkmnpqrstuvwxyz23456789"  # no 0/o, 1/l look-alikes
+    while True:
+        c = "".join(secrets.choice(alphabet) for _ in range(6))
+        if f"exp_{c}" not in taken:
+            return c
+
+
 def phase(n, count, instruction, model, api_key, root, trial, logs_dir, results, offset=0):
     (LAB_DIR / "phase").write_text(str(n))
     threads = []
     for k in range(1, count + 1):
         # Phases are operationally identical (same prompt, same tools); only the record's contents differ. Directory
-        # names carry no phase: exp_1..exp_K are phase 1, exp_K+1.. phase 2. tags.json maps them to session tags.
-        tag, d = f"p{n}e{k}", Path(f"/workspace/exp_{offset + k}")
+        # names are random codes (exp_<6 alphanumerics>), so neither phase nor order shows; tags.json maps each code
+        # to its session tag p<phase>e<k> for the trainer.
         tags = json.loads((LAB_DIR / "tags.json").read_text()) if (LAB_DIR / "tags.json").exists() else {}
+        code = _code(set(tags))
+        tag, d = f"p{n}e{k}", Path(f"/workspace/exp_{code}")
         tags[d.name] = tag
         (LAB_DIR / "tags.json").write_text(json.dumps(tags))
         prompt = personalize(instruction, d) + PROTOCOL.format(d=d, prior=PRIOR)
