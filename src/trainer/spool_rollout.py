@@ -731,6 +731,9 @@ def _lab_store(base: str) -> list[dict]:
     return out
 
 
+_LAB_LOGGED: dict[str, str] = {}
+
+
 def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float]]:
     """SPOOL_REWARD=lab (src/rollout/lab_runner.py): once a lab round (trial) has ended, every phase-2 experiment's
     segments get advantage R - mean(R of the phase-1 experiments), R = _lab_score. Phase-1 experiments are context
@@ -806,8 +809,12 @@ def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float
                         continue
                 _EPISODE_OF[seg[0]["id"]] = calls[0]["id"]
                 out.append((seg, adv))
-        _log(f"lab round {base}: phase-1 R {[round(r, 3) for t, r in sorted(R.items()) if t.startswith('p1')]} "
-             f"mean {mean_prior:.3f}; phase-2 R {[round(r, 3) for t, r in sorted(R.items()) if t.startswith('p2')]}")
+        line = (f"lab round {base}: phase-1 R {[round(r, 3) for t, r in sorted(R.items()) if t.startswith('p1')]} "
+                f"mean {mean_prior:.3f}; phase-2 R {[round(r, 3) for t, r in sorted(R.items()) if t.startswith('p2')]} "
+                f"advantage {[round(r - mean_prior, 3) for t, r in sorted(R.items()) if t.startswith('p2')]}")
+        if _LAB_LOGGED.get(base) != line:  # every poll re-scores every finished round: log each result once
+            _LAB_LOGGED[base] = line
+            _log(line)
     out.sort(key=lambda x: x[0][0].get("ts", 0))
     return out
 
