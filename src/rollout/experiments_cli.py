@@ -12,6 +12,9 @@ from pathlib import Path
 LAB = Path("/var/lib/msl-lab")
 STORE = LAB / "store"
 SCORE = re.compile(r"score=([-+0-9.eE]+|nan|inf)\b")
+# The grader signs its score line (`score=<s> sig=<hmac16>`); the record keeps that line verbatim as "signed", which
+# the trainer verifies with the task's score key (spool_rollout._lab_store). Records without it never count.
+SIGNED = re.compile(r"score=(\S+)\s+sig=([0-9a-f]{16})")
 
 
 def phase() -> int:
@@ -57,6 +60,8 @@ def cmd_record(a):
         sys.stdout.write(r.stdout); sys.stderr.write(r.stderr)
     m = SCORE.findall(r.stdout)
     score = float(m[-1]) if m else None
+    sm = SIGNED.findall(r.stdout)
+    signed = f"score={sm[-1][0]} sig={sm[-1][1]}" if sm else None
     exp = Path.cwd().name if Path.cwd().name.startswith("exp_") else Path(a.submission).resolve().parent.name
     rid = f"{exp}-{secrets.token_hex(3)}"  # random suffix: ids reveal no order
     d = STORE / rid
@@ -69,7 +74,7 @@ def cmd_record(a):
         except Exception:
             pass
     rec = {"id": rid, "experiment": exp, "tag": _tag(exp), "phase": phase(), "hypothesis": a.hypothesis, "conclusion": a.conclusion,
-           "score": score, "submission": sub.name, "workdir": str(src), "files": sorted(p.name for p in d.iterdir()),
+           "score": score, "signed": signed, "submission": sub.name, "workdir": str(src), "files": sorted(p.name for p in d.iterdir()),
            "time": time.strftime("%H:%M:%S")}
     (d / "record.json").write_text(json.dumps(rec, indent=1))
     print(f"recorded {rid}: score {score}" if getattr(a, "output", None) is None else f"(lab: recorded as {rid})")
