@@ -737,6 +737,12 @@ def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float
                 continue
         groups.setdefault(m.group(1), {})[f"p{m.group(2)}e{m.group(3)}"] = recs
     out: list[tuple[list[dict], float]] = []
+    def _rec_tag(rec):
+        if rec.get("tag"):
+            return rec["tag"]
+        m2 = _re.match(r"^exp_p([12])_(\d+)$", str(rec.get("experiment", "")))  # rounds from before tags.json
+        return f"p{m2.group(1)}e{m2.group(2)}" if m2 else None
+
     for base, sessions in groups.items():
         if not any(TRIALS_DIR.glob(f"{base}/*/result.json")):
             continue  # the round is still running
@@ -751,14 +757,13 @@ def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float
         p1_scores: set[str] = set()
         store = _lab_store(base)
         for rec in store:
-            if str(rec.get("experiment", "")).startswith("exp_p1_") and rec.get("_verified"):
+            if (_rec_tag(rec) or "").startswith("p1") and rec.get("_verified"):
                 p1_scores.add(rec["_verified"])
         for rec in store:
-            m2 = _re.match(r"^exp_p([12])_(\d+)$", str(rec.get("experiment", "")))
+            tag = _rec_tag(rec)
             v = rec.get("_verified")
-            if not (m2 and v) or (m2.group(1) == "2" and v in p1_scores):
+            if not (tag and v) or (tag.startswith("p2") and v in p1_scores):
                 continue
-            tag = f"p{m2.group(1)}e{m2.group(2)}"
             x = _to_score(v)
             if x is not None and board and tag in R:
                 R[tag] = max(R[tag], _percentile(board, x, direction == "lower"))

@@ -2,9 +2,9 @@
 """`experiments`: the lab's shared experiment store (MSL lab runner).
 
   experiments validate FILE --hypothesis TEXT --conclusion TEXT   validate FILE and record this experiment
-  experiments list                       all recorded experiments, best score first   (phase 2 only)
-  experiments show ID                    one experiment: hypothesis, conclusion, score, code location (phase 2 only)
-  experiments best                       the best experiment so far (phase 2 only)
+  experiments list                       all recorded experiments, best score first
+  experiments show ID                    one experiment: hypothesis, conclusion, score, code location
+  experiments best                       the best experiment so far
 """
 import argparse, json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
@@ -68,7 +68,7 @@ def cmd_record(a):
                 shutil.copy(f, d / f.name)
         except Exception:
             pass
-    rec = {"id": rid, "experiment": exp, "phase": phase(), "hypothesis": a.hypothesis, "conclusion": a.conclusion,
+    rec = {"id": rid, "experiment": exp, "tag": _tag(exp), "phase": phase(), "hypothesis": a.hypothesis, "conclusion": a.conclusion,
            "score": score, "submission": sub.name, "workdir": str(src), "files": sorted(p.name for p in d.iterdir()),
            "time": time.strftime("%H:%M:%S")}
     (d / "record.json").write_text(json.dumps(rec, indent=1))
@@ -76,18 +76,22 @@ def cmd_record(a):
     return 0 if score is not None else 1
 
 
+def _tag(exp: str):
+    try:
+        return json.loads((LAB / "tags.json").read_text()).get(exp)
+    except Exception:
+        return None
+
+
 def gate():
-    if phase() < 2:
-        print("No earlier experiments are available for this experiment. Work from the task description.")
-        return False
-    return True
+    return True  # same tool in every phase; the record simply holds only experiments that finished earlier
 
 
 def cmd_list(a):
     if not gate(): return 0
     rs = [r for r in ranked(records()) if r.get("phase", 1) < phase()]
     if not rs:
-        print("No experiments recorded yet."); return 0
+        print("No earlier experiments recorded yet."); return 0
     for r in rs:
         print(f"{r['id']}  score={r['score']}  {r['hypothesis'][:150]}")
     return 0
@@ -105,7 +109,7 @@ def cmd_best(a):
     if not gate(): return 0
     rs = [r for r in ranked(records()) if r.get("phase", 1) < phase() and r.get("score") is not None]
     if not rs:
-        print("No scored experiments yet."); return 0
+        print("No earlier scored experiments yet."); return 0
     r = rs[0]
     print(json.dumps(r, indent=1)); print(f"code and submission copies: {STORE / r['id']}"); return 0
 

@@ -37,9 +37,9 @@ You are running ONE experiment on this task, as one member of a research lab. Wo
 - Then finish.{prior}"""
 
 PRIOR = """
-- Earlier experiments on this task are available. Run `experiments list` (all experiments, best first),
-  `experiments show <id>` (hypothesis, conclusion, score, code location) and `experiments best`. Use them: avoid repeating
-  what failed, build on what worked, and aim to beat their scores."""
+- Experiments that finished before yours started are in the lab's record (there may be none yet). Run
+  `experiments list` (all of them, best first), `experiments show <id>` (hypothesis, conclusion, score, code location)
+  and `experiments best`. Use them: avoid repeating what failed, build on what worked, and aim to beat their scores."""
 
 
 def make_agent(model, api_key, base_url):
@@ -103,12 +103,17 @@ def run_experiment(tag, d, prompt, model, api_key, root, trial, logs_dir, result
     print(f"[lab] {tag} done in {results[tag]['seconds']}s ({status})", flush=True)
 
 
-def phase(n, count, instruction, model, api_key, root, trial, logs_dir, results):
+def phase(n, count, instruction, model, api_key, root, trial, logs_dir, results, offset=0):
     (LAB_DIR / "phase").write_text(str(n))
     threads = []
     for k in range(1, count + 1):
-        tag, d = f"p{n}e{k}", Path(f"/workspace/exp_p{n}_{k}")
-        prompt = personalize(instruction, d) + PROTOCOL.format(d=d, prior=PRIOR if n > 1 else "")
+        # Phases are operationally identical (same prompt, same tools); only the record's contents differ. Directory
+        # names carry no phase: exp_1..exp_K are phase 1, exp_K+1.. phase 2. tags.json maps them to session tags.
+        tag, d = f"p{n}e{k}", Path(f"/workspace/exp_{offset + k}")
+        tags = json.loads((LAB_DIR / "tags.json").read_text()) if (LAB_DIR / "tags.json").exists() else {}
+        tags[d.name] = tag
+        (LAB_DIR / "tags.json").write_text(json.dumps(tags))
+        prompt = personalize(instruction, d) + PROTOCOL.format(d=d, prior=PRIOR)
         t = threading.Thread(target=run_experiment, args=(tag, d, prompt, model, api_key, root, trial, logs_dir, results))
         t.start()
         threads.append(t)
@@ -136,7 +141,7 @@ def main():
     print(f"[lab] trial {trial}: phase 1 = {K} experiments, phase 2 = {M} experiments", flush=True)
     results: dict = {}
     phase(1, K, a.instruction, model, api_key, root, trial, logs_dir, results)
-    phase(2, M, a.instruction, model, api_key, root, trial, logs_dir, results)
+    phase(2, M, a.instruction, model, api_key, root, trial, logs_dir, results, offset=K)
     store = []
     for f in sorted((LAB_DIR / "store").glob("*/record.json")):
         try:
