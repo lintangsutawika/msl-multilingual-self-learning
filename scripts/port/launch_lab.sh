@@ -107,7 +107,7 @@ sys.exit(0 if len(ready) >= int(sys.argv[1]) else 1)' "${FLEET_MIN_HOSTS:-1}"; d
   fi
   mkdir -p "${S}/${ROLLOUT_RUN}" "${S}/${TRAINER_RUN}" logs
   # 2. Trainer (unchanged scripts/trainer.sh): reads the client's spool, publishes LATEST.
-  TRAINER_JOB=$(env SPOOL_EXCLUDE_TASKS="$EXCLUDE" CRITIC_FREE="${CRITIC_FREE:-1}" OBSERVE_ENTROPY="${OBSERVE_ENTROPY:-1}" \
+  TRAINER_JOB=$(env SPOOL_EXCLUDE_TASKS="$EXCLUDE" SPOOL_SATURATED="@${SATURATED:-/groups/gai51740/aci18914wh/msl/base/saturated_tasks_dojo.json}" CRITIC_FREE="${CRITIC_FREE:-1}" OBSERVE_ENTROPY="${OBSERVE_ENTROPY:-1}" \
     MILES_SIF="${MILES_SIF:-/home/aci18914wh/mho-model-harness-optimization/miles.sif}" RUN_NAME="$TRAINER_RUN" \
     SPOOL_DIR="${S}/${ROLLOUT_RUN}/spool" SPOOL_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" METRIC_DIRECTIONS="$D" \
     ATTEMPTS="${ATTEMPTS:-3}" NUM_ROLLOUT="${NUM_ROLLOUT:-40}" SAVE_INTERVAL="${SAVE_INTERVAL:-2}" KEEP_CKPT="${KEEP_CKPT:-3}" \

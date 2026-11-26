@@ -684,11 +684,15 @@ def _regression_baselines(meta, hist) -> list[float]:
     return out
 
 
-def _lab_score(records: list[dict], board, lower_is_better: bool) -> float:
-    """Best leaderboard percentile among the signed scores this session's OWN validate calls produced: a score counts
-    only in the call right after one whose tool call ran `validate <file>` (so a score read from someone else's log
-    does not count). 0 if it never validated."""
-    best = 0.0
+def _better(a, b, lower_is_better: bool) -> bool:
+    return b is None or (a < b if lower_is_better else a > b)
+
+
+def _lab_best(records: list[dict], lower_is_better: bool) -> float | None:
+    """Best raw score among the signed scores this session's OWN validate calls produced: a score counts only in the
+    call right after one whose tool call ran `validate <file>` (so a score read from someone else's log does not
+    count). None if it never validated."""
+    best = None
     ordered = sorted(records, key=lambda r: r.get("ts", 0))
     for i, rec in enumerate(ordered):
         raw = rec.get("observed_validate_scores") or []
@@ -699,9 +703,74 @@ def _lab_score(records: list[dict], board, lower_is_better: bool) -> float:
             continue
         for x in raw:
             v = _to_score(x)
-            if v is not None and board:
-                best = max(best, _percentile(board, v, lower_is_better))
+            if v is not None and _better(v, best, lower_is_better):
+                best = v
     return best
+
+
+# --- Reward scale per task (option 3): the Kaggle leaderboard percentile, except for SATURATED tasks, where agents'
+# validation scores often beat the leaderboard's #1 (MLE-Dojo/MLE-bench test sets are carved from Kaggle's training
+# data, and for some competitions that split is much easier than Kaggle's hidden test set), so the percentile pins at
+# 1.0 and cannot tell a good attempt from a better one. Saturated tasks are ranked instead against every experiment our
+# agents ran on that task in this run (one entry per experiment = its best validated score, like one leaderboard entry
+# per team). A task is saturated if listed in SPOOL_SATURATED (json list / comma list / @file) or, online, once >= 20
+# experiments exist and more than 10% of them beat the leaderboard's #1. Switching is one-way. History is persisted.
+OWN_SCORES = Path(os.environ.get("SPOOL_OWN_SCORES", str(SPOOL_STATE.parent / "own_scores.json")))
+SAT_SHARE, SAT_MIN = float(os.environ.get("SPOOL_SAT_SHARE", "0.10")), int(os.environ.get("SPOOL_SAT_MIN", "20"))
+
+
+def _load_saturated_seed() -> set[str]:
+    raw = os.environ.get("SPOOL_SATURATED", "").strip()
+    if raw.startswith("@"):
+        raw = Path(raw[1:]).read_text().strip()
+    if not raw:
+        return set()
+    try:
+        v = json.loads(raw)
+        return set(v if isinstance(v, list) else v.keys())
+    except Exception:
+        return {x.strip() for x in raw.split(",") if x.strip()}
+
+
+try:
+    _OWN = json.loads(OWN_SCORES.read_text())
+except Exception:
+    _OWN = {}
+_OWN.setdefault("scores", {}); _OWN.setdefault("saturated", {})
+for _t in _load_saturated_seed():
+    _OWN["saturated"].setdefault(_t, "seed")
+
+
+def _own_save():
+    tmp = OWN_SCORES.with_suffix(".tmp")
+    tmp.write_text(json.dumps(_OWN))
+    os.replace(tmp, OWN_SCORES)
+
+
+def _own_add(comp: str, key: str, score: float, board, lower_is_better: bool) -> None:
+    """Record one experiment's best score for comp (idempotent by key) and update the online saturation test."""
+    hist = _OWN["scores"].setdefault(comp, {})
+    if hist.get(key) == score:
+        return
+    hist[key] = score
+    if comp not in _OWN["saturated"] and board and len(hist) >= SAT_MIN:
+        top = board[0] if lower_is_better else board[-1]
+        share = sum((v < top) if lower_is_better else (v > top) for v in hist.values()) / len(hist)
+        if share > SAT_SHARE:
+            _OWN["saturated"][comp] = f"online: {share:.0%} of {len(hist)} experiments beat leaderboard #1"
+            print(f"[spool_rollout] {comp}: saturated ({_OWN['saturated'][comp]}); ranking against own experiments",
+                  flush=True)
+
+
+def _task_reward(comp: str, score: float | None, board, lower_is_better: bool) -> float:
+    """R for one experiment's best score: leaderboard percentile, or the percentile among this run's experiments for a
+    saturated task. 0 if it never validated."""
+    if score is None:
+        return 0.0
+    if comp in _OWN["saturated"]:
+        ref = sorted(_OWN["scores"].get(comp, {}).values())
+        return _percentile(ref, score, lower_is_better) if ref else 0.5
+    return _percentile(board, score, lower_is_better) if board else 0.0
 
 
 def _lab_store(base: str) -> list[dict]:
@@ -736,7 +805,7 @@ _LAB_LOGGED: dict[str, str] = {}
 
 def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float]]:
     """SPOOL_REWARD=lab (src/rollout/lab_runner.py): once a lab round (trial) has ended, every phase-2 experiment's
-    segments get advantage R - mean(R of the phase-1 experiments), R = _lab_score. Phase-1 experiments are context
+    segments get advantage R - mean(R of the phase-1 experiments), R = _task_reward (leaderboard percentile, or own-run ranking for saturated tasks). Phase-1 experiments are context
     only and are not trained on. Use with CRITIC_FREE=1 (the advantage is passed as the reward)."""
     import re as _re
     tag_re = _re.compile(r"^(.*)-p([12])e(\d+)$")
@@ -768,8 +837,9 @@ def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float
         direction = directions.get(_competition(base))
         if direction is None:
             continue
-        board = _leaderboard(_competition(base))
-        R = {tag: _lab_score(recs, board, direction == "lower") for tag, recs in sessions.items()}
+        comp, low = _competition(base), direction == "lower"
+        board = _leaderboard(comp)
+        best = {tag: _lab_best(recs, low) for tag, recs in sessions.items()}
         # Scores recorded through `experiments validate` (the signed line is kept in the record): they also count when
         # the validate was the experiment's last call, which the forwarder never sees. Signatures are verified with
         # the task's key; a phase-2 score exactly equal to a phase-1 score is ignored (a copied record, not a result).
@@ -784,8 +854,13 @@ def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float
             if not (tag and v) or (tag.startswith("p2") and v in p1_scores):
                 continue
             x = _to_score(v)
-            if x is not None and board and tag in R:
-                R[tag] = max(R[tag], _percentile(board, x, direction == "lower"))
+            if x is not None and tag in best and _better(x, best[tag], low):
+                best[tag] = x
+        for tag, x in best.items():
+            if x is not None:
+                _own_add(comp, f"{base}:{tag}", x, board, low)
+        _own_save()
+        R = {tag: _task_reward(comp, x, board, low) for tag, x in best.items()}
         prior = [r for tag, r in R.items() if tag.startswith("p1")]
         if not prior:
             continue
@@ -809,7 +884,7 @@ def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float
                         continue
                 _EPISODE_OF[seg[0]["id"]] = calls[0]["id"]
                 out.append((seg, adv))
-        line = (f"lab round {base}: phase-1 R {[round(r, 3) for t, r in sorted(R.items()) if t.startswith('p1')]} "
+        line = (f"lab round {base} [{'own-run ranking' if comp in _OWN['saturated'] else 'leaderboard'}]: phase-1 R {[round(r, 3) for t, r in sorted(R.items()) if t.startswith('p1')]} "
                 f"mean {mean_prior:.3f}; phase-2 R {[round(r, 3) for t, r in sorted(R.items()) if t.startswith('p2')]} "
                 f"advantage {[round(r - mean_prior, 3) for t, r in sorted(R.items()) if t.startswith('p2')]}")
         if _LAB_LOGGED.get(base) != line:  # every poll re-scores every finished round: log each result once
