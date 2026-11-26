@@ -688,7 +688,11 @@ def _better(a, b, lower_is_better: bool) -> bool:
     return b is None or (a < b if lower_is_better else a > b)
 
 
-def _lab_best(records: list[dict], lower_is_better: bool) -> float | None:
+_EXP_DIR = re.compile(r"\bexp_[a-z0-9]+\b")
+
+
+def _lab_best(records: list[dict], lower_is_better: bool, own: str | None = None,
+              exclude: set[float] = frozenset()) -> float | None:
     """Best raw score among the signed scores this session's OWN validate calls produced: a score counts only in the
     call right after one whose tool call ran `validate <file>` (so a score read from someone else's log does not
     count). None if it never validated."""
@@ -701,9 +705,13 @@ def _lab_best(records: list[dict], lower_is_better: bool) -> float | None:
         parent = next((p for p in reversed(ordered[:i]) if _extends(p, rec)), None)
         if not (parent and parent.get("calls_validate")):
             continue
+        if own:  # a follow-up's validate of another experiment's file (e.g. a phase-1 submission) is not its result
+            cmd = " ".join(str((tc.get("function") or {}).get("arguments", "")) for tc in parent.get("tool_calls") or [])
+            if any(e != own for e in _EXP_DIR.findall(cmd)):
+                continue
         for x in raw:
             v = _to_score(x)
-            if v is not None and _better(v, best, lower_is_better):
+            if v is not None and v not in exclude and _better(v, best, lower_is_better):
                 best = v
     return best
 
@@ -800,6 +808,17 @@ def _lab_store(base: str) -> list[dict]:
     return out
 
 
+def _lab_dirs(base: str) -> dict[str, str]:
+    """Session tag -> the experiment's folder name (exp_<code>), from the round's trajectory.json."""
+    for t in TRIALS_DIR.glob(f"{base}/*/agent/trajectory.json"):
+        try:
+            exps = json.loads(t.read_text()).get("experiments") or {}
+            return {tag: Path(v.get("dir", "")).name for tag, v in exps.items() if v.get("dir")}
+        except Exception:
+            pass
+    return {}
+
+
 _LAB_LOGGED: dict[str, str] = {}
 
 
@@ -839,19 +858,33 @@ def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float
             continue
         comp, low = _competition(base), direction == "lower"
         board = _leaderboard(comp)
-        best = {tag: _lab_best(recs, low) for tag, recs in sessions.items()}
+        # Follow-ups (phase 2) get credit only for their own work: a validate of a file in another experiment's folder
+        # does not count, and neither does a score equal to a phase-1 score (a resubmitted phase-1 answer).
+        dirs = _lab_dirs(base)
+        best = {tag: _lab_best(recs, low) for tag, recs in sessions.items() if tag.startswith("p1")}
+        p1_vals: set[float] = set()
+        for tag, recs in sessions.items():
+            if tag.startswith("p1"):
+                for rec in recs:
+                    p1_vals.update(v for v in map(_to_score, rec.get("observed_validate_scores") or []) if v is not None)
         # Scores recorded through `experiments validate` (the signed line is kept in the record): they also count when
         # the validate was the experiment's last call, which the forwarder never sees. Signatures are verified with
         # the task's key; a phase-2 score exactly equal to a phase-1 score is ignored (a copied record, not a result).
-        p1_scores: set[str] = set()
         store = _lab_store(base)
         for rec in store:
             if (_rec_tag(rec) or "").startswith("p1") and rec.get("_verified"):
-                p1_scores.add(rec["_verified"])
+                x = _to_score(rec["_verified"])
+                if x is not None:
+                    p1_vals.add(x)
+        for tag, recs in sessions.items():
+            if tag.startswith("p2"):
+                best[tag] = _lab_best(recs, low, own=dirs.get(tag), exclude=p1_vals)
         for rec in store:
             tag = _rec_tag(rec)
             v = rec.get("_verified")
-            if not (tag and v) or (tag.startswith("p2") and v in p1_scores):
+            if not (tag and v):
+                continue
+            if tag.startswith("p2") and (rec.get("own_file") is False or _to_score(v) in p1_vals):
                 continue
             x = _to_score(v)
             if x is not None and tag in best and _better(x, best[tag], low):

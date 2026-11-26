@@ -43,12 +43,15 @@ PRIOR = """
   and `experiments best`. Use them: avoid repeating what failed, build on what worked, and aim to beat their scores."""
 
 
-def make_agent(model, api_key, base_url):
+def make_agent(model, api_key, base_url, exp=None):
     kw = {"model": model, "api_key": api_key, "base_url": base_url, "timeout": float(os.environ.get("LLM_TIMEOUT", "60"))}
     if os.environ.get("LLM_TEMPERATURE"):
         kw["temperature"] = float(os.environ["LLM_TEMPERATURE"])
     llm = LLM(**kw)
-    agent_kwargs = {"llm": llm, "tools": [Tool(name=TerminalTool.name), Tool(name=FileEditorTool.name),
+    # LAB_EXP in this experiment's own terminal: `experiments`/`validate` credit each record to the experiment that ran
+    # it, wherever the submission file is (experiments share one process, so a process-wide env var cannot do this).
+    term = Tool(name=TerminalTool.name, params={"env": {"LAB_EXP": exp}}) if exp else Tool(name=TerminalTool.name)
+    agent_kwargs = {"llm": llm, "tools": [term, Tool(name=FileEditorTool.name),
                                           Tool(name=TaskTrackerTool.name)],
                     "agent_context": AgentContext(skills=[])}
     if os.environ.get("CONDENSER_MAX_EVENTS"):
@@ -83,7 +86,7 @@ def run_experiment(tag, d, prompt, model, api_key, root, trial, logs_dir, result
     t0 = time.time()
     status = "ok"
     try:
-        agent = make_agent(model, api_key, f"{root}{trial}-{tag}/v1")
+        agent = make_agent(model, api_key, f"{root}{trial}-{tag}/v1", exp=d.name)
         conv = Conversation(agent=agent, workspace=str(d),
                             max_iteration_per_run=int(os.environ.get("LAB_EXP_MAX_ITER", "100")))
         timer = threading.Timer(float(os.environ.get("LAB_EXP_MAX_SECONDS", "5400")), conv.pause)

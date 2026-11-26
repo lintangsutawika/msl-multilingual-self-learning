@@ -62,7 +62,8 @@ def cmd_record(a):
     score = float(m[-1]) if m else None
     sm = SIGNED.findall(r.stdout)
     signed = f"score={sm[-1][0]} sig={sm[-1][1]}" if sm else None
-    exp = Path.cwd().name if Path.cwd().name.startswith("exp_") else Path(a.submission).resolve().parent.name
+    # Credit goes to the experiment that RAN the command (its terminal's LAB_EXP), not to the folder the file is in.
+    exp = os.environ.get("LAB_EXP") or (Path.cwd().name if Path.cwd().name.startswith("exp_") else sub.parent.name)
     rid = f"{exp}-{secrets.token_hex(3)}"  # random suffix: ids reveal no order
     d = STORE / rid
     d.mkdir(parents=True, exist_ok=True)
@@ -74,7 +75,8 @@ def cmd_record(a):
         except Exception:
             pass
     rec = {"id": rid, "experiment": exp, "tag": _tag(exp), "phase": phase(), "hypothesis": a.hypothesis, "conclusion": a.conclusion,
-           "score": score, "signed": signed, "submission": sub.name, "workdir": str(src), "files": sorted(p.name for p in d.iterdir()),
+           "score": score, "signed": signed, "submission": sub.name, "file_experiment": sub.parent.name,
+           "own_file": sub.parent.name == exp, "workdir": str(src), "files": sorted(p.name for p in d.iterdir()),
            "time": time.strftime("%H:%M:%S")}
     (d / "record.json").write_text(json.dumps(rec, indent=1))
     print(f"recorded {rid}: score {score}" if getattr(a, "output", None) is None else f"(lab: recorded as {rid})")
@@ -90,7 +92,7 @@ def _tag(exp: str):
 
 def _public(r: dict) -> dict:
     """What an experiment sees of a record: no time, phase or session tag (nothing that reveals order)."""
-    return {k: v for k, v in r.items() if k not in ("time", "phase", "tag", "signed")}
+    return {k: v for k, v in r.items() if k not in ("time", "phase", "tag", "signed", "own_file", "file_experiment")}
 
 
 def gate():
