@@ -115,7 +115,7 @@ def lab_lower(task: str) -> bool:
         return False
 
 
-HPCSB = os.environ.get("SANDBOX") == "hpcsb"  # trials in hpc-sandbox pods on this node instead of SAIL
+HPCSB = os.environ.get("SANDBOX") == "hpcsb"  # trials in hpc-sandbox pods (this node, or a fleet) instead of SAIL
 HPCSB_ENV = "src.sandbox.hpc_sandbox_env:HpcSandboxEnvironment"
 MSL_IMAGES = "/groups/gai51740/aci18914wh/msl/hpc-sandbox-images"
 
@@ -129,7 +129,9 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
         env["HPCSB_UPSTREAMS"] = ep["HPCSB_UPSTREAMS"]
         env.setdefault("HPCSB_PREPARED_DIR", f"{MSL_IMAGES}/prepared")   # scripts/hpcsb/build_prepared.py
         env.setdefault("HPC_SANDBOX_IMAGE_CACHE", f"{MSL_IMAGES}/cache")
-        env.setdefault("HPCSB_MAX_STARTING", "8")
+        # HPCSB_FLEET_SPEC (inherited): pods on a sandbox-host fleet (docs/port/sandbox-fleet.md); the start cap is then
+        # this node's share of setup work only (each host caps its own pod starts), so allow more at once.
+        env.setdefault("HPCSB_MAX_STARTING", "32" if env.get("HPCSB_FLEET_SPEC") else "8")
     # Task verifiers need KAGGLE_USERNAME/KAGGLE_KEY and SAIL_API_KEY; take them from the
     # repo .env (never printed). Values already in the environment win.
     for k, v in read_env(DOTENV).items():
@@ -202,6 +204,8 @@ def main() -> int:
     # to set umask 022 before starting the dispatcher; set it here for every launcher.
     os.umask(0o022)
 
+    if HPCSB and os.environ.get("HPCSB_FLEET_SPEC"):
+        log(f"sandboxes on fleet {os.environ['HPCSB_FLEET_SPEC']} (local slots: {os.environ.get('HPCSB_LOCAL_SLOTS', '0')})")
     run_dir = Path(a.run_dir)
     ep = read_env(run_dir / "endpoint.env")
     if not ep.get("RELAY_URL") or not ep.get("RELAY_SECRET"):
@@ -325,7 +329,9 @@ def main() -> int:
                 log(f"early stop {trial}: {a.stop_after_validates} validate results recorded")
             if p.poll() is not None:
                 secs = time.time() - started.pop(trial)
-                log(f"done {trial} exit={p.returncode} after {secs:.0f}s")
+                infra = any((a.jobs_dir / trial).glob("*/infra_failure.json"))  # hpc_sandbox_env: sandbox lost
+                log(f"done {trial} exit={p.returncode} after {secs:.0f}s" + (" INFRA FAILURE (sandbox lost; excluded)"
+                                                                            if infra else ""))
                 del running[trial]
                 n_done += 1
                 if trial in early_stopped:

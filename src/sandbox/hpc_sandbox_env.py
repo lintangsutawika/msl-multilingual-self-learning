@@ -62,6 +62,21 @@ hpc_network ("pod" | "host" | "none"), hpc_pod_users ("subids" | "single"), hpc_
 hpc_toolchain.
 Env: HPC_SANDBOX_* as hpc-sandbox documents (e.g. HPC_SANDBOX_IMAGE_CACHE); HPCSB_IMAGE_MAP, HPCSB_TOOLCHAIN,
 HPCSB_TOOLCHAIN_STAGE, HPCSB_MAX_STARTING, HPCSB_START_SLOT_DIR.
+
+Remote pods (MSL port; docs/port/sandbox-fleet.md): HPCSB_FLEET_SPEC=<fleet.json> places pods on a harnessforge
+sandbox-host fleet (rt_HC jobs running `python -m harnessforge.sandboxhost serve`; client in src.sandbox.fleet_client)
+instead of this node. HPCSB_LOCAL_SLOTS=<n> (default 0) keeps up to n pods of this batch job on this node (a node-wide
+flock count, held for the pod's life); the rest go to the fleet. Everything else is the same trial: prepared images
+(read in place from /groups, not staged), replayed build steps and COPYs (uploaded), CMD/ENTRYPOINT, the sudo bridge,
+uploads/downloads. Upstreams (`llm` = the forwarder's unix socket here) are relayed by the host back to this process
+over TCP (token-authenticated dial-back); the pod gets them on the fleet's route ports (127.0.0.1:18080...) and its
+/etc/hosts is read-only, so every exec's env and command get http://<name>:<port> (http://llm:39317, as in the agent's
+LLM_BASE_URL) rewritten to the route. HPCSB_PLACE_TIMEOUT_S (default 3600): how long a start waits
+for a free fleet slot.
+
+Infrastructure failures: a lost sandbox (its fleet host died or was stopped, or hpc-sandbox reports the local sandbox
+lost) raises SandboxInfraError from every call and writes <trial_dir>/infra_failure.json; the trainer skips such
+trials (src/trainer/spool_rollout.py: _infra_failed) instead of scoring them.
 """
 from __future__ import annotations
 
@@ -92,6 +107,20 @@ TOOLCHAIN_MOUNT = "/opt/mho/toolchain"
 _GATE: StartGate | None = None
 _STAGED: dict[str, Path] = {}
 _STAGE_LOCKS: dict[str, asyncio.Lock] = {}
+#: Written into the trial dir when the trial's sandbox was lost (an infrastructure failure, never a score).
+INFRA_MARKER = "infra_failure.json"
+
+
+class SandboxInfraError(RuntimeError):
+    """The trial's sandbox is gone (host died, fleet stopped): an infrastructure failure, not the agent's."""
+
+
+def _local_slots_gate() -> StartGate | None:
+    n = int(os.environ.get("HPCSB_LOCAL_SLOTS", "0") or 0)
+    if n <= 0:
+        return None
+    base = os.environ.get("PBS_LOCALDIR") if os.path.isdir(os.environ.get("PBS_LOCALDIR", "")) else None
+    return StartGate(n, slot_dir=Path(base or f"/tmp/hpcsb-{os.getuid()}") / "hpcsb-local-pod-slots")
 
 
 def start_gate() -> StartGate:
@@ -424,8 +453,14 @@ class HpcSandboxEnvironment(BaseEnvironment):
         if hpc_image_cache:
             opts["image_cache"] = hpc_image_cache
         self._provider_opts = opts
-        self._sandbox: Any = None  # the sandbox, or the pod's "main" service
+        self._sandbox: Any = None  # the sandbox, or the pod's "main" service (a fleet_client.RemoteSandbox if remote)
         self._pod: Any = None
+        self._fleet_spec = os.environ.get("HPCSB_FLEET_SPEC") or None
+        self._remote = False
+        self._local_slot: int | None = None
+        self._lost_sandbox: Any = None
+        self._infra: str | None = None
+        self._url_rewrites: list[tuple[str, str]] = []
 
     # --- harbor contract -----------------------------------------------------------------------
 
@@ -445,7 +480,8 @@ class HpcSandboxEnvironment(BaseEnvironment):
         # MSL: not mounted (HPCSB_MOUNT_LOGS=1 restores bind mounts). Trial dirs live on /groups (Lustre), which refuses
         # writes from the pod's unprivileged `agent` user (a subordinate uid) even at mode 777 ("/logs/agent/steps.jsonl:
         # Permission denied"). Harbor then keeps /logs in the sandbox and downloads it at the end, as with SAIL.
-        mounted = os.environ.get("HPCSB_MOUNT_LOGS") == "1"
+        # A fleet pod (HPCSB_FLEET_SPEC) may run on another node, where nothing of this node can be bind-mounted.
+        mounted = os.environ.get("HPCSB_MOUNT_LOGS") == "1" and not os.environ.get("HPCSB_FLEET_SPEC")
         return EnvironmentCapabilities(mounted=mounted, disable_internet=none_ok)
 
     @property
@@ -538,9 +574,18 @@ class HpcSandboxEnvironment(BaseEnvironment):
             return ref
         return f"docker://{ref}"
 
+    def _take_local_slot(self) -> bool:
+        """Fleet mode: True (and a slot held until stop) when one of the HPCSB_LOCAL_SLOTS local pods is free."""
+        gate = _local_slots_gate()
+        if gate is None:
+            return False
+        self._local_slot = gate._try_take()
+        return self._local_slot is not None
+
     async def start(self, force_build: bool) -> None:
         import hpc_sandbox as hs
 
+        self._remote = bool(self._fleet_spec) and not self._take_local_slot()
         # MSL: harbor always passes its /logs bind mounts; unmounted (see capabilities) they are skipped, so /logs is a
         # directory in the sandbox that harbor downloads at the end.
         mounts = [hs.Mount(source=str(m["source"]), target=m["target"],
@@ -551,16 +596,19 @@ class HpcSandboxEnvironment(BaseEnvironment):
             Path(m.source).mkdir(parents=True, exist_ok=True)
         if self._toolchain is not None:
             source = self._toolchain
-            if os.environ.get("HPCSB_TOOLCHAIN_STAGE", "1") not in ("0", "false", "no"):
+            if not self._remote and os.environ.get("HPCSB_TOOLCHAIN_STAGE", "1") not in ("0", "false", "no"):
                 try:
                     source = await stage_copy(self._toolchain, self._stage_scratch() / "mho-toolchains")
                 except Exception as e:  # noqa: BLE001 - the shared copy still works, only slower
                     self.logger.warning(f"staging toolchain {self._toolchain} failed ({e}); mounting it in place")
             mounts.append(hs.Mount(source=str(source), target=TOOLCHAIN_MOUNT, read_only=True))
-        labels = {"harbor": "1", "pbs_job": os.environ.get("PBS_JOBID", "")[:60]}
+        labels = {"harbor": "1", "pbs_job": os.environ.get("PBS_JOBID", "")[:60],
+                  "msl.session": str(self.session_id)[:120]}
         no_net = self._network_disabled or self._network_mode == "none"
+        # A fleet pod starts from the prepared image where it is (/groups): node-local staging is invisible there.
+        image = self._image_ref() if self._remote else await self._staged_image(self._image_ref())
         spec = hs.SandboxSpec(
-            image=await self._staged_image(self._image_ref()),
+            image=image,
             workdir=self._workdir,
             env={**self._dockerfile.env, **self._startup_env()},
             mounts=mounts,
@@ -569,18 +617,18 @@ class HpcSandboxEnvironment(BaseEnvironment):
             labels=labels,
         )
         steps = self._pending_steps()  # raises (fails this trial) before anything is started
-        provider = _provider(self._runtime, **self._provider_opts)
-        if force_build and hasattr(provider, "images"):
+        provider = None if self._remote else _provider(self._runtime, **self._provider_opts)
+        if force_build and provider is not None and hasattr(provider, "images"):
             try:
                 await provider.images.pull(spec.image, refresh=True)
             except Exception as e:  # a refresh is best-effort; start() pulls if needed
                 self.logger.warning(f"refresh pull of {spec.image} failed: {e}")
         try:
             if self._slot_from_trial:  # the Trial._prepare wrapper holds this trial's slot
-                await self._start_sandbox(provider, spec, labels, no_net)
+                await self._start_any(provider, spec, labels, no_net)
             else:
                 async with start_gate().slot():
-                    await self._start_sandbox(provider, spec, labels, no_net)
+                    await self._start_any(provider, spec, labels, no_net)
         except Exception as e:
             await self.stop(delete=True)
             raise RuntimeError(f"hpc-sandbox start of {spec.image} failed: {e}") from e
@@ -588,6 +636,8 @@ class HpcSandboxEnvironment(BaseEnvironment):
             await self._replay_steps(steps)
             await self._run_setup_files()
             await self._upload_environment_dir_after_start()
+            if self._remote:
+                self._remote_upstream_urls()
             await self._msl_post_start()
             if not self.capabilities.mounted:
                 # MSL: harbor writes the agent's log as the task's (unprivileged) agent user: > /logs/agent/steps.jsonl.
@@ -645,6 +695,97 @@ class HpcSandboxEnvironment(BaseEnvironment):
             self.logger.warning(f"staging {ref} failed ({e}); starting from it in place")
             return ref
 
+    async def _start_any(self, provider: Any, spec: Any, labels: dict[str, str], no_net: bool) -> None:
+        if self._remote:
+            await self._start_remote(spec, no_net)
+        else:
+            await self._start_sandbox(provider, spec, labels, no_net)
+
+    async def _start_remote(self, spec: Any, no_net: bool) -> None:
+        """The pod on a fleet host (src.sandbox.fleet_client): the same spec as a local pod, its unix-socket upstreams
+        relayed back to this process."""
+        from src.sandbox.fleet_client import FleetClient, is_shared
+
+        client = FleetClient.for_spec(self._fleet_spec)
+        missing = [p for p, _ in self._upstreams.values() if not Path(p.removeprefix("unix://")).exists()]
+        if missing and not no_net:
+            raise RuntimeError(f"upstream socket(s) not found on this node: {missing}")
+        o = self._provider_opts
+        cache = o.get("image_cache") or os.environ.get("HPC_SANDBOX_IMAGE_CACHE")
+        options = {"fakeroot": o["fakeroot"], "pod_users": self._pod_users, "default_timeout_s": o["default_timeout_s"],
+                   "start_timeout_s": o["start_timeout_s"], "output_limit_bytes": o["output_limit_bytes"],
+                   **({"allow_network_none": True} if self._allow_network_none else {}),
+                   **({"image_cache": cache} if cache and is_shared(cache) else {})}
+        raw = {"image": spec.image, "workdir": spec.workdir, "env": dict(spec.env),
+               "mounts": [{"source": m.source, "target": m.target, "read_only": bool(m.read_only)} for m in spec.mounts],
+               "network": spec.network, "cpus": None, "memory_mb": spec.memory_mb, "labels": dict(spec.labels),
+               "upstreams": {} if no_net else {n: p for n, (p, _) in self._upstreams.items()}, "file_owners": None}
+        t0 = time.monotonic()
+        self._sandbox = await client.start(raw, options,
+                                           place_timeout_s=float(os.environ.get("HPCSB_PLACE_TIMEOUT_S", "3600")))
+        self.logger.info(f"hpc-sandbox: pod {self._sandbox.id} on fleet {client.spec['fleet_id']} "
+                         f"{self._sandbox.host.label} in {time.monotonic() - t0:.1f}s")
+
+    def _remote_upstream_urls(self) -> None:
+        """A fleet pod has its upstreams on the fleet's route ports (http://127.0.0.1:18080...), no host aliases and a
+        read-only /etc/hosts, so http://llm:39317 does not resolve in it. Every exec's environment and command get
+        http://<name>:<port> rewritten to the route (LLM_BASE_URL reaches the agent through the exec env)."""
+        self._url_rewrites = []
+        for name, (_, port) in self._upstreams.items():
+            route = (getattr(self._sandbox, "routes", None) or {}).get(name)
+            if not route:
+                raise RuntimeError(f"fleet pod has no route for upstream {name!r} (routes {self._sandbox.routes})")
+            if port:
+                self._url_rewrites.append((f"//{name}:{port}", "//" + route.rstrip("/").split("//", 1)[1]))
+
+    def _rewrite(self, text: str) -> str:
+        for old, new in self._url_rewrites:
+            text = text.replace(old, new)
+        return text
+
+    # --- infrastructure failures ------------------------------------------------------------------
+
+    def _is_lost(self, exc: BaseException) -> bool:
+        try:
+            import hpc_sandbox as hs
+            if isinstance(exc, hs.SandboxLostError):
+                return True
+        except ImportError:
+            pass
+        sb = self._sandbox or self._lost_sandbox
+        return bool(self._remote and sb is not None and getattr(sb, "lost", None))
+
+    def _infra_failure(self, exc: BaseException) -> SandboxInfraError:
+        """Record the trial as an infrastructure failure (once) and return the error to raise."""
+        if self._infra is None:
+            sb = self._sandbox or self._lost_sandbox
+            self._infra = f"{type(exc).__name__}: {exc}"[:2000]
+            self.logger.warning(f"hpc-sandbox: sandbox lost ({self._infra}); trial marked as an infrastructure failure")
+            try:
+                d = Path(self.trial_paths.trial_dir)
+                d.mkdir(parents=True, exist_ok=True)
+                (d / INFRA_MARKER).write_text(json.dumps({
+                    "reason": self._infra, "time": time.time(), "remote": self._remote,
+                    "host": getattr(getattr(sb, "host", None), "label", None), "sandbox": getattr(sb, "id", None),
+                    "session": str(self.session_id)}, indent=1))
+            except Exception as e:  # noqa: BLE001 - the raise below still fails the trial
+                self.logger.warning(f"could not write {INFRA_MARKER}: {e}")
+        return SandboxInfraError(f"sandbox lost (infrastructure failure): {self._infra}")
+
+    async def _guard(self, coro: Any) -> Any:
+        """Await a sandbox call; a lost sandbox becomes SandboxInfraError (and the trial's infra marker)."""
+        if self._infra is not None:
+            coro.close()
+            raise SandboxInfraError(f"sandbox lost (infrastructure failure): {self._infra}")
+        try:
+            return await coro
+        except SandboxInfraError:
+            raise
+        except Exception as e:
+            if self._is_lost(e):
+                raise self._infra_failure(e) from e
+            raise
+
     async def _start_sandbox(self, provider: Any, spec: Any, labels: dict[str, str], no_net: bool) -> None:
         if self._network_mode == "pod":
             await self._start_pod(provider, spec, labels, egress=not no_net)
@@ -676,8 +817,8 @@ class HpcSandboxEnvironment(BaseEnvironment):
     async def _root_exec(self, command: str, *, cwd: str | None = None,
                          env: dict[str, str] | None = None, timeout_s: float | None = None):
         """Setup-time command as the container's root, ignoring harbor's default_user."""
-        return await self._sandbox.exec(["/bin/sh", "-c", _BASH_OR_SH, "sh", command],
-                                        timeout_s=timeout_s or self._exec_timeout_s, env=env, cwd=cwd)
+        return await self._guard(self._sandbox.exec(["/bin/sh", "-c", _BASH_OR_SH, "sh", command],
+                                                    timeout_s=timeout_s or self._exec_timeout_s, env=env, cwd=cwd))
 
     async def _run_setup_files(self) -> None:
         """Parity with harbor's Singularity bootstrap: environment/files at /staging/env_files,
@@ -695,31 +836,39 @@ class HpcSandboxEnvironment(BaseEnvironment):
     async def stop(self, delete: bool) -> None:
         sb, self._sandbox = self._sandbox, None
         pod, self._pod = self._pod, None
-        if pod is not None:
-            await pod.stop()  # stops its services too
-        elif sb is not None:
-            await sb.stop()
+        if sb is not None:
+            self._lost_sandbox = sb  # what _is_lost/_infra_failure still look at
+        try:
+            if pod is not None:
+                await pod.stop()  # stops its services too
+            elif sb is not None:
+                await sb.stop()  # a lost remote sandbox is only forgotten
+        finally:
+            if self._local_slot is not None:
+                StartGate.release(self._local_slot)
+                self._local_slot = None
 
     async def exec(self, command: str, cwd: str | None = None, env: dict[str, str] | None = None,
                    timeout_sec: int | None = None, user: str | int | None = None) -> ExecResult:
         if self._sandbox is None:
+            if self._infra is not None:
+                raise SandboxInfraError(f"sandbox lost (infrastructure failure): {self._infra}")
             raise RuntimeError("hpc-sandbox environment not started")
         resolved = self._resolve_user(user)
         if resolved is not None and str(resolved) not in ("root", "0"):
             who = (f"$(getent passwd {resolved} | cut -d: -f1)" if isinstance(resolved, int)
                    else shlex.quote(str(resolved)))
             command = f"su {who} -s /bin/bash -c {shlex.quote(command)}"
-        import hpc_sandbox as hs
-
-        try:
-            r = await self._sandbox.exec(
-                ["/bin/sh", "-c", _BASH_OR_SH, "sh", command],
-                timeout_s=float(timeout_sec) if timeout_sec else self._exec_timeout_s,
-                env=self._merge_env(env) or None,
-                cwd=cwd,
-            )
-        except hs.SandboxLostError as e:
-            raise RuntimeError(f"hpc-sandbox sandbox lost: {e}") from e
+        merged = self._merge_env(env) or None
+        if self._url_rewrites:  # fleet pod: http://llm:39317 -> its route (see _remote_upstream_urls)
+            command = self._rewrite(command)
+            merged = {k: self._rewrite(v) for k, v in merged.items()} if merged else merged
+        r = await self._guard(self._sandbox.exec(
+            ["/bin/sh", "-c", _BASH_OR_SH, "sh", command],
+            timeout_s=float(timeout_sec) if timeout_sec else self._exec_timeout_s,
+            env=merged,
+            cwd=cwd,
+        ))
         if r.timed_out:
             self.logger.debug(f"command timed out after {timeout_sec}s")
         return ExecResult(stdout=r.stdout, stderr=r.stderr, return_code=r.exit_code)
@@ -727,16 +876,16 @@ class HpcSandboxEnvironment(BaseEnvironment):
     async def upload_file(self, source_path: Path | str, target_path: str) -> None:
         parent = str(Path(target_path).parent)
         await self._root_exec(f"mkdir -p {shlex.quote(parent)}", timeout_s=60)
-        await self._sandbox.upload(Path(source_path), target_path)
+        await self._guard(self._sandbox.upload(Path(source_path), target_path))
 
     async def upload_dir(self, source_dir: Path | str, target_dir: str) -> None:
         await self._root_exec(f"mkdir -p {shlex.quote(target_dir)}", timeout_s=60)
-        await self._sandbox.upload(Path(source_dir), target_dir)
+        await self._guard(self._sandbox.upload(Path(source_dir), target_dir))
 
     async def download_file(self, source_path: str, target_path: Path | str) -> None:
         target = Path(target_path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        await self._sandbox.download(source_path, target)
+        await self._guard(self._sandbox.download(source_path, target))
 
     async def download_dir(self, source_dir: str, target_dir: Path | str) -> None:
         """Contents of source_dir merged into target_dir (which may already exist)."""
@@ -744,7 +893,7 @@ class HpcSandboxEnvironment(BaseEnvironment):
         target.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=target.parent, prefix=".hpcsb-dl-") as tmp:
             staged = Path(tmp) / "d"
-            await self._sandbox.download(source_dir, staged)
+            await self._guard(self._sandbox.download(source_dir, staged))
             for item in staged.iterdir():
                 dest = target / item.name
                 if dest.is_dir() and not dest.is_symlink():
