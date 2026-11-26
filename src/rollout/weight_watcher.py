@@ -4,22 +4,39 @@ The trainer writes an HF export (hf/step_N) and then atomically replaces a LATES
 
     {"version": N, "path": "/groups/.../<trainer run>/hf/step_N"}
 
-This process (inside the rollout job, so it can reach SGLang on localhost with the
-admin key) polls LATEST. When the version is newer than what is served it calls
-SGLang's /update_weights_from_disk (in-flight requests finish first; the prefix
-cache is flushed), then writes the new version to WEIGHT_VERSION_FILE, which the
-forwarder stamps on every spool record.
+This process polls LATEST. When the version is newer than what is served it swaps the weights,
+then writes the new version to WEIGHT_VERSION_FILE, which the forwarder stamps on every spool record.
 
-Self-check: before and after each swap it scores a fixed text with /generate
-(prompt logprobs) and logs the largest per-token change, so a swap that only
-relabels the version without changing the weights is visible.
+Single-node mode (default; inside the rollout job, so it reaches SGLang on localhost with the admin
+key): SGLang's /update_weights_from_disk (in-flight requests finish first; the prefix cache is flushed).
+
+Pool mode (POOL_SPEC=<configs/pool/*.json>, see docs/port/inference-pool.md): every engine of the pool
+is swapped with src/pool/msl_pool.py (harnessforge SGLangPool.load, drain=True: in-flight requests
+finish on the old weights, new ones wait for the swap; no aborted agent calls). Engines swap in parallel
+but not atomically, so for a few seconds engines serve different versions. That is safe for the spool:
+the forwarder records each call's version as reported by the engine that served it (SGLang serves a
+request entirely under one version), and WEIGHT_VERSION_FILE / the pool's floor file only advance to N
+once EVERY engine has been verified at N (min over engines), so a call stamped from the file is never
+newer than its weights (staleness can only be over-, never under-estimated). Every poll also resyncs
+engines that lag behind the pool's version (one restarted or became ready mid-swap on the old weights).
+A failed swap is retried at the next poll; LATEST versions only go up, so served versions stay monotone.
+
+Self-check: before and after each swap it scores a fixed text with /generate (prompt logprobs) on one
+engine and logs the largest per-token change, so a swap that only relabels the version without changing
+the weights is visible.
 
 Env:
     LATEST_FILE          the trainer's LATEST pointer to watch
+    WEIGHT_VERSION_FILE  served version (int), read by the forwarder (pool mode: optional extra copy of
+                         the pool's floor file, e.g. <run>/weight_version for the trainer's log line)
+    POLL_SECS            default 30
+  single-node mode:
     SGLANG_URL           e.g. http://127.0.0.1:30010
     API_KEY_FILE / ADMIN_KEY_FILE   SGLang keys written by scripts/rollout.sh
-    WEIGHT_VERSION_FILE  served version (int), read by the forwarder
-    POLL_SECS            default 30
+  pool mode:
+    POOL_SPEC            the pool spec (keys and engine list come from the pool's state dir)
+    POOL_NO_DRAIN        1 = abort in-flight requests instead of draining (not recommended for agents)
+    POOL_NO_STAGGER      1 = swap all engines at once (default: one engine per node first, see msl_pool.load)
 """
 import json
 import os
@@ -27,16 +44,26 @@ import sys
 import time
 from pathlib import Path
 
-import httpx
-
 LATEST_FILE = Path(os.environ["LATEST_FILE"])
-SGLANG_URL = os.environ.get("SGLANG_URL", "http://127.0.0.1:30010").rstrip("/")
-API_KEY = Path(os.environ["API_KEY_FILE"]).read_text().strip()
-ADMIN_KEY = Path(os.environ["ADMIN_KEY_FILE"]).read_text().strip()
-VERSION_FILE = Path(os.environ["WEIGHT_VERSION_FILE"])
+POOL_SPEC = os.environ.get("POOL_SPEC", "")
+VERSION_FILE = Path(os.environ["WEIGHT_VERSION_FILE"]) if os.environ.get("WEIGHT_VERSION_FILE") else None
 POLL_SECS = float(os.environ.get("POLL_SECS", "30"))
 CHECK_TEXT = ("The quick brown fox jumps over the lazy dog. In machine learning, a model is trained "
               "on data and evaluated on a held-out split to estimate how well it generalizes.")
+
+if POOL_SPEC:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pool"))
+    import msl_pool  # noqa: E402  (stdlib only)
+    from harnessforge.pool import http as hf_http  # noqa: E402
+    CFG = msl_pool.read_spec(POOL_SPEC)
+    SGLANG_URL = API_KEY = ADMIN_KEY = ""
+else:
+    import httpx
+    SGLANG_URL = os.environ.get("SGLANG_URL", "http://127.0.0.1:30010").rstrip("/")
+    API_KEY = Path(os.environ["API_KEY_FILE"]).read_text().strip()
+    ADMIN_KEY = Path(os.environ["ADMIN_KEY_FILE"]).read_text().strip()
+    if VERSION_FILE is None:
+        sys.exit("WEIGHT_VERSION_FILE is required")
 
 
 def log(msg: str) -> None:
@@ -44,6 +71,11 @@ def log(msg: str) -> None:
 
 
 def served_version() -> int:
+    """Single-node: the version file. Pool: the pool's active version (pool.json), so a partially
+    failed swap (pool.json already names the target) is retried by resync, not by a full reload."""
+    if POOL_SPEC:
+        v = msl_pool.pool_version(CFG)
+        return -1 if v is None else v
     try:
         return int(VERSION_FILE.read_text().strip())
     except Exception:
@@ -58,7 +90,8 @@ def read_latest() -> dict | None:
         return None
 
 
-def prompt_logprobs(client: httpx.Client) -> list[float] | None:
+# ----------------------------------------------------------------------------- single-node mode
+def prompt_logprobs(client) -> list[float] | None:
     try:
         r = client.post(f"{SGLANG_URL}/generate", headers={"Authorization": f"Bearer {API_KEY}"}, json={
             "text": CHECK_TEXT, "sampling_params": {"max_new_tokens": 1, "temperature": 0.0},
@@ -70,7 +103,7 @@ def prompt_logprobs(client: httpx.Client) -> list[float] | None:
         return None
 
 
-def swap(client: httpx.Client, latest: dict) -> bool:
+def swap(client, latest: dict) -> bool:
     before = prompt_logprobs(client)
     t0 = time.time()
     r = client.post(f"{SGLANG_URL}/update_weights_from_disk",
@@ -98,8 +131,69 @@ def swap(client: httpx.Client, latest: dict) -> bool:
     return True
 
 
+# ----------------------------------------------------------------------------- pool mode
+def pool_logprobs(url: str | None) -> list[float] | None:
+    if not url:
+        return None
+    try:
+        r = hf_http.post_json(url + "/generate", {
+            "text": CHECK_TEXT, "sampling_params": {"max_new_tokens": 1, "temperature": 0.0},
+            "return_logprob": True, "logprob_start_len": 0}, timeout=120)
+        return [x[0] for x in r["meta_info"]["input_token_logprobs"] if x[0] is not None]
+    except Exception as e:
+        log(f"self-check scoring failed: {e}")
+        return None
+
+
+def pool_swap(latest: dict) -> bool:
+    extra = [VERSION_FILE] if VERSION_FILE else []
+    msl_pool._install_auth(CFG)
+    urls = msl_pool.pool_dir(CFG).engine_urls()
+    probe = urls[0] if urls else None
+    before = pool_logprobs(probe)
+    t0 = time.time()
+    try:
+        out = msl_pool.load(CFG, latest["path"], latest["version"],
+                            drain=os.environ.get("POOL_NO_DRAIN") != "1",
+                            stagger=os.environ.get("POOL_NO_STAGGER") != "1", extra_files=extra)
+    except Exception as e:
+        log(f"pool swap to v{latest['version']} FAILED after {time.time() - t0:.1f}s: {e}")
+        return False
+    after = pool_logprobs(probe)
+    delta = (max(abs(a - b) for a, b in zip(before, after))
+             if before and after and len(before) == len(after) else None)
+    vs = out["engines"]
+    log(f"pool swapped to v{latest['version']} from {latest['path']}: load {out['seconds']}s "
+        f"(phases {out.get('phase_seconds')}), total "
+        f"{time.time() - t0:.1f}s; {sum(v == latest['version'] for v in vs.values())}/{len(vs)} engines at "
+        f"v{latest['version']}; floor={out['floor']}; self-check max |Δ logprob| over {len(after or [])} "
+        f"tokens on {probe} = {delta}")
+    return True
+
+
+def pool_resync() -> None:
+    try:
+        out = msl_pool.resync(CFG, [VERSION_FILE] if VERSION_FILE else [])
+        if out["lagging"]:
+            log(f"resync: {out}")
+    except Exception as e:
+        log(f"resync failed: {e}")
+
+
 def main() -> int:
-    log(f"watching {LATEST_FILE}; serving v{served_version()}")
+    mode = f"pool {CFG['pool_id']}" if POOL_SPEC else SGLANG_URL
+    log(f"watching {LATEST_FILE} for {mode}; serving v{served_version()}")
+    if POOL_SPEC:
+        while True:
+            latest = read_latest()
+            if latest and latest["version"] > served_version():
+                if not Path(latest["path"]).is_dir():
+                    log(f"LATEST points at missing {latest['path']}; waiting")
+                else:
+                    pool_swap(latest)
+            else:
+                pool_resync()
+            time.sleep(POLL_SECS)
     with httpx.Client(timeout=120) as client:
         while True:
             latest = read_latest()

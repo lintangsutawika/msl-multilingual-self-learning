@@ -28,6 +28,17 @@ Env:
                       --agent-timeout-multiplier); the note then also gives the time left, counted from
                       the trial's first model call
 
+Inference pool (docs/port/inference-pool.md). Default: one local SGLang at VLLM_LOCAL_URL, as before.
+    POOL_SPEC       (optional) an MSL pool spec (configs/pool/*.json): calls go to the pool's router
+                    (re-read from <state_root>/<pool_id>/router.json, so a router moved by repair is
+                    followed); BACKEND_API_KEY defaults to the pool's key file; WEIGHT_VERSION_FILE
+                    defaults to the pool's floor file (<state_root>/<pool_id>/weight_version)
+    UPSTREAM_URL    (optional) explicit upstream base instead (no /v1), e.g. a router URL
+    ENGINE_WEIGHT_VERSION  1 = record the weight_version of the engine that served each call (SGLang
+                    returns it in the response's metadata); default 1 with POOL_SPEC / UPSTREAM_URL,
+                    else 0 (the version file only, unchanged single-node behaviour). A call whose
+                    response has no integer version falls back to the version file.
+
 Run (deps resolved by uv):
     uv run --with websockets --with httpx python harbor/relay/bridge.py
 """
@@ -67,6 +78,132 @@ SCORE_KEYS_DIR = Path(os.environ.get("SCORE_KEYS_DIR", str(Path(__file__).resolv
 
 def log(msg: str) -> None:
     print(f"[bridge] {msg}", flush=True, file=sys.stderr)
+
+
+# --- Upstream: local SGLang (default), an explicit URL, or an inference pool ------------------------
+POOL_SPEC = os.environ.get("POOL_SPEC", "")
+UPSTREAM_URL = os.environ.get("UPSTREAM_URL", "").rstrip("/")
+# engine: the forwarder picks the pool engine itself (sticky per trial, least loaded first); router: every
+# call goes through the pool's sglang-router. The router (0.3.2) drops response_token_ids from chat
+# completions, so captured calls need "engine" (router mode is fine with CAPTURE_DIR unset, e.g. evals).
+POOL_ROUTING = os.environ.get("POOL_ROUTING", "engine")
+ENGINE_WEIGHT_VERSION = os.environ.get("ENGINE_WEIGHT_VERSION", "1" if (POOL_SPEC or UPSTREAM_URL) else "0") == "1"
+_POOL_DIR: Path | None = None
+_POOL_KEY_FILE: Path | None = None
+if POOL_SPEC:
+    _spec = json.loads(Path(POOL_SPEC).read_text())
+    _POOL_DIR = Path(_spec["state_root"]).expanduser() / _spec["pool_id"]
+    _POOL_KEY_FILE = Path(_spec["state_root"]).expanduser() / ".keys" / _spec["pool_id"] / "api_key"
+    if not WEIGHT_VERSION_FILE:
+        WEIGHT_VERSION_FILE = str(_POOL_DIR / "weight_version")
+_REFRESH_SECS = 10.0
+_NODE_MAX_AGE = 90.0      # a node file older than this is a dead node (harnessforge PoolDir.engine_urls)
+_STICKY_IDLE = 1800.0     # a trial idle this long no longer counts towards its engine's load
+_up = {"url": "", "key": "", "t": 0.0, "engines": []}
+_sticky: dict[str, list] = {}       # trial -> [engine url, last use (monotonic)]
+_inflight: dict[str, int] = {}      # engine url -> calls in flight through this forwarder
+_bad: dict[str, float] = {}         # engine url -> monotonic time until which it is skipped
+
+
+def _pool_engines() -> list[str]:
+    """Ready engines of fresh, ready, not-lent nodes (same rule as harnessforge PoolDir.engine_urls)."""
+    try:
+        lent = set((json.loads((_POOL_DIR / "pool.json").read_text()).get("lent") or {}).keys())
+    except Exception:
+        lent = set()
+    urls, now = [], time.time()
+    for f in sorted((_POOL_DIR / "nodes").glob("*.json")):
+        try:
+            n = json.loads(f.read_text())
+        except Exception:
+            continue
+        if f.stem in lent or n.get("status") != "ready" or now - n.get("updated_at", now) > _NODE_MAX_AGE:
+            continue
+        urls += [e["url"].rstrip("/") for e in n.get("engines", []) if e.get("ready")]
+    return urls
+
+
+def _refresh_upstream(force: bool = False) -> None:
+    """Pool mode: (re)read the router URL, the engine list and the API key (they change on repair/restart)."""
+    if not POOL_SPEC or (not force and time.monotonic() - _up["t"] < _REFRESH_SECS):
+        return
+    _up["t"] = time.monotonic()
+    try:
+        url = json.loads((_POOL_DIR / "router.json").read_text())["url"].rstrip("/")
+        if url != _up["url"]:
+            log(f"pool router -> {url}")
+        _up["url"] = url
+    except Exception as e:
+        if not _up["url"]:
+            log(f"pool router not available yet ({e})")
+    if POOL_ROUTING == "engine":
+        engines = _pool_engines()
+        if engines != _up["engines"]:
+            log(f"pool engines: {len(engines)} ready")
+        _up["engines"] = engines
+    if not os.environ.get("BACKEND_API_KEY"):
+        try:
+            _up["key"] = _POOL_KEY_FILE.read_text().strip()
+        except Exception:
+            pass
+
+
+def _pick_engine(trial: str) -> str | None:
+    """A trial stays on one engine (its prefix cache) while that engine is up; a new trial goes to the engine
+    with the fewest calls in flight, then the fewest active trials."""
+    now = time.monotonic()
+    engines = [e for e in _up["engines"] if _bad.get(e, 0.0) < now]
+    if not engines:
+        return None
+    cur = _sticky.get(trial)
+    if cur and cur[0] in engines and trial != "_untagged":
+        cur[1] = now
+        return cur[0]
+    for t in [t for t, (_, last) in _sticky.items() if now - last > _STICKY_IDLE]:
+        del _sticky[t]
+    active: dict[str, int] = {}
+    for e, _ in _sticky.values():
+        active[e] = active.get(e, 0) + 1
+    e = min(engines, key=lambda u: (_inflight.get(u, 0), active.get(u, 0), hash((u, trial)) & 0xFFFF))
+    if trial != "_untagged":
+        _sticky[trial] = [e, now]
+    return e
+
+
+def _upstream_base(trial: str = "_untagged") -> str:
+    if POOL_SPEC:
+        _refresh_upstream()
+        if POOL_ROUTING == "engine":
+            e = _pick_engine(trial)
+            if e:
+                return e
+        return _up["url"] or VLLM_LOCAL_URL
+    return UPSTREAM_URL or VLLM_LOCAL_URL
+
+
+def _backend_key() -> str:
+    if POOL_SPEC and not BACKEND_API_KEY:
+        _refresh_upstream()
+        return _up["key"]
+    return BACKEND_API_KEY
+
+
+def _engine_version(resp: dict) -> int | None:
+    """weight_version the serving engine reported for this call (SGLang: response.metadata.weight_version, and
+    metadata.weight_versions = per-token spans; the oldest span counts), or None."""
+    ch = (resp.get("choices") or [{}])[0] if isinstance(resp.get("choices"), list) else {}
+    for src in (resp.get("metadata"), resp.get("meta_info"), ch.get("meta_info") if isinstance(ch, dict) else None):
+        if not isinstance(src, dict):
+            continue
+        try:
+            spans = src.get("weight_versions")  # per-token spans: >1 only if weights changed mid-request
+            if spans:
+                return min(int(str(sp["version"]).strip()) for sp in spans)
+            if src.get("weight_version") is not None:
+                return int(str(src["weight_version"]).strip())
+        except (ValueError, TypeError, KeyError):
+            return None
+    return None
 
 
 # --- Rollout capture (lifelong loop, node B) ----------------------------------
@@ -237,7 +374,7 @@ def _strip_for_client(resp: dict, asked: dict) -> None:
             ch.pop("logprobs", None)
 
 
-def _build_record(trial: str, req: dict, resp: dict, v_start, v_end, latency_s: float) -> dict:
+def _build_record(trial: str, req: dict, resp: dict, v_start, v_end, latency_s: float, extra: dict | None = None) -> dict:
     ch = (resp.get("choices") or [{}])[0]
     msg = ch.get("message") or {}
     lp = (ch.get("logprobs") or {}).get("content") or []
@@ -281,6 +418,7 @@ def _build_record(trial: str, req: dict, resp: dict, v_start, v_end, latency_s: 
         "rejected_validate_scores": rejected_scores,
         "scores_signed": scores_signed,
         "usage": resp.get("usage"),
+        **(extra or {}),
     }
 
 
@@ -362,11 +500,12 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
         if m:
             trial, path = m.group(1), m.group(2)
         _is_episode = path.startswith("/episodes/")
-        _base = EPISODE_RECEIVER_URL if _is_episode else VLLM_LOCAL_URL
+        _base = EPISODE_RECEIVER_URL if _is_episode else _upstream_base(trial)
         url = _base + path
         if frame.get("query"):
             url += "?" + frame["query"]
-        _auth = ({"authorization": f"Bearer {BACKEND_API_KEY}"} if (BACKEND_API_KEY and not _is_episode) else {})
+        _key = _backend_key()
+        _auth = ({"authorization": f"Bearer {_key}"} if (_key and not _is_episode) else {})
         content = frame["body"].encode()
         capture = None
         cap_added = False
@@ -384,7 +523,27 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
             except Exception as e:
                 log(f"capture prepare failed ({e}); forwarding unchanged")
         headers = {"content-type": "application/json", **_auth}
-        r = await client.request(frame["method"], url, content=content, headers=headers)
+        _inflight[_base] = _inflight.get(_base, 0) + 1
+        try:
+            r = await client.request(frame["method"], url, content=content, headers=headers)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadError):
+            if not POOL_SPEC or _is_episode:
+                raise
+            # Engine or router gone (node died, repaired, pool restarted): skip that upstream for 30 s,
+            # re-read the pool state and the key, move the trial to another engine, retry once.
+            _bad[_base] = time.monotonic() + 30.0
+            _sticky.pop(trial, None)
+            _refresh_upstream(force=True)
+            _inflight[_base] -= 1
+            old_base, _base = _base, _upstream_base(trial)
+            _inflight[_base] = _inflight.get(_base, 0) + 1
+            log(f"upstream {old_base} failed; retrying trial={trial} on {_base}")
+            url = _base + url[len(old_base):]
+            _key = _backend_key()
+            headers = {"content-type": "application/json", **({"authorization": f"Bearer {_key}"} if _key else {})}
+            r = await client.request(frame["method"], url, content=content, headers=headers)
+        finally:
+            _inflight[_base] -= 1
         if cap_added and r.status_code == 400 and "context length" in r.text:
             # SGLang rejects prompt + max_tokens beyond the context; this close to the limit
             # the remaining room is already below the cap, so send the call without it.
@@ -396,7 +555,17 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
             req, asked, v_start, t0 = capture
             try:
                 resp = await asyncio.to_thread(json.loads, body_text)
-                record = _build_record(trial, req, resp, v_start, _weight_version(), time.monotonic() - t0)
+                v_end, extra = _weight_version(), None
+                if ENGINE_WEIGHT_VERSION:
+                    # Pool: engines swap independently; the version of the engine that served the call is
+                    # exact (SGLang serves a request entirely under one version: the swap takes the model
+                    # update writer lock). The floor file (min over engines) is the conservative fallback.
+                    ev = _engine_version(resp)
+                    extra = {"weight_version_source": "engine" if ev is not None else "floor",
+                             "weight_version_floor": [v_start, v_end], "upstream": _base}
+                    if ev is not None:
+                        v_start = v_end = ev
+                record = _build_record(trial, req, resp, v_start, v_end, time.monotonic() - t0, extra)
                 await asyncio.to_thread(_append, trial, record)
                 _strip_for_client(resp, asked)
                 body_text = await asyncio.to_thread(json.dumps, resp)
@@ -471,7 +640,7 @@ async def serve_local(client: httpx.AsyncClient) -> None:
     if port:
         await web.TCPSite(runner, "127.0.0.1", int(port)).start()
         log(f"local mode: listening on http://127.0.0.1:{port}")
-    log(f"local mode: forwarding to {VLLM_LOCAL_URL}")
+    log(f"local mode: forwarding to {_upstream_base()}" + (f" (pool {POOL_SPEC})" if POOL_SPEC else ""))
     await asyncio.Event().wait()
 
 
@@ -504,7 +673,7 @@ async def main() -> None:
                     ping_interval=30,
                     ping_timeout=90,
                 ) as ws:
-                    log(f"connected to relay; forwarding to {VLLM_LOCAL_URL}")
+                    log(f"connected to relay; forwarding to {_upstream_base()}")
                     send_lock = asyncio.Lock()  # one per connection
                     async for msg in ws:
                         # Parse the (large) request frame off the loop so keepalives
