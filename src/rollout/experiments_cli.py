@@ -72,7 +72,8 @@ def cmd_record(a):
     src = sub.parent
     for f in list(src.glob("*.py")) + list(src.glob("*.md")) + [sub]:
         try:
-            if f.is_file() and f.stat().st_size < 2_000_000:
+            # code and notes up to 2 MB; the validated submission always (the round's final answer is chosen from it)
+            if f.is_file() and (f == sub or f.stat().st_size < 2_000_000):
                 shutil.copy(f, d / f.name)
         except Exception:
             pass

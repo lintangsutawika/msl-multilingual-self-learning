@@ -12,6 +12,8 @@ LAB_EXP_MAX_ITER (100), LAB_EXP_MAX_SECONDS (5400), CONDENSER_MAX_EVENTS, CONDEN
 """
 import secrets
 import argparse
+import shutil
+import subprocess
 import json
 import os
 import re
@@ -159,6 +161,29 @@ def phase(n, count, instruction, model, api_key, root, trial, logs_dir, results,
         t.join()
 
 
+def choose_final(store: list[dict]) -> dict | None:
+    """The round's final submission, graded by the task's verifier like any MLE-bench run: the submission with the best
+    VALIDATION score across all experiments (selected on validation only), copied to /workspace/predictions.csv. Each
+    candidate is re-validated first, so a file that changed after its validate is not submitted under an old score."""
+    lower = os.environ.get("LAB_LOWER_IS_BETTER") == "1"
+    grader = "/usr/local/bin/validate.orig" if Path("/usr/local/bin/validate.orig").exists() else "/usr/local/bin/validate"
+    cands = sorted((r for r in store if r.get("score") is not None and r.get("signed")),
+                   key=lambda r: r["score"], reverse=not lower)
+    for r in cands[:8]:
+        paths = [LAB_DIR / "store" / r["id"] / r["submission"], Path(r.get("workdir", "")) / r["submission"]]
+        for f in paths:
+            if not f.is_file():
+                continue
+            out = subprocess.run([grader, str(f)], capture_output=True, text=True).stdout
+            m = re.findall(r"score=([-+0-9.eE]+)", out)
+            if m and abs(float(m[-1]) - float(r["score"])) <= 1e-9 * max(1.0, abs(float(r["score"]))):
+                shutil.copy(f, "/workspace/predictions.csv")
+                print(f"[lab] final submission: {r['id']} (validation score {r['score']}) from {f}", flush=True)
+                return {"id": r["id"], "experiment": r.get("experiment"), "tag": r.get("tag"), "score": r["score"], "file": str(f)}
+    print("[lab] final submission: none (no re-validated record)", flush=True)
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--instruction", required=True)
@@ -186,7 +211,9 @@ def main():
             store.append(json.loads(f.read_text()))
         except Exception:
             pass
-    Path(a.trajectory_path).write_text(json.dumps({"lab": True, "trial": trial, "experiments": results, "store": store}, indent=1))
+    final = choose_final(store) if os.environ.get("LAB_FINAL", "best") == "best" else None
+    Path(a.trajectory_path).write_text(json.dumps({"lab": True, "trial": trial, "experiments": results, "store": store,
+                                                   "final": final}, indent=1))
     print(f"[lab] done: {len(results)} experiments, {len(store)} records", flush=True)
 
 
