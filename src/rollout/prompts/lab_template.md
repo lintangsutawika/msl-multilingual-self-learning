@@ -2,8 +2,8 @@
 
 {metric_direction}
 
+{other}
+
 {workflow}
 
 {rules}
-
-{other}

@@ -415,7 +415,7 @@ def _build_record(trial: str, req: dict, resp: dict, v_start, v_end, latency_s: 
         "response_logprobs": logprobs,
         "ids_logprobs_aligned": response_ids is not None and len(response_ids) == len(logprobs),
         "finish_reason": ch.get("finish_reason"),
-        "sampling": {k: req.get(k) for k in ("temperature", "top_p", "top_k", "max_tokens", "max_completion_tokens")},
+        "sampling": {k: req.get(k) for k in ("temperature", "top_p", "top_k", "presence_penalty", "max_tokens", "max_completion_tokens")},
         "n_messages": len(messages),
         "system_hash": hashlib.sha1(system.encode()).hexdigest()[:12],
         "assistant_content": msg.get("content"),
@@ -498,6 +498,23 @@ def _retry_loop() -> None:
                     pass
 
 
+# FWD_REQUEST_DEFAULTS='{"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5,
+#   "chat_template_kwargs": {"preserve_thinking": true}}': model-specific request settings (e.g. a model card's
+# recommended sampling) applied to every chat completion that does not set them itself; chat_template_kwargs are
+# merged key by key. Applied before capture, so each spool record's "sampling" shows what was actually used.
+REQUEST_DEFAULTS = json.loads(os.environ.get("FWD_REQUEST_DEFAULTS") or "{}")
+if not REQUEST_DEFAULTS and POOL_SPEC:  # or the pool spec's "msl": {"request_defaults": {...}} (model-specific settings)
+    REQUEST_DEFAULTS = (json.loads(Path(POOL_SPEC).read_text()).get("msl") or {}).get("request_defaults") or {}
+
+
+def _apply_request_defaults(req: dict) -> None:
+    for k, v in REQUEST_DEFAULTS.items():
+        if isinstance(v, dict) and isinstance(req.get(k, {}), dict):
+            req[k] = {**v, **(req.get(k) or {})}
+        elif req.get(k) is None:
+            req[k] = v
+
+
 async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncClient) -> None:
     """Proxy one relayed request to the local vLLM and return the response frame."""
     try:
@@ -516,9 +533,10 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
         content = frame["body"].encode()
         capture = None
         cap_added = False
-        if (CAPTURE_DIR or MAX_GEN_TOKENS or EPISODE_BUDGET or TRIAL_MAX_STEPS or TRIAL_MAX_SECONDS) and frame["method"] == "POST" and path.endswith("/chat/completions"):
+        if (CAPTURE_DIR or MAX_GEN_TOKENS or EPISODE_BUDGET or TRIAL_MAX_STEPS or TRIAL_MAX_SECONDS or REQUEST_DEFAULTS) and frame["method"] == "POST" and path.endswith("/chat/completions"):
             try:
                 req = json.loads(frame["body"])
+                _apply_request_defaults(req)
                 cap_added = _cap_tokens(req)
                 if (EPISODE_BUDGET > 0 or TRIAL_MAX_STEPS > 0 or TRIAL_MAX_SECONDS > 0) and trial != "_untagged":
                     _budget_notes(trial, req)

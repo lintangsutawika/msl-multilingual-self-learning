@@ -17,4 +17,9 @@ variants of it) and record what you learned, so that later experiments can build
    ideas: later experiments will pick those up from the record.
 
 Your experiment is scored by the best validated score it reaches ({direction} is better for this task). Only scores of submissions in your own directory
-count; resubmitting another experiment's file earns nothing. Time budget: about {minutes} minutes.
+count; resubmitting another experiment's file earns nothing.
+
+Time: you have about {minutes} minutes, and any single command is stopped after {cmd_minutes} minutes. Only validated
+work reaches the lab's record: an idea that is never validated is lost to the lab, however good. Validate a working
+version of your idea before investing in heavier variants (bigger models, longer training, wider searches), and size
+each run so that it finishes, and is validated, within your budget.
