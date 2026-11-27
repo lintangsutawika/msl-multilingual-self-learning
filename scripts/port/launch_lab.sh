@@ -87,7 +87,8 @@ start() {
   local from=()
   [ -s "$S/trainer-$NAME/LATEST" ] && from=(--from-latest "$S/trainer-$NAME/LATEST")
   log "pool: start ${POOL_SPEC} ${from[*]}"
-  pool_ctl start --no-wait "${from[@]}"
+  # An already running pool (e.g. shared with an eval) is used as is: start refuses an existing pool.
+  pool_ctl start --no-wait "${from[@]}" || log "pool start refused (already running?); waiting for the running pool"
   # `pool.sh status` always exits 0; `wait` blocks until every engine is routed and serving.
   timeout "${POOL_WAIT:-2400}" bash -c 'POOL_SPEC="$0" bash scripts/port/pool.sh wait' "$POOL_SPEC" >/dev/null \
     || { log "pool not serving after ${POOL_WAIT:-2400}s; see: POOL_SPEC=$POOL_SPEC scripts/port/pool.sh status"; exit 1; }
