@@ -30,7 +30,7 @@ from openhands.tools.terminal import TerminalTool
 LAB_DIR = Path("/var/lib/msl-lab")
 
 # The lab prompt is a template, src/rollout/prompts/lab_template.md, with one slot per section of the task's
-# instruction.md: {task}, {metric_direction}, {workflow}, {rules}, plus {other} for any further sections. Every slot is
+# instruction.md: {task}, {metric_direction}, {other} (any further sections, e.g. Metric / Submission Format / Dataset of MLE-bench tasks), {workflow}, {rules}. Every slot is
 # filled from the task's own section, except {workflow}, which is src/rollout/prompts/lab_workflow.md (its own
 # placeholders: {dir}, {minutes}, {direction}); the task's single-agent Workflow is not used. Both files are uploaded
 # next to this runner (LabOpenHandsSDK.install); LAB_PROMPT_DIR overrides where they are read from. LAB_WORKFLOW picks
@@ -58,7 +58,11 @@ def lab_prompt(instruction: str, d: Path) -> str:
     direction = "lower" if os.environ.get("LAB_LOWER_IS_BETTER") == "1" else "higher"
     wf = os.environ.get("LAB_WORKFLOW") or "lab_workflow.md"  # or original_workflow.md (the task's own)
     workflow = ((pd / wf).read_text().replace("{dir}", str(d)).replace("{minutes}", str(minutes))
-                .replace("{direction}", direction).strip())
+                .replace("{direction}", direction)
+                .replace("{cmd_minutes}", str(max(1, round(float(os.environ.get("TERMINAL_MAX_TIMEOUT") or 1800) / 60)))).strip())
+    # Some tasks nest Workflow / Rules as "##" subsections (e.g. nomad2018): promote them so they are replaced too.
+    if not re.search(r"(?m)^# Workflow\b", instruction):
+        instruction = re.sub(r"(?m)^## (Workflow|Rules)\b", r"# \1", instruction)
     sec = _sections(instruction)
     rules = sec.pop("rules", "")
     rules = re.sub(r"(?ms)^- Keep iterating until.*?(?=^- |\Z)", "", rules)  # single-agent rule; experiments finish
