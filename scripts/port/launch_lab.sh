@@ -119,7 +119,7 @@ sys.exit(0 if len(ready) >= int(sys.argv[1]) else 1)' "${FLEET_MIN_HOSTS:-1}"; d
   log "trainer ${TRAINER_JOB}"
   # 3. Client (CPU): forwarder -> pool, weight watcher (LATEST -> pool), dispatcher (lab rounds) -> fleet.
   CLIENT_JOB=$(env DISPATCH_EXCLUDE="$EXCLUDE" SANDBOX=hpcsb DISPATCH_LAB=1 LAB_K="${LAB_K:-4}" LAB_M="${LAB_M:-4}" \
-    LAB_EXP_MAX_ITER="${LAB_EXP_MAX_ITER:-100}" LAB_EXP_MAX_SECONDS="${LAB_EXP_MAX_SECONDS:-3600}" LAB_MEMORY_MB="${LAB_MEMORY_MB:-65536}" LAB_DIRECTIONS="$D" \
+    LAB_EXP_MAX_ITER="${LAB_EXP_MAX_ITER:-200}" LAB_EXP_MAX_SECONDS="${LAB_EXP_MAX_SECONDS:-3600}" LAB_MEMORY_MB="${LAB_MEMORY_MB:-65536}" LAB_DIRECTIONS="$D" \
     RUN_NAME="$ROLLOUT_RUN" DISPATCH_STOP_AFTER_VALIDATES=0 DISPATCH_TASKS="${DISPATCH_TASKS:-all}" DISPATCH_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" DISPATCH_SHUFFLE=1 \
     AGENT_TIMEOUT_MULTIPLIER=1 TRIAL_MAX_SECONDS=14400 EPISODE_BUDGET=0 MAX_ITERATIONS=500 TRIAL_MAX_STEPS=500 \
     DISPATCH_TRIAL_TIMEOUT=18000 DISPATCH_ROUNDS=0 DISPATCH_MAX_CONCURRENT="${ROUNDS_IN_FLIGHT:-8}" DISPATCH_LAUNCH_BATCH="${DISPATCH_LAUNCH_BATCH:-16}" \
@@ -136,6 +136,12 @@ POOL_SPEC=${POOL_SPEC}
 HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-}
 STARTED=$(date -Is)
 EOS
+  # Auto-stop (default on, AUTO_STOP=0 to keep the services): when the trainer job ends, stop the client, the pool
+  # and the fleet, so 3 GPU nodes and the CPU hosts do not idle after training (lab run 1 idled ~10 h).
+  if [ "${AUTO_STOP:-1}" = 1 ]; then
+    (setsid nohup env NAME="$NAME" POOL_SPEC="$POOL_SPEC" HPCSB_FLEET_SPEC="${HPCSB_FLEET_SPEC:-}" bash "$0" _autostop        >> "${S}/${ROLLOUT_RUN}/autostop.log" 2>&1 < /dev/null &)
+    log "auto-stop: services stop when trainer ${TRAINER_JOB} ends (log ${S}/${ROLLOUT_RUN}/autostop.log)"
+  fi
   echo "${CLIENT_JOB%%.*} ${TRAINER_JOB%%.*}"
 }
 
@@ -183,5 +189,7 @@ case "${1:-}" in
   start) start ;;
   status) status ;;
   stop) shift; stop "$@" ;;
+  _autostop) load_state; while qstat "$TRAINER_JOB" >/dev/null 2>&1; do sleep 300; done
+             log "trainer $TRAINER_JOB ended: stopping client, pool and fleet"; stop --services ;;
   *) echo "usage: $0 start|status|stop [--drain] [--services]   (env: NAME, POOL_SPEC, HPCSB_FLEET_SPEC, ROUNDS_IN_FLIGHT, ...)"; exit 2 ;;
 esac
