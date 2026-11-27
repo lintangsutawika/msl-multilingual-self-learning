@@ -35,7 +35,17 @@
   }
  },
  "msl": {
-  "router_api_key": false
+  "router_api_key": false,
+  "request_defaults": {
+   "temperature": 1.0,
+   "top_p": 0.95,
+   "top_k": 20,
+   "min_p": 0.0,
+   "presence_penalty": 1.5,
+   "chat_template_kwargs": {
+    "preserve_thinking": true
+   }
+  }
  },
  "_comment": "Qwen3.6-35B-A3B (MoE, 3B active) port: 1 rt_HF node x 8 TP1 engines (67 GB BF16 weights per H200 + KV; hybrid attention: 10 full-attention layers x 2 KV heads -> ~20 KB KV per token). Same parser/template rules as the 9B: qwen3_coder tool parser, no reasoning parser, the model chat template.",
  "startup_timeout": 2400
