@@ -103,6 +103,31 @@ if POOL_SPEC:
     _POOL_KEY_FILE = Path(_spec["state_root"]).expanduser() / ".keys" / _spec["pool_id"] / "api_key"
     if not WEIGHT_VERSION_FILE:
         WEIGHT_VERSION_FILE = str(_POOL_DIR / "weight_version")
+# LoRA pool (spec "msl": {"lora": true}, see src/pool/msl_pool.py): every chat call names the newest adapter that all
+# engines have loaded (<pool>/adapter.json, written by the weight watcher) via SGLang's lora_path, and its record
+# carries that adapter's version (weight_version_source "adapter"): exact, since the request names its weights.
+_POOL_LORA = bool(POOL_SPEC and (_spec.get("msl") or {}).get("lora"))
+_adapter = {"t": 0.0, "rec": None}
+
+
+def _pool_adapter() -> dict | None:
+    if not _POOL_LORA:
+        return None
+    now = time.monotonic()
+    if now - _adapter["t"] > 3.0:
+        _adapter["t"] = now
+        try:
+            rec = json.loads((_POOL_DIR / "adapter.json").read_text())
+            if rec != _adapter["rec"]:
+                log(f"pool adapter -> {rec.get('name')} (v{rec.get('version')})")
+            _adapter["rec"] = rec
+        except FileNotFoundError:
+            _adapter["rec"] = None
+        except Exception as e:
+            log(f"pool adapter.json unreadable ({e}); keeping {(_adapter['rec'] or {}).get('name')}")
+    return _adapter["rec"]
+
+
 _REFRESH_SECS = 10.0
 _NODE_MAX_AGE = 90.0      # a node file older than this is a dead node (harnessforge PoolDir.engine_urls)
 _STICKY_IDLE = 1800.0     # a trial idle this long no longer counts towards its engine's load
@@ -516,10 +541,14 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
         content = frame["body"].encode()
         capture = None
         cap_added = False
-        if (CAPTURE_DIR or MAX_GEN_TOKENS or EPISODE_BUDGET or TRIAL_MAX_STEPS or TRIAL_MAX_SECONDS) and frame["method"] == "POST" and path.endswith("/chat/completions"):
+        _adp = None
+        if (CAPTURE_DIR or MAX_GEN_TOKENS or EPISODE_BUDGET or TRIAL_MAX_STEPS or TRIAL_MAX_SECONDS or _POOL_LORA) and frame["method"] == "POST" and path.endswith("/chat/completions"):
             try:
                 req = json.loads(frame["body"])
                 cap_added = _cap_tokens(req)
+                _adp = _pool_adapter()
+                if _adp:
+                    req["lora_path"] = _adp["name"]
                 if (EPISODE_BUDGET > 0 or TRIAL_MAX_STEPS > 0 or TRIAL_MAX_SECONDS > 0) and trial != "_untagged":
                     _budget_notes(trial, req)
                 if CAPTURE_DIR:
@@ -570,6 +599,9 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
                     ev = _engine_version(resp)
                     extra = {"weight_version_source": "engine" if ev is not None else "floor",
                              "weight_version_floor": [v_start, v_end], "upstream": _base}
+                    if _adp:  # LoRA pool: the engine reports the base (0); the adapter named in the request counts
+                        ev = int(_adp["version"])
+                        extra.update(weight_version_source="adapter", lora_path=_adp["name"])
                     if ev is not None:
                         v_start = v_end = ev
                 record = _build_record(trial, req, resp, v_start, v_end, time.monotonic() - t0, extra)

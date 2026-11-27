@@ -24,6 +24,7 @@ CLI (stdlib only; run with python >= 3.10, e.g. ~/.local/bin/python3.12; scripts
     msl_pool.py status  <spec> [--json]
     msl_pool.py versions <spec>                  # {engine_url: weight_version}, floor
     msl_pool.py load    <spec> <hf_dir> <version> [--no-drain]
+    msl_pool.py load-adapter <spec> <adapter_dir> <version>   # LoRA pools ("msl": {"lora": true})
     msl_pool.py endpoint <spec>
     msl_pool.py stop    <spec>
 """
@@ -55,7 +56,8 @@ KEYED_LAUNCH = REPO / "src" / "pool" / "keyed_launch.py"
 ADMIN_PATHS = ("/update_weights_from_disk", "/update_weights_from_tensor", "/update_weights_from_distributed",
                "/init_weights_update_group", "/release_memory_occupation", "/resume_memory_occupation",
                "/flush_cache", "/abort_request", "/pause_generation", "/continue_generation",
-               "/update_weight_version", "/get_weights_by_name", "/weights_checker", "/set_internal_state")
+               "/update_weight_version", "/get_weights_by_name", "/weights_checker", "/set_internal_state",
+               "/load_lora_adapter", "/unload_lora_adapter")
 
 
 def log(msg: str) -> None:
@@ -272,10 +274,128 @@ def resync(cfg: dict[str, Any], extra_files: list[str | Path] = ()) -> dict[str,
     return {"target": target, "lagging": lag, "errors": fixed, "floor": floor}
 
 
+# ----------------------------------------------------------------------------- LoRA adapters
+# A pool whose spec has "msl": {"lora": true} serves the base weights (policy "0", never swapped) plus the trainer's
+# LoRA adapters, hot-loaded on every engine with SGLang's /load_lora_adapter (engines need --enable-lora,
+# --max-lora-rank, --lora-target-modules all, --experts-shared-outer-loras, --max-loaded-loras in engine_args).
+# Adapter "v<N>" = trainer version N. <pool>/adapter.json {"version", "name", "path"} names the newest adapter that
+# EVERY ready engine has loaded; the forwarder sends each call with lora_path=<name> and records version N, so the
+# per-call version is exact by construction (the request names its weights) and no drain is needed: in-flight calls
+# finish on the adapter they named, which stays loaded (the newest ADAPTER_KEEP are kept). Engines that restart come
+# up without adapters; adapter_resync() loads the current one into them.
+ADAPTER_KEEP = int(os.environ.get("POOL_ADAPTER_KEEP", "3"))
+
+
+def lora_mode(cfg: dict[str, Any]) -> bool:
+    return bool((cfg.get("msl") or {}).get("lora"))
+
+
+def adapter_file(cfg: dict[str, Any]) -> Path:
+    return pool_dir(cfg).dir / "adapter.json"
+
+
+def current_adapter(cfg: dict[str, Any]) -> dict[str, Any] | None:
+    try:
+        return json.loads(adapter_file(cfg).read_text())
+    except Exception:
+        return None
+
+
+def _post(url: str, body: dict[str, Any], timeout: float = 600) -> Any:
+    return hf_http.post_json(url, body, timeout=timeout)
+
+
+def engine_adapters(url: str) -> set[str] | None:
+    """Adapter names loaded on one engine (SGLang lists them in /v1/models with a parent), None if unreachable."""
+    try:
+        r = hf_http.get_json(url + "/v1/models", timeout=10)
+        return {m["id"] for m in r.get("data", []) if m.get("parent")}
+    except Exception:
+        return None
+
+
+def _load_on(url: str, name: str, path: str) -> str | None:
+    """Load adapter `name` on one engine (no-op if loaded). Returns an error string or None."""
+    have = engine_adapters(url)
+    if have is not None and name in have:
+        return None
+    try:
+        r = _post(url + "/load_lora_adapter", {"lora_name": name, "lora_path": path})
+        if isinstance(r, dict) and r.get("success") is False:
+            return str(r.get("error_message") or r)[:300]
+        have = engine_adapters(url)
+        return None if have is None or name in have else f"{name} not listed after load"
+    except Exception as e:
+        return str(e)[:300]
+
+
+def _write_floor_value(cfg: dict[str, Any], v: int, extra_files: list[str | Path] = ()) -> None:
+    for f in [floor_file(cfg), *map(Path, extra_files)]:
+        tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
+        tmp.write_text(str(v))
+        os.replace(tmp, f)
+
+
+def load_adapter(cfg: dict[str, Any], adapter_dir: str, version: int, *, extra_files: list[str | Path] = ()) -> dict[str, Any]:
+    """Load adapter v<version> from adapter_dir (HF PEFT dir: adapter_config.json + adapter_model.*) on every ready
+    engine in parallel, then publish it in adapter.json (+ floor files) and unload adapters older than the newest
+    ADAPTER_KEEP. Raises PoolError (adapter.json unchanged) if any engine failed."""
+    _install_auth(cfg)
+    urls = pool_dir(cfg).engine_urls()
+    if not urls:
+        raise PoolError("no ready engines to load into")
+    name = f"v{int(version)}"
+    t0 = time.time()
+    with cf.ThreadPoolExecutor(max_workers=min(64, len(urls))) as ex:
+        errs = {u: e for u, e in zip(urls, ex.map(lambda u: _load_on(u, name, adapter_dir), urls)) if e}
+    dt = round(time.time() - t0, 2)
+    if errs:
+        raise PoolError(f"load_adapter({name}) failed on {len(errs)}/{len(urls)} engines: {errs}")
+    rec = {"version": int(version), "name": name, "path": str(adapter_dir), "at": time.time(), "seconds": dt,
+           "engines": len(urls)}
+    tmp = adapter_file(cfg).with_suffix(".tmp")
+    tmp.write_text(json.dumps(rec))
+    os.replace(tmp, adapter_file(cfg))
+    _write_floor_value(cfg, int(version), extra_files)
+    unloaded = _unload_old(cfg, urls, int(version))
+    return {**rec, "unloaded": unloaded}
+
+
+def _unload_old(cfg: dict[str, Any], urls: list[str], newest: int) -> list[str]:
+    out = []
+    for u in urls:
+        for n in sorted(engine_adapters(u) or ()):
+            try:
+                v = int(n.lstrip("v"))
+            except ValueError:
+                continue
+            if v <= newest - ADAPTER_KEEP:
+                try:
+                    _post(u + "/unload_lora_adapter", {"lora_name": n}, timeout=120)
+                    out.append(f"{u}:{n}")
+                except Exception as e:
+                    log(f"unload {n} on {u}: {e}")
+    return out
+
+
+def adapter_resync(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Load the current adapter into engines that lack it (restarted, or became ready after the last load)."""
+    cur = current_adapter(cfg)
+    if not cur:
+        return {"target": None, "fixed": [], "errors": {}}
+    _install_auth(cfg)
+    lag = [u for u in pool_dir(cfg).engine_urls() if (engine_adapters(u) or set()).isdisjoint({cur["name"]})]
+    errs = {u: e for u in lag if (e := _load_on(u, cur["name"], cur["path"]))}
+    return {"target": cur["name"], "fixed": [u for u in lag if u not in errs], "errors": errs}
+
+
 # ----------------------------------------------------------------------------- lifecycle
 def start(cfg: dict[str, Any], *, wait: bool = True, from_latest: str | None = None) -> str:
     """from_latest: a trainer LATEST file; the engines then start on that checkpoint and version (a pool
     restarted mid-run must not serve the base model as version 0 until the watcher's first swap)."""
+    if from_latest and lora_mode(cfg):
+        log("LoRA pool: engines start on the base weights; the weight watcher loads LATEST's adapter")
+        from_latest = None
     if from_latest:
         lt = json.loads(Path(from_latest).read_text())
         pol = dict(cfg["policy"])
@@ -347,7 +467,7 @@ def stop(cfg: dict[str, Any]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["start", "wait", "status", "versions", "load", "resync", "endpoint", "stop"])
+    ap.add_argument("cmd", choices=["start", "wait", "status", "versions", "load", "load-adapter", "resync", "endpoint", "stop"])
     ap.add_argument("spec")
     ap.add_argument("args", nargs="*")
     ap.add_argument("--no-wait", action="store_true")
@@ -378,6 +498,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"floor weight_version file: {floor_file(cfg)} = "
                       f"{floor_file(cfg).read_text().strip() if floor_file(cfg).exists() else '-'}")
         elif a.cmd == "versions":
+            if lora_mode(cfg):
+                _install_auth(cfg)
+                print(json.dumps({"adapter": current_adapter(cfg), "engines": {u: sorted(engine_adapters(u) or ())
+                                  for u in pool_dir(cfg).engine_urls()}}, indent=1))
+                return 0
             vs = engine_versions(cfg)
             print(json.dumps({"pool_version": pool_version(cfg), "engines": vs,
                               "floor": min(vs.values()) if vs and None not in vs.values() else None}, indent=1))
@@ -386,6 +511,12 @@ def main(argv: list[str] | None = None) -> int:
                 ap.error("load needs <hf_dir> <version>")
             print(json.dumps(load(cfg, a.args[0], int(a.args[1]), drain=not a.no_drain,
                                   stagger=not a.no_stagger, extra_files=a.version_file), indent=1))
+        elif a.cmd == "load-adapter":
+            if len(a.args) != 2:
+                ap.error("load-adapter needs <adapter_dir> <version>")
+            print(json.dumps(load_adapter(cfg, a.args[0], int(a.args[1]), extra_files=a.version_file), indent=1))
+        elif a.cmd == "resync" and lora_mode(cfg):
+            print(json.dumps(adapter_resync(cfg), indent=1))
         elif a.cmd == "resync":
             print(json.dumps(resync(cfg, a.version_file), indent=1))
         elif a.cmd == "stop":

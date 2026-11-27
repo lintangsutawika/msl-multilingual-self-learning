@@ -34,7 +34,9 @@ Env:
     SGLANG_URL           e.g. http://127.0.0.1:30010
     API_KEY_FILE / ADMIN_KEY_FILE   SGLang keys written by scripts/rollout.sh
   pool mode:
-    POOL_SPEC            the pool spec (keys and engine list come from the pool's state dir)
+    POOL_SPEC            the pool spec (keys and engine list come from the pool's state dir). A LoRA pool
+                         ("msl": {"lora": true}) gets the trainer's adapter hot-loaded on every engine instead of
+                         a weight swap (msl_pool.load_adapter: no drain; the forwarder names the adapter per call)
     POOL_NO_DRAIN        1 = abort in-flight requests instead of draining (not recommended for agents)
     POOL_NO_STAGGER      1 = swap all engines at once (default: one engine per node first, see msl_pool.load)
 """
@@ -73,6 +75,9 @@ def log(msg: str) -> None:
 def served_version() -> int:
     """Single-node: the version file. Pool: the pool's active version (pool.json), so a partially
     failed swap (pool.json already names the target) is retried by resync, not by a full reload."""
+    if POOL_SPEC and msl_pool.lora_mode(CFG):
+        cur = msl_pool.current_adapter(CFG)
+        return int(cur["version"]) if cur else 0
     if POOL_SPEC:
         v = msl_pool.pool_version(CFG)
         return -1 if v is None else v
@@ -132,13 +137,13 @@ def swap(client, latest: dict) -> bool:
 
 
 # ----------------------------------------------------------------------------- pool mode
-def pool_logprobs(url: str | None) -> list[float] | None:
+def pool_logprobs(url: str | None, lora: str | None = None) -> list[float] | None:
     if not url:
         return None
     try:
         r = hf_http.post_json(url + "/generate", {
             "text": CHECK_TEXT, "sampling_params": {"max_new_tokens": 1, "temperature": 0.0},
-            "return_logprob": True, "logprob_start_len": 0}, timeout=120)
+            "return_logprob": True, "logprob_start_len": 0, **({"lora_path": lora} if lora else {})}, timeout=120)
         return [x[0] for x in r["meta_info"]["input_token_logprobs"] if x[0] is not None]
     except Exception as e:
         log(f"self-check scoring failed: {e}")
@@ -171,7 +176,45 @@ def pool_swap(latest: dict) -> bool:
     return True
 
 
+def adapter_dir(path: str) -> str:
+    """LATEST of a LoRA trainer names an adapter dir (publisher: hf/step_N with adapter_config.json); a merged export
+    (MILES --save-hf) keeps its adapter in <export>/adapter."""
+    p = Path(path)
+    return str(p / "adapter") if not (p / "adapter_config.json").exists() and (p / "adapter").is_dir() else str(p)
+
+
+def pool_swap_adapter(latest: dict) -> bool:
+    extra = [VERSION_FILE] if VERSION_FILE else []
+    msl_pool._install_auth(CFG)
+    urls = msl_pool.pool_dir(CFG).engine_urls()
+    probe = urls[0] if urls else None
+    cur = msl_pool.current_adapter(CFG)
+    before = pool_logprobs(probe, cur["name"] if cur else None)
+    t0 = time.time()
+    path = adapter_dir(latest["path"])
+    try:
+        out = msl_pool.load_adapter(CFG, path, latest["version"], extra_files=extra)
+    except Exception as e:
+        log(f"adapter load v{latest['version']} FAILED after {time.time() - t0:.1f}s: {e}")
+        return False
+    after = pool_logprobs(probe, out["name"])
+    delta = (max(abs(a - b) for a, b in zip(before, after))
+             if before and after and len(before) == len(after) else None)
+    log(f"pool adapter -> {out['name']} from {path}: load {out['seconds']}s on {out['engines']} engines, total "
+        f"{time.time() - t0:.1f}s; unloaded {len(out['unloaded'])}; self-check max |Δ logprob| over "
+        f"{len(after or [])} tokens on {probe} = {delta}")
+    return True
+
+
 def pool_resync() -> None:
+    if msl_pool.lora_mode(CFG):
+        try:
+            out = msl_pool.adapter_resync(CFG)
+            if out["fixed"] or out["errors"]:
+                log(f"adapter resync: {out}")
+        except Exception as e:
+            log(f"adapter resync failed: {e}")
+        return
     try:
         out = msl_pool.resync(CFG, [VERSION_FILE] if VERSION_FILE else [])
         if out["lagging"]:
@@ -190,7 +233,7 @@ def main() -> int:
                 if not Path(latest["path"]).is_dir():
                     log(f"LATEST points at missing {latest['path']}; waiting")
                 else:
-                    pool_swap(latest)
+                    (pool_swap_adapter if msl_pool.lora_mode(CFG) else pool_swap)(latest)
             else:
                 pool_resync()
             time.sleep(POLL_SECS)
