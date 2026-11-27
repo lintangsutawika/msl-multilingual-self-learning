@@ -724,6 +724,7 @@ def _lab_best(records: list[dict], lower_is_better: bool, own: str | None = None
 # per team). A task is saturated if listed in SPOOL_SATURATED (json list / comma list / @file) or, online, once >= 20
 # experiments exist and more than 10% of them beat the leaderboard's #1. Switching is one-way. History is persisted.
 OWN_SCORES = Path(os.environ.get("SPOOL_OWN_SCORES", str(SPOOL_STATE.parent / "own_scores.json")))
+LAB_NOVAL_R = float(os.environ.get("SPOOL_LAB_NOVAL_R", "-0.1"))  # R of an experiment without a valid validate
 SAT_SHARE, SAT_MIN = float(os.environ.get("SPOOL_SAT_SHARE", "0.10")), int(os.environ.get("SPOOL_SAT_MIN", "20"))
 
 
@@ -772,9 +773,12 @@ def _own_add(comp: str, key: str, score: float, board, lower_is_better: bool) ->
 
 def _task_reward(comp: str, score: float | None, board, lower_is_better: bool) -> float:
     """R for one experiment's best score: leaderboard percentile, or the percentile among this run's experiments for a
-    saturated task. 0 if it never validated."""
+    saturated task. LAB_NOVAL_R (-0.1) if it has no valid validate of its own."""
     if score is None:
-        return 0.0
+        # Soft penalty: an experiment with no valid validate of its own (never validated, only invalid submissions, or
+        # only resubmitted phase-1 answers) scores just below the worst valid result (0), so validating anything is
+        # better than not validating, without pushing experiments to validate in a rush.
+        return LAB_NOVAL_R
     if comp in _OWN["saturated"]:
         ref = sorted(_OWN["scores"].get(comp, {}).values())
         return _percentile(ref, score, lower_is_better) if ref else 0.5
