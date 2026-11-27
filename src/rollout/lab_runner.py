@@ -60,6 +60,9 @@ def lab_prompt(instruction: str, d: Path) -> str:
     workflow = ((pd / wf).read_text().replace("{dir}", str(d)).replace("{minutes}", str(minutes))
                 .replace("{direction}", direction)
                 .replace("{cmd_minutes}", str(max(1, round(float(os.environ.get("TERMINAL_MAX_TIMEOUT") or 1800) / 60)))).strip())
+    # Some tasks nest Workflow / Rules as  subsections (e.g. nomad2018): promote them so they are replaced too.
+    if not re.search(r"(?m)^# Workflow\b", instruction):
+        instruction = re.sub(r"(?m)^## (Workflow|Rules)\b", r"# \1", instruction)
     sec = _sections(instruction)
     rules = sec.pop("rules", "")
     rules = re.sub(r"(?ms)^- Keep iterating until.*?(?=^- |\Z)", "", rules)  # single-agent rule; experiments finish
