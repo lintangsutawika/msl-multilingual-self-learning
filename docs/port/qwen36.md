@@ -88,3 +88,44 @@ scripts/sandbox_fleet.sh start configs/sandboxhost/msl-fleet-q36.json           
 POOL_SPEC=... HPCSB_FLEET_SPEC=... ROUNDS_IN_FLIGHT=16 scripts/port/eval_lab.sh labeval-q36-base base 0 2
 scripts/port/run_q36_smoke.sh start | status | stop [--services]
 ```
+
+## End-to-end smoke (2026-11-28, `scripts/port/run_q36_smoke.sh`, NAME q36-smoke)
+
+q36 pool (1 node) + trainer 3088439 (1 node) + client 3088440 + q36 fleet (4 x 5); 16 rounds in flight, K=M=2,
+10-min phases, batch 16, 3 steps, SPOOL_MAX_STALENESS=0 (each step trains only on calls of the weights it starts from).
+
+| step | batch (tokens max / mean) | train | save + merged export | swap to next version (8 engines, staggered, drain) | lp_abs_diff | lp_diff |
+|---|---|---|---|---|---|---|
+| 0 (v0 data) | 65k / 37k | 145 s | 86 s | v1: 124 s (53 + 71) | 0.0168 | -0.0028 |
+| 1 (v1 data) | 63k / 36k | 56 s (+log-probs) | 81 s | v2: 94 s (46 + 48) | 0.0149 | -0.0031 |
+| 2 (v2 data) | 80k / 46k | 123 s | - | - | 0.0134 | -0.0022 |
+
+The gap stays flat across swaps (no growth as in the TTS collapse). Spool: 4329 captured calls, v0/v1/v2 =
+1832/1220/1277, all `weight_version_source: engine`, 0 unaligned records, no session's version went down; prompt
+tokens mean 26.6k (max 103k), response mean 618 (max 16384). Stop: `run_q36_smoke.sh stop` -> 16 trials stopped in 7 s.
+
+## Sampling (pool spec `"msl": {"request_defaults": ...}`)
+
+Evals use the Qwen3.6 model card thinking-mode sampling (T 1.0, top_p 0.95, top_k 20, min_p 0, presence_penalty 1.5,
+`chat_template_kwargs.preserve_thinking`); OpenHands sends none of these itself, so the forwarder's defaults apply
+(checked in the v2 eval spool: 180/180 requests). No reasoning parser: thinking stays inline in the assistant content
+and is re-sent; the next prompt contained the previous response's thinking + `</think>` in 150/150 call pairs.
+
+Training (`msl-pool-q36-lab1.json`) drops presence_penalty: SGLang applies penalties as a logit bias in the model
+runner before the sampler, and the logprobs it returns are log(softmax((logits + bias) / T)), i.e. post-penalty (even
+SGLANG_RETURN_ORIGINAL_LOGPROB only skips the temperature). The spool would then record a penalized behavior policy
+that the trainer (plain log-softmax of the model at T=1) cannot reproduce: a systematic trainer/rollout gap on every
+repeated token. top_k/top_p are kept: the returned logprob is the full-softmax one, as the trainer computes.
+
+Measured (trainer gap test, same base weights, 8 sequences, TP2 CP4, step 0): calls sampled WITH presence_penalty 1.5
+(labeval-q36-base-v2 spool): lp_abs_diff 0.0302, lp_diff -0.0095, ESS 0.948; WITHOUT it (labeval-q36-base spool):
+0.0070, -0.0011, 0.994 (same reduction). The penalty makes the recorded behavior policy 4x further from the model
+in |d logprob| and 9x in bias, so training runs leave it off.
+
+## Lab-format eval v2 (msl-port harness: 600 s command cap, new lab prompt; model-card sampling incl. presence_penalty)
+
+`labeval-q36-base-v2` (2 rounds/task): **terminal 0.675** (16/16 graded; final chosen 16/16) vs 0.524 for
+`labeval-q36-base`. Experiments at the 60-min cap 66% (was 75%), median 60.5 min (61.6), validates/experiment 9.9
+(21.5), never validating 15% (19%). Per task (v2 / old): denoising 0.929/0.821, leaf 0.243/0.313, nomad 0.997/0.995,
+plant-pathology 0.290/0.114, pizza 0.940/0.937, spooky 0.609/0.382, tps-dec-2021 1.000/0.254, tps-may-2022 0.390/0.378.
+Stats: `.q36_labstats.sh` (per-experiment seconds/status from agent/trajectory.json, validates = store records per tag).
