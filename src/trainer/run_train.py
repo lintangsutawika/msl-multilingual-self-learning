@@ -99,6 +99,15 @@ def _lora_overrides(args, ppo_args: str) -> tuple[str, str, str]:
             f"--save-interval {args.save_interval} "
             + (f"--save-hf {args.save_hf} " if args.save_hf else "")
             + (f"--lora-adapter-path {adapter} " if adapter else ""))
+    if adapter:
+        # Continue the rollout counter too (iter_N -> next rollout N+1): otherwise MILES restarts at rollout 0, new
+        # exports get versions below the one the pool already serves, the weight watcher (monotone versions) ignores
+        # them, and the trainer silently learns from a frozen policy until it passes the old version.
+        import re as _re
+        m = _re.search(r"iter_(\d+)", adapter)
+        if m:
+            ckpt += f"--start-rollout-id {int(m.group(1)) + 1} "
+            print(f"[run_train] LoRA: continuing at rollout {int(m.group(1)) + 1}", flush=True)
     ckpt += (f"--lora-rank {rank} --lora-alpha {os.environ.get('LORA_ALPHA', str(2 * rank))} --lora-dropout 0.0 "
              f'--target-modules "{LORA_TARGET_MODULES}" --experts-shared-outer-loras --no-gradient-accumulation-fusion ')
     tp, cp = int(os.environ.get("TP_SIZE", "2")), int(os.environ.get("CP_SIZE", "4"))
