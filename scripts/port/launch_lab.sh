@@ -189,7 +189,17 @@ case "${1:-}" in
   start) start ;;
   status) status ;;
   stop) shift; stop "$@" ;;
-  _autostop) load_state; while qstat "$TRAINER_JOB" >/dev/null 2>&1; do sleep 300; done
+  _autostop) load_state
+             # The trainer has ended only when PBS SAYS so (job_state F / unknown job id). A qstat that cannot reach
+             # the PBS server (outage, errno 15010) is not an ending: keep waiting, or a PBS outage would stop the
+             # services of a live run.
+             while :; do
+               out=$(qstat -x -f "$TRAINER_JOB" 2>&1); rc=$?
+               if [ $rc = 0 ]; then echo "$out" | grep -q "job_state = F" && break
+               elif echo "$out" | grep -qi "Unknown Job Id"; then break
+               else log "qstat failed (rc=$rc: $(echo "$out" | head -1)); PBS unreachable? not treating it as the trainer ending"; fi
+               sleep 300
+             done
              log "trainer $TRAINER_JOB ended: stopping client, pool and fleet"; stop --services ;;
   *) echo "usage: $0 start|status|stop [--drain] [--services]   (env: NAME, POOL_SPEC, HPCSB_FLEET_SPEC, ROUNDS_IN_FLIGHT, ...)"; exit 2 ;;
 esac
