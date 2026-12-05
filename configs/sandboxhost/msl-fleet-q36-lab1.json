@@ -18,7 +18,7 @@
   "queue": "R9920261300",
   "account": "gai51740",
   "resource_type": "rt_HC",
-  "walltime": "72:00:00",
+  "walltime": "48:00:00",
   "name_prefix": "mslq36sbh",
   "extra_args": [
    "-W",
