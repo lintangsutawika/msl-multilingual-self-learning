@@ -10,7 +10,8 @@
 # Resources: each attempt as in the MLE-Dojo sweep (4 CPUs, 16 GB; Babel task builds set it), so 4 attempts need
 # 16 CPUs and 64 GB plus vLLM's host memory: --cpus-per-task=16 --mem=96G. The agent gets no GPU (the GPU serves vLLM).
 # Each trial installs the agent (uv, Python, OpenHands) from the internet; a trial whose download fails
-# (NetworkConnectionError, before the agent starts) is retried up to 3 times. Nothing else is retried.
+# (NetworkConnectionError, before the agent starts) or whose container takes over 10 min to start (EnvironmentStartTimeoutError: a
+# node building the task image for the first time) is retried up to 3 times. Nothing else is retried.
 #
 #   # one task:
 #   sbatch --export=ALL,TASKS=/path/task src/benchmarks/mlebench/slurm/agent_babel.sbatch
@@ -90,18 +91,29 @@ if [ -n "${LLM_ENV_FILE:-}" ]; then
   # MAX_GEN_TOKENS default, so the agent sees 127.0.0.1 with key EMPTY as with vLLM, and the key is in no command
   # line or job config. No GPU needed (agent_babel_remote.sbatch).
   log "host=$(hostname) model=${MODEL} (remote, ${LLM_PREFIX:?set LLM_PREFIX, e.g. QWEN9B}) port=${PORT} tasks=${todo[*]}"
-  MAX_GEN_TOKENS="$MAX_GEN_TOKENS" .venv/bin/python -m src.relay.local_proxy --port "$PORT" --env-file "$LLM_ENV_FILE" \
-    --prefix "$LLM_PREFIX" > "${JOBS_DIR}/proxy-${TAG}.log" 2>&1 &
-  PROXY=$!
-  trap 'kill $PROXY 2>/dev/null' EXIT
+  # Our own proxy must be the one answering: if PORT is taken (another job's proxy on this node), the bind fails and
+  # a reachable port would be someone else's, which goes away with that job. So: the proxy must still be running
+  # after the check, else try another port.
+  PROXY=
+  trap '[ -n "$PROXY" ] && kill $PROXY 2>/dev/null' EXIT
   trap 'exit 143' TERM INT
   ok=""
-  for _ in $(seq 1 30); do
-    curl -sf "http://127.0.0.1:${PORT}/v1/models" >/dev/null 2>&1 && { ok=1; break; }
-    kill -0 $PROXY 2>/dev/null || break
-    sleep 2
+  for try in 1 2 3 4 5; do
+    MAX_GEN_TOKENS="$MAX_GEN_TOKENS" .venv/bin/python -m src.relay.local_proxy --port "$PORT" --env-file "$LLM_ENV_FILE" \
+      --prefix "$LLM_PREFIX" >> "${JOBS_DIR}/proxy-${TAG}.log" 2>&1 &
+    PROXY=$!
+    for _ in $(seq 1 30); do
+      kill -0 $PROXY 2>/dev/null || break
+      curl -sf "http://127.0.0.1:${PORT}/v1/models" >/dev/null 2>&1 && { ok=1; break; }
+      sleep 2
+    done
+    sleep 1
+    if [ -n "$ok" ] && kill -0 $PROXY 2>/dev/null; then break; fi
+    ok=""; kill $PROXY 2>/dev/null; wait $PROXY 2>/dev/null
+    log "proxy could not serve on port ${PORT}; trying another"
+    PORT=$((20000 + RANDOM % 20000))
   done
-  [ -n "$ok" ] || { log "remote model not reachable through the proxy"; cat "${JOBS_DIR}/proxy-${TAG}.log"; exit 1; }
+  [ -n "$ok" ] || { log "remote model not reachable through the proxy"; tail -20 "${JOBS_DIR}/proxy-${TAG}.log"; exit 1; }
   log "remote model reachable: $(curl -s "http://127.0.0.1:${PORT}/v1/models" | python3 -c 'import json,sys; print([m["id"] for m in json.load(sys.stdin)["data"]])')"
 else
   VSCRATCH="/scratch/${USER}/vllm-${TAG}"
@@ -130,6 +142,6 @@ AGENT="${AGENT:-src.rollout.openhands_agent:CondensingOpenHandsSDK}" JOB_PREFIX=
 AGENT_ARGS="-m litellm_proxy/${MODEL} --ae LLM_API_KEY=EMPTY --ae LLM_BASE_URL=http://127.0.0.1:${PORT}/v1
   --ae LLM_MODEL=litellm_proxy/${MODEL} --ae MAX_ITERATIONS=${MAX_ITERATIONS:-200}
   --ae CONDENSER_MAX_EVENTS=${CONDENSER_MAX_EVENTS:-120} --ae TERMINAL_MAX_TIMEOUT=${TERMINAL_MAX_TIMEOUT:-1800}
-  --max-retries 3 --retry-include NetworkConnectionError ${HARBOR_EXTRA_ARGS:-}" \
+  --max-retries 3 --retry-include NetworkConnectionError --retry-include EnvironmentStartTimeoutError ${HARBOR_EXTRA_ARGS:-}" \
   src/benchmarks/mlebench/run_babel.sh "${todo[@]}"
 log "finished rc=$?"
