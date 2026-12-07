@@ -16,7 +16,8 @@
 #      RESUME_LLM_BASE_URL, RESUME_LLM_API_KEY (on resume: the agent's new LLM_BASE_URL, and its API key, which Harbor
 #      saves masked),
 #      AGENT_ARGS (extra harbor args, e.g. --ae LLM_BASE_URL=... -m ...), SCRATCH (default /scratch/$USER/hsh),
-#      STAGE_DATA (1: copy the public data to node-local scratch first, see stage_public; 0: mount it from the shared disk).
+#      STAGE_DATA (1: copy the public data to node-local scratch first, see stage_public; 0: mount it from the shared disk),
+#      DATA_ENV_FILE (tasks from a data server: its URL and token, see datasource.py; default ~/.config/msl/mledata.env).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 HARBOR=.venv/bin/harbor
@@ -34,21 +35,27 @@ export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 # the copy is made under an exclusive lock (other trials on the node wait on a shared lock, then reuse it: no
 # duplicate copies), and every trial using the copy holds a shared lock until its harbor run ends, so eviction (oldest-used first, when
 # scratch lacks room) never removes data in use. If there is no room even then, the shared-disk path is used.
-# Sets STAGED (the path to mount) and SFD (the open lock, closed after the run).
+# Tasks from a data server (task.toml public_data_url / val_answers_url; src/benchmarks/mlebench/datasource.py, env
+# DATA_ENV_FILE): each archive is downloaded into a stage entry the same way (key = hash of its path and sha256),
+# whatever STAGE_DATA says, as there is no shared-disk copy to fall back on. The validation answers are staged like
+# this too: the stage is user-only and never mounted (only an entry's public/ is, for the public data).
 STAGE_ROOT=${STAGE_ROOT:-/scratch/$USER/mlestage}
-stage_public() {
-    local src=$1 key ent need avail old ofd
-    STAGED=$src; SFD=
-    [ "${STAGE_DATA:-1}" = 1 ] || return 0
-    key=$(printf '%s %s' "$src" "$(stat -c %Y "$src")" | sha1sum | cut -c1-16)
+mkdir -p "$STAGE_ROOT" && chmod 700 "$STAGE_ROOT"
+# stage_entry KEY SIZE_KB FILL...: `FILL... <dir>` makes the entry's data once per node, under the entry's lock.
+# Sets STAGED (the data's path) and SFD (the open lock, closed after the run); returns 1 (no lock held) if there is
+# no room or FILL fails.
+stage_entry() {
+    local key=$1 need=$2 ent avail old ofd
+    shift 2
+    STAGED=; SFD=
     ent=$STAGE_ROOT/$key
-    mkdir -p "$ent" || return 0
+    mkdir -p "$ent" || return 1
     exec {SFD}>"$ent/lock"
     flock -s "$SFD"   # waits while another trial copies; then, if the copy is done, use it
     [ -f "$ent/complete" ] || flock -x "$SFD"   # (re)check under the exclusive lock: copy once
     if [ ! -f "$ent/complete" ]; then
         rm -rf "${ent:?}/public" "${ent:?}/tmp"
-        need=$(( $(du -sk "$src" | cut -f1) + 20 * 1024 * 1024 ))   # + 20 GB headroom for sandboxes, KB
+        need=$(( need + 20 * 1024 * 1024 ))   # + 20 GB headroom for sandboxes, KB
         avail=$(df -k --output=avail "$STAGE_ROOT" | tail -1)
         for old in $(ls -1tr "$STAGE_ROOT"/*/last_used 2>/dev/null); do   # oldest-used first
             [ "$avail" -ge "$need" ] && break
@@ -58,33 +65,62 @@ stage_public() {
             exec {ofd}>&-
         done
         if [ "$avail" -lt "$need" ]; then
-            echo "    stage: not enough room on $STAGE_ROOT for $src; using the shared disk"
-            exec {SFD}>&-; SFD=; return 0
+            echo "    stage: not enough room on $STAGE_ROOT ($(( need / 1024 / 1024 )) GB needed)"
+            exec {SFD}>&-; SFD=; return 1
         fi
-        echo "    stage: copying $src -> $ent/public ($(( need / 1024 / 1024 - 20 )) GB)"
-        cp -a "$src" "$ent/tmp" && mv "$ent/tmp" "$ent/public" && echo "$src" > "$ent/complete" || {
-            echo "    stage: copy failed; using the shared disk"; rm -rf "${ent:?}/tmp" "${ent:?}/public"
-            exec {SFD}>&-; SFD=; return 0; }
+        echo "    stage: $1 ... -> $ent/public ($(( need / 1024 / 1024 - 20 )) GB)"
+        "$@" "$ent/tmp" && mv "$ent/tmp" "$ent/public" && echo "$*" > "$ent/complete" || {
+            echo "    stage: failed"; rm -rf "${ent:?}/tmp" "${ent:?}/public"
+            exec {SFD}>&-; SFD=; return 1; }
     fi
     touch "$ent/last_used"
     flock -s "$SFD"   # downgrade: other trials may use (not evict) it now
     STAGED=$ent/public
 }
+# A path on the shared disk: a node-local copy, or (STAGE_DATA=0, no room, copy failed) the path itself.
+stage_public() {
+    local src=$1
+    STAGED=$src; SFD=
+    [ "${STAGE_DATA:-1}" = 1 ] || return 0
+    stage_entry "$(printf '%s %s' "$src" "$(stat -c %Y "$src")" | sha1sum | cut -c1-16)" "$(du -sk "$src" | cut -f1)" \
+        cp -a "$src" || { echo "    stage: using the shared disk"; STAGED=$src; SFD=; }
+}
+# An archive on the data server (path relative to its root): downloaded and checked once per node.
+DS=(.venv/bin/python -m src.benchmarks.mlebench.datasource)
+stage_url() {
+    local rel=$1 info sha bytes
+    info=$("${DS[@]}" info "$rel") || return 1
+    read -r sha bytes <<< "$info"
+    stage_entry "$(printf 'url %s %s' "$rel" "$sha" | sha1sum | cut -c1-16)" $(( bytes / 1024 + 1 )) \
+        "${DS[@]}" fetch "$rel" --sha256 "$sha" --dest
+}
 rc=0
 for TASK in "$@"; do
     TASK=$(realpath "$TASK")
     NAME=$(basename "$TASK")
-    PUB=$(.venv/bin/python -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["metadata"]["public_data"])' "$TASK/task.toml") \
-        || { echo "SKIP $NAME: no metadata.public_data (build with --mount-data)"; rc=1; continue; }
-    [ -d "$PUB" ] || { echo "SKIP $NAME: public data $PUB missing"; rc=1; continue; }
-    stage_public "$PUB"; PUB=$STAGED
+    # Data locations: local paths (public_data, val_answers) or archives on a data server (*_url).
+    IFS='|' read -r PUB PUB_URL VAL VAL_URL < <(.venv/bin/python -c 'import sys,tomllib
+m = tomllib.load(open(sys.argv[1], "rb")).get("metadata", {})
+print(*(m.get(k, "") for k in ("public_data", "public_data_url", "val_answers", "val_answers_url")), sep="|")' "$TASK/task.toml")
+    PFD=; VFD=
+    if [ -n "$PUB_URL" ]; then
+        stage_url "$PUB_URL" || { echo "SKIP $NAME: could not download its public data ($PUB_URL)"; rc=1; continue; }
+        PUB=$STAGED; PFD=$SFD
+        if [ -n "$VAL_URL" ]; then
+            stage_url "$VAL_URL" || { echo "SKIP $NAME: could not download its validation answers"; exec {PFD}>&-; rc=1; continue; }
+            VAL=$STAGED; VFD=$SFD
+        fi
+    else
+        [ -n "$PUB" ] || { echo "SKIP $NAME: no metadata.public_data (build with --mount-data)"; rc=1; continue; }
+        [ -d "$PUB" ] || { echo "SKIP $NAME: public data $PUB missing"; rc=1; continue; }
+        stage_public "$PUB"; PUB=$STAGED; PFD=$SFD
+    fi
     JOBS_DIR=${JOBS_DIR:-$(dirname "$(dirname "$TASK")")/jobs}
     # RESUME=1: a fixed job name, so a rerun (after preemption or resubmission) resumes the same Harbor job.
     if [ "${RESUME:-0}" = 1 ]; then JOB="${JOB_PREFIX:-mlebench}-$NAME"; else JOB="${JOB_PREFIX:-mlebench}-$NAME-$(date +%Y%m%d-%H%M%S)"; fi
     MOUNTS=$(printf '{"type":"bind","source":"%s","target":"/workspace/public:ro"}' "$PUB")
     # Validation split: the answers and the signing key stay on the host; validate_host.py grades `validate` calls
     # there, and only its endpoint (url + token) is mounted into the container.
-    VAL=$(.venv/bin/python -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["metadata"].get("val_answers",""))' "$TASK/task.toml")
     VPID=
     if [ -n "$VAL" ]; then
         # A fixed path per job (the saved job config mounts it); a new token on every start.
@@ -95,7 +131,7 @@ for TASK in "$@"; do
             > "$EP/server.log" 2>&1 &
         VPID=$!
         for _ in $(seq 120); do [ -f "$EP/endpoint" ] || ! kill -0 $VPID 2>/dev/null && break; sleep 1; done
-        [ -f "$EP/endpoint" ] || { echo "SKIP $NAME: host grader failed: $(tail -3 "$EP/server.log")"; kill $VPID 2>/dev/null; rc=1; continue; }
+        [ -f "$EP/endpoint" ] || { echo "SKIP $NAME: host grader failed: $(tail -3 "$EP/server.log")"; kill $VPID 2>/dev/null; for fd in $PFD $VFD; do exec {fd}>&-; done; rc=1; continue; }
         MOUNTS+=$(printf ',{"type":"bind","source":"%s","target":"/etc/msl-validate:ro"}' "$EP")
     fi
     MOUNTS="[$MOUNTS]"
@@ -148,7 +184,7 @@ PY
         echo "    resuming $JOBS_DIR/$JOB ($(find "$JOBS_DIR/$JOB" -mindepth 2 -maxdepth 2 -name result.json | wc -l) trial results so far)"
         "$HARBOR" job resume -p "$JOBS_DIR/$JOB" -f CancelledError -f NetworkConnectionError || rc=1
         [ -n "$VPID" ] && { kill $VPID 2>/dev/null; wait $VPID 2>/dev/null; }
-        [ -n "$SFD" ] && exec {SFD}>&-
+        for fd in $PFD $VFD; do exec {fd}>&-; done
         continue
     fi
     # shellcheck disable=SC2086  # AGENT_ARGS is a list of flags
@@ -159,6 +195,6 @@ PY
         --mounts "$MOUNTS" ${AGENT_ARGS:-} \
         -o "$JOBS_DIR" --job-name "$JOB" -y --quiet || rc=1
     [ -n "$VPID" ] && { kill $VPID 2>/dev/null; wait $VPID 2>/dev/null; }
-    [ -n "$SFD" ] && exec {SFD}>&-
+    for fd in $PFD $VFD; do exec {fd}>&-; done
 done
 exit $rc
