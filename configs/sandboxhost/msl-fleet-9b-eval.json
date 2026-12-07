@@ -18,7 +18,7 @@
   "queue": "R9920261300",
   "account": "gai51740",
   "resource_type": "rt_HC",
-  "walltime": "12:00:00",
+  "walltime": "09:00:00",
   "name_prefix": "mslsbh",
   "extra_args": [
    "-W",
