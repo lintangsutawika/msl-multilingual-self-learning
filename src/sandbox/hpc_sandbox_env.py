@@ -86,6 +86,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import tempfile
@@ -536,6 +537,12 @@ class HpcSandboxEnvironment(BaseEnvironment):
             cwd = s.workdir or "/"
             if s.ins == "RUN":
                 cmd = run_command(s.args)
+                # Oracle-suite: steps are replayed AFTER the start, with the bind mounts already in place; a chown of a
+                # read-only mount (MLE-bench: chown -R agent:agent /workspace/public) cannot work there (a built image
+                # never saw the mount). Skip just that chown.
+                for m in self._mounts:
+                    if m.get("read_only") and m.get("target"):
+                        cmd = re.sub(r"chown -R \S+ " + re.escape(str(m["target"])) + r"(?=[;\s]|$)", "true", cmd)
                 await self._root_exec(f"mkdir -p {shlex.quote(cwd)}", timeout_s=60)
                 r = await self._root_exec(cmd, cwd=cwd, env=s.env or None)
                 if r.exit_code != 0:
@@ -588,10 +595,12 @@ class HpcSandboxEnvironment(BaseEnvironment):
         self._remote = bool(self._fleet_spec) and not self._take_local_slot()
         # MSL: harbor always passes its /logs bind mounts; unmounted (see capabilities) they are skipped, so /logs is a
         # directory in the sandbox that harbor downloads at the end.
+        # Oracle-suite: user --mounts (e.g. MLE-bench --mount-data public data at /workspace/public, read-only, on the
+        # shared /groups) are bound even unmounted / on a fleet host; only harbor's own /logs mounts are skipped.
         mounts = [hs.Mount(source=str(m["source"]), target=m["target"],
                            read_only=bool(m.get("read_only", False)))
-                  for m in self._mounts if m.get("type", "bind") == "bind" and m.get("source")] \
-            if self.capabilities.mounted else []
+                  for m in self._mounts if m.get("type", "bind") == "bind" and m.get("source")
+                  and (self.capabilities.mounted or not str(m["target"]).startswith("/logs"))]
         for m in mounts:
             Path(m.source).mkdir(parents=True, exist_ok=True)
         if self._toolchain is not None:
@@ -639,6 +648,7 @@ class HpcSandboxEnvironment(BaseEnvironment):
             if self._remote:
                 self._remote_upstream_urls()
             await self._msl_post_start()
+            await self._upload_rewritten()
             if not self.capabilities.mounted:
                 # MSL: harbor writes the agent's log as the task's (unprivileged) agent user: > /logs/agent/steps.jsonl.
                 # Unmounted, /logs lives in the sandbox and would be root-owned 755, so make it writable for all users.
@@ -647,6 +657,23 @@ class HpcSandboxEnvironment(BaseEnvironment):
         except BaseException:
             await self.stop(delete=True)  # a half-set-up sandbox would otherwise outlive the trial
             raise
+
+    async def _upload_rewritten(self) -> None:
+        """Oracle-suite: $HPCSB_UPLOAD_REWRITTEN = "local:target[;...]": copy each local file into the started
+        sandbox (root-owned, 0600) with http://<upstream>:<port> rewritten to the fleet route (_rewrite), for files such
+        as the MLE-bench host grader's endpoint (/etc/msl-validate/endpoint) whose URL an exec rewrite never sees."""
+        for item in filter(None, os.environ.get("HPCSB_UPLOAD_REWRITTEN", "").split(";")):
+            src, dst = item.split(":", 1)
+            fd, tmp = tempfile.mkstemp(prefix="hpcsb-up-")
+            try:
+                with os.fdopen(fd, "w") as f:
+                    f.write(self._rewrite(Path(src).read_text()))
+                await self._root_exec(f"mkdir -p {shlex.quote(os.path.dirname(dst))}", timeout_s=60)
+                await self._sandbox.upload(Path(tmp), dst)
+                await self._root_exec(f"chown root:root {shlex.quote(dst)} && chmod 600 {shlex.quote(dst)}",
+                                      timeout_s=60)
+            finally:
+                os.unlink(tmp)
 
     async def _msl_post_start(self) -> None:
         """MSL: what Docker/SAIL do at container start that hpc-sandbox does not.

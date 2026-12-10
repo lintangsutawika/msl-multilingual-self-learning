@@ -1,0 +1,28 @@
+{
+ "_comment": "Oracle smoke of the MLE-bench split suite (scripts/port/oracle_suite.sh): up to 5 rt_HC hosts x 8 pods (umask 022 required, see msl-fleet.json).",
+ "fleet_id": "sbh-msl-oracle",
+ "state_root": "~/hf-dev/sandboxhosts/state",
+ "hosts": 4,
+ "slots_per_host": 8,
+ "lease_s": 900,
+ "python": "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python",
+ "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-dppo/src",
+ "provider_options": {
+  "image_cache": "/groups/gai51740/aci18914wh/msl/hpc-sandbox-images/cache",
+  "max_starting": 8,
+  "fakeroot": true,
+  "allow_network_none": true
+ },
+ "launcher": {
+  "kind": "pbs",
+  "queue": "R9920261300",
+  "account": "gai51740",
+  "resource_type": "rt_HC",
+  "walltime": "11:00:00",
+  "name_prefix": "mslsbhor",
+  "extra_args": [
+   "-W",
+   "umask=022"
+  ]
+ }
+}
