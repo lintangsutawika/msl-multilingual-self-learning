@@ -725,6 +725,70 @@ def _lab_best(records: list[dict], lower_is_better: bool, own: str | None = None
 # experiments exist and more than 10% of them beat the leaderboard's #1. Switching is one-way. History is persisted.
 OWN_SCORES = Path(os.environ.get("SPOOL_OWN_SCORES", str(SPOOL_STATE.parent / "own_scores.json")))
 LAB_NOVAL_R = float(os.environ.get("SPOOL_LAB_NOVAL_R", "-0.1"))  # R of an experiment without a valid validate
+# SPOOL_LAB_ADV_CENTER=batch: subtract the batch's mean advantage (each experiment counted once) before training. In
+# lab2 ~77% of the advantage was a common offset (follow-ups beat the phase-1 mean ~80% of the time), which pushes up
+# every follow-up alike; centring keeps the ordering within and across rounds and removes that shared push. Default:
+# none. (Not the older SPOOL_ADV_CENTER, which belongs to the task-baseline reward.)
+LAB_ADV_CENTER = os.environ.get("SPOOL_LAB_ADV_CENTER", "none")
+# Novelty (behavioural, no LLM judge): R'(e) = R(e) + lambda * N(e) * 1[e validated and R(e) >= mean phase-1 R - delta],
+# N(e) = 1 - max over phase-1 experiments j of sim(predictions of e, predictions of j), on each experiment's best
+# validated submission (lab_runner.save_best_submissions). sim = mean over prediction columns of Pearson r (numeric)
+# or the share of identical values (labels). lambda 0 (default) turns it off.
+NOVELTY_LAMBDA = float(os.environ.get("SPOOL_LAB_NOVELTY_LAMBDA", "0") or 0)
+NOVELTY_DELTA = float(os.environ.get("SPOOL_LAB_NOVELTY_DELTA", "0.02") or 0)
+
+
+def _read_preds(f: Path) -> dict[str, list[str]] | None:
+    """A submission as {column: values}, rows sorted by the first (id) column; None if unreadable."""
+    import csv
+    try:
+        with open(f, newline="") as fh:
+            rows = list(csv.reader(fh))
+    except Exception:
+        return None
+    if len(rows) < 3:
+        return None
+    head, body = rows[0], sorted(rows[1:], key=lambda r: r[0] if r else "")
+    return {h: [r[i] if i < len(r) else "" for r in body] for i, h in enumerate(head)} | {"__ids__": [r[0] for r in body]}
+
+
+def _sim(a: dict, b: dict) -> float | None:
+    if a["__ids__"] != b["__ids__"]:
+        return None
+    cols = [c for c in a if c != "__ids__" and c in b and c != next(iter(a))]  # prediction columns (not the id)
+    sims = []
+    for c in cols:
+        x, y = a[c], b[c]
+        try:
+            fx, fy = [float(v) for v in x], [float(v) for v in y]
+            n = len(fx); mx, my = sum(fx) / n, sum(fy) / n
+            vx = sum((v - mx) ** 2 for v in fx); vy = sum((v - my) ** 2 for v in fy)
+            if vx == 0 or vy == 0:
+                sims.append(1.0 if fx == fy else 0.0)
+            else:
+                sims.append(sum((p - mx) * (q - my) for p, q in zip(fx, fy)) / (vx * vy) ** 0.5)
+        except ValueError:
+            sims.append(sum(p == q for p, q in zip(x, y)) / len(x))
+    return sum(sims) / len(sims) if sims else None
+
+
+def _lab_novelty(base: str) -> dict[str, float]:
+    """Follow-up tag -> N in [0, 1] (1 - max similarity to any phase-1 experiment's best submission)."""
+    subs: dict[str, dict] = {}
+    for d in TRIALS_DIR.glob(f"{base}/*/agent/submissions"):
+        for f in d.glob("p*e*.csv"):
+            pr = _read_preds(f)
+            if pr is not None:
+                subs[f.stem] = pr
+    p1 = [v for k, v in subs.items() if k.startswith("p1")]
+    out = {}
+    for tag, pr in subs.items():
+        if not tag.startswith("p2") or not p1:
+            continue
+        sims = [x for x in (_sim(pr, q) for q in p1) if x is not None]
+        if sims:
+            out[tag] = min(1.0, max(0.0, 1.0 - max(sims)))
+    return out
 SAT_SHARE, SAT_MIN = float(os.environ.get("SPOOL_SAT_SHARE", "0.10")), int(os.environ.get("SPOOL_SAT_MIN", "20"))
 
 
@@ -812,6 +876,18 @@ def _lab_store(base: str) -> list[dict]:
     return out
 
 
+def _lab_secs(base: str) -> dict[str, float]:
+    """Session tag -> the experiment's run time in seconds (from trajectory.json). Experiments of one phase start
+    together, so within a phase a shorter run time means the experiment finished (and was published) earlier."""
+    for t in TRIALS_DIR.glob(f"{base}/*/agent/trajectory.json"):
+        try:
+            exps = json.loads(t.read_text()).get("experiments") or {}
+            return {tag: float(v["seconds"]) for tag, v in exps.items() if v.get("seconds") is not None}
+        except Exception:
+            pass
+    return {}
+
+
 def _lab_dirs(base: str) -> dict[str, str]:
     """Session tag -> the experiment's folder name (exp_<code>), from the round's trajectory.json."""
     for t in TRIALS_DIR.glob(f"{base}/*/agent/trajectory.json"):
@@ -862,36 +938,41 @@ def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float
             continue
         comp, low = _competition(base), direction == "lower"
         board = _leaderboard(comp)
-        # Follow-ups (phase 2) get credit only for their own work: a validate of a file in another experiment's folder
-        # does not count, and neither does a score equal to a phase-1 score (a resubmitted phase-1 answer).
-        dirs = _lab_dirs(base)
-        best = {tag: _lab_best(recs, low) for tag, recs in sessions.items() if tag.startswith("p1")}
-        p1_vals: set[float] = set()
-        for tag, recs in sessions.items():
-            if tag.startswith("p1"):
-                for rec in recs:
-                    p1_vals.update(v for v in map(_to_score, rec.get("observed_validate_scores") or []) if v is not None)
-        # Scores recorded through `experiments validate` (the signed line is kept in the record): they also count when
-        # the validate was the experiment's last call, which the forwarder never sees. Signatures are verified with
-        # the task's key; a phase-2 score exactly equal to a phase-1 score is ignored (a copied record, not a result).
+        # Every experiment gets credit only for its own work: a validate of a file in another experiment's folder does
+        # not count, and neither does a score equal to one an experiment could have copied: any score of an
+        # earlier-phase experiment, or of a same-phase sibling that finished (was published) before it.
+        dirs, secs = _lab_dirs(base), _lab_secs(base)
         store = _lab_store(base)
-        for rec in store:
-            if (_rec_tag(rec) or "").startswith("p1") and rec.get("_verified"):
-                x = _to_score(rec["_verified"])
-                if x is not None:
-                    p1_vals.add(x)
+        seen: dict[str, set[float]] = {}  # tag -> raw scores this experiment produced (forwarder + verified records)
         for tag, recs in sessions.items():
-            if tag.startswith("p2"):
-                best[tag] = _lab_best(recs, low, own=dirs.get(tag), exclude=p1_vals)
+            for rec in recs:
+                seen.setdefault(tag, set()).update(v for v in map(_to_score, rec.get("observed_validate_scores") or []) if v is not None)
+        for rec in store:
+            t2, v = _rec_tag(rec), rec.get("_verified")
+            x = _to_score(v) if v else None
+            if t2 and x is not None:
+                seen.setdefault(t2, set()).add(x)
+        def _copyable(tag: str) -> set[float]:
+            ph = int(tag[1])
+            out_: set[float] = set()
+            for other, vals in seen.items():
+                if other == tag:
+                    continue
+                oph = int(other[1])
+                if oph < ph or (oph == ph and other in secs and tag in secs and secs[other] < secs[tag]):
+                    out_ |= vals
+            return out_
+        excl = {tag: _copyable(tag) for tag in sessions}
+        best = {tag: _lab_best(recs, low, own=dirs.get(tag), exclude=excl[tag]) for tag, recs in sessions.items()}
         for rec in store:
             tag = _rec_tag(rec)
             v = rec.get("_verified")
-            if not (tag and v):
-                continue
-            if tag.startswith("p2") and (rec.get("own_file") is False or _to_score(v) in p1_vals):
+            if not (tag and v) or tag not in best:
                 continue
             x = _to_score(v)
-            if x is not None and tag in best and _better(x, best[tag], low):
+            if rec.get("own_file") is False or x is None or x in excl.get(tag, set()):
+                continue
+            if _better(x, best[tag], low):
                 best[tag] = x
         for tag, x in best.items():
             if x is not None:
@@ -902,6 +983,10 @@ def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float
         if not prior:
             continue
         mean_prior = sum(prior) / len(prior)
+        nov = _lab_novelty(base) if NOVELTY_LAMBDA else {}
+        for tag in list(R):
+            if tag.startswith("p2") and tag in nov and best.get(tag) is not None and R[tag] >= mean_prior - NOVELTY_DELTA:
+                R[tag] += NOVELTY_LAMBDA * nov[tag]
         for tag, recs in sessions.items():
             if not tag.startswith("p2") or any(r.get("capture_gap") for r in recs):
                 continue
@@ -923,7 +1008,8 @@ def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float
                 out.append((seg, adv))
         line = (f"lab round {base} [{'own-run ranking' if comp in _OWN['saturated'] else 'leaderboard'}]: phase-1 R {[round(r, 3) for t, r in sorted(R.items()) if t.startswith('p1')]} "
                 f"mean {mean_prior:.3f}; phase-2 R {[round(r, 3) for t, r in sorted(R.items()) if t.startswith('p2')]} "
-                f"advantage {[round(r - mean_prior, 3) for t, r in sorted(R.items()) if t.startswith('p2')]}")
+                f"advantage {[round(r - mean_prior, 3) for t, r in sorted(R.items()) if t.startswith('p2')]}"
+                + (f"; novelty {[round(nov.get(t, float('nan')), 3) for t in sorted(R) if t.startswith('p2')]}" if NOVELTY_LAMBDA else ""))
         if _LAB_LOGGED.get(base) != line:  # every poll re-scores every finished round: log each result once
             _LAB_LOGGED[base] = line
             _log(line)
@@ -1214,6 +1300,12 @@ def generate_rollout(args, rollout_id, data_source, evaluation=False):
     # many sequences the condenser split it into and however many tokens it has. (With one
     # id for the whole batch the loss was a batch-wide token mean, and long zero-reward final
     # episodes dominated the gradient: run 5, 2026-11-05.)
+    adv_offset = 0.0
+    if LAB_ADV_CENTER == "batch" and batch:
+        per_exp = {_EPISODE_OF.get(seg[0]["id"], seg[0]["id"]): r for seg, r in batch}
+        adv_offset = sum(per_exp.values()) / len(per_exp)
+        batch = [(seg, r - adv_offset) for seg, r in batch]
+        _log(f"rollout {rollout_id}: advantage centred: subtracted batch mean {adv_offset:+.3f} over {len(per_exp)} experiments")
     episode_ids: dict[str, int] = {}
     groups = [[_to_sample(seg, reward, episode_ids.setdefault(_EPISODE_OF.get(seg[0]["id"], seg[0]["id"]), len(episode_ids)), i)]
               for i, (seg, reward) in enumerate(batch)]
@@ -1237,6 +1329,7 @@ def generate_rollout(args, rollout_id, data_source, evaluation=False):
     final_eps = [r for r, final in by_episode.values() if final]
     metrics = {
         "batch/episodes": len(by_episode),
+        "batch/adv_offset_removed": adv_offset,
         "batch/final_episode_frac": len(final_eps) / max(len(by_episode), 1),
         "batch/validate_episode_reward": sum(validate_eps) / max(len(validate_eps), 1),
         "batch/final_episode_reward": sum(final_eps) / max(len(final_eps), 1),

@@ -85,7 +85,11 @@ def make_agent(model, api_key, base_url, exp=None):
     llm = LLM(**kw)
     # LAB_EXP in this experiment's own terminal: `experiments`/`validate` credit each record to the experiment that ran
     # it, wherever the submission file is (experiments share one process, so a process-wide env var cannot do this).
-    term = Tool(name=TerminalTool.name, params={"env": {"LAB_EXP": exp}}) if exp else Tool(name=TerminalTool.name)
+    # Each experiment also gets its own temp and cache folders inside its own directory, so siblings running in the
+    # same sandbox do not share scratch files (/tmp, ~/.cache). HOME stays shared: packages may live under it.
+    env = {"LAB_EXP": exp, "LAB_STAGE": f"/workspace/{exp}/.records", "TMPDIR": f"/workspace/{exp}/.tmp", "XDG_CACHE_HOME": f"/workspace/{exp}/.cache",
+           "MPLCONFIGDIR": f"/workspace/{exp}/.cache/matplotlib"} if exp else None
+    term = Tool(name=TerminalTool.name, params={"env": env}) if env else Tool(name=TerminalTool.name)
     agent_kwargs = {"llm": llm, "tools": [term, Tool(name=FileEditorTool.name),
                                           Tool(name=TaskTrackerTool.name)],
                     "agent_context": AgentContext(skills=[])}
@@ -111,6 +115,8 @@ def cap_terminal():
 
 def run_experiment(tag, d, prompt, model, api_key, root, trial, logs_dir, results):
     d.mkdir(parents=True, exist_ok=True)
+    for sub in (".tmp", ".cache/matplotlib", ".records"):
+        (d / sub).mkdir(parents=True, exist_ok=True)
     log = logs_dir / tag
     log.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
@@ -133,14 +139,31 @@ def run_experiment(tag, d, prompt, model, api_key, root, trial, logs_dir, result
                     pass
     except Exception as e:  # one experiment failing must not stop the others
         status = f"error: {type(e).__name__}: {e}"[:500]
+    publish(d)  # this experiment is finished: its records become visible to every other experiment
     results[tag] = {"dir": str(d), "seconds": round(time.time() - t0), "status": status}
     print(f"[lab] {tag} done in {results[tag]['seconds']}s ({status})", flush=True)
+
+
+def publish(d: Path) -> int:
+    """Move a finished experiment's staged records (d/.records/<id>/) into the shared store."""
+    n = 0
+    stage = d / ".records"
+    if not stage.is_dir():
+        return 0
+    for r in sorted(stage.iterdir()):
+        dest = LAB_DIR / "store" / r.name
+        try:
+            if r.is_dir() and not dest.exists():
+                shutil.move(str(r), str(dest)); n += 1
+        except Exception as e:
+            print(f"[lab] publish {r.name} failed: {e}", flush=True)
+    return n
 
 
 def _code(taken: set) -> str:
     alphabet = "abcdefghijkmnpqrstuvwxyz23456789"  # no 0/o, 1/l look-alikes
     while True:
-        c = "".join(secrets.choice(alphabet) for _ in range(6))
+        c = "".join(secrets.choice(alphabet) for _ in range(int(os.environ.get("LAB_DIR_CODE_LEN", "16"))))
         if f"exp_{c}" not in taken:
             return c
 
@@ -150,7 +173,8 @@ def phase(n, count, instruction, model, api_key, root, trial, logs_dir, results,
     threads = []
     for k in range(1, count + 1):
         # Phases are operationally identical (same prompt, same tools); only the record's contents differ. Directory
-        # names are random codes (exp_<6 alphanumerics>), so neither phase nor order shows; tags.json maps each code
+        # names are random codes (exp_<16 alphanumerics>: unguessable, and /workspace is unlistable, see
+        # LabOpenHandsSDK.install), so neither phase nor order shows and siblings cannot find each other; tags.json maps each code
         # to its session tag p<phase>e<k> for the trainer.
         tags = json.loads((LAB_DIR / "tags.json").read_text()) if (LAB_DIR / "tags.json").exists() else {}
         code = _code(set(tags))
@@ -163,6 +187,28 @@ def phase(n, count, instruction, model, api_key, root, trial, logs_dir, results,
         threads.append(t)
     for t in threads:
         t.join()
+
+
+def save_best_submissions(store: list[dict], logs_dir: Path, max_mb: float = 100.0) -> None:
+    """Copy each experiment's best validated submission to <logs>/submissions/<tag>.csv (logs are synced back), so the
+    trainer can compare predictions between experiments (the novelty term, spool_rollout._lab_novelty)."""
+    lower = os.environ.get("LAB_LOWER_IS_BETTER") == "1"
+    best: dict[str, dict] = {}
+    for r in store:
+        tag = r.get("tag")
+        if not tag or r.get("score") is None or not r.get("signed"):
+            continue
+        if tag not in best or (r["score"] < best[tag]["score"] if lower else r["score"] > best[tag]["score"]):
+            best[tag] = r
+    out = logs_dir / "submissions"
+    for tag, r in best.items():
+        f = LAB_DIR / "store" / r["id"] / r["submission"]
+        try:
+            if f.is_file() and f.stat().st_size <= max_mb * 1e6:
+                out.mkdir(parents=True, exist_ok=True)
+                shutil.copy(f, out / f"{tag}.csv")
+        except Exception as e:
+            print(f"[lab] saving {tag}'s submission failed: {e}", flush=True)
 
 
 def choose_final(store: list[dict]) -> dict | None:
@@ -203,12 +249,20 @@ def main():
     logs_dir = Path(a.logs_dir)
     logs_dir.mkdir(parents=True, exist_ok=True)
     cap_terminal()
+    # LAB_REQUIRE_HYPOTHESIS (default 1): plain `validate` gives no score; experiments must use `experiments validate`
+    # with a hypothesis and a conclusion, so the record carries ideas, not just scores (read by the validate wrapper
+    # and experiments_cli).
+    (LAB_DIR / "require_hypothesis").write_text(os.environ.get("LAB_REQUIRE_HYPOTHESIS", "1"))
     (LAB_DIR / "direction.json").write_text(json.dumps({"lower_is_better": os.environ.get("LAB_LOWER_IS_BETTER") == "1"}))
     K, M = int(os.environ.get("LAB_K", "4")), int(os.environ.get("LAB_M", "4"))
     print(f"[lab] trial {trial}: phase 1 = {K} experiments, phase 2 = {M} experiments", flush=True)
     results: dict = {}
     phase(1, K, a.instruction, model, api_key, root, trial, logs_dir, results)
     phase(2, M, a.instruction, model, api_key, root, trial, logs_dir, results, offset=K)
+    # Safety net: publish anything still staged (e.g. an experiment thread that died) before the store is read.
+    tags = json.loads((LAB_DIR / "tags.json").read_text()) if (LAB_DIR / "tags.json").exists() else {}
+    for name in tags:
+        publish(Path("/workspace") / name)
     store = []
     for f in sorted((LAB_DIR / "store").glob("*/record.json")):
         try:
@@ -216,6 +270,7 @@ def main():
         except Exception:
             pass
     final = choose_final(store) if os.environ.get("LAB_FINAL", "best") == "best" else None
+    save_best_submissions(store, logs_dir)
     Path(a.trajectory_path).write_text(json.dumps({"lab": True, "trial": trial, "experiments": results, "store": store,
                                                    "final": final}, indent=1))
     print(f"[lab] done: {len(results)} experiments, {len(store)} records", flush=True)

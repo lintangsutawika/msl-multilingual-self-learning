@@ -15,7 +15,7 @@ NAME=$1; CKPT=$2; VER=$3; ROUNDS=${4:-4}
 : "${POOL_SPEC:?POOL_SPEC=<pool.json>}" "${HPCSB_FLEET_SPEC:?HPCSB_FLEET_SPEC=<fleet.json>}"
 export PATH=/opt/pbs/bin:$PATH
 T=harbor_tasks/mlebench-low-split
-TASKS=denoising-dirty-documents,leaf-classification,nomad2018-predict-transparent-conductors,plant-pathology-2020-fgvc7,random-acts-of-pizza,spooky-author-identification,tabular-playground-series-dec-2021,tabular-playground-series-may-2022
+TASKS=${EVAL_TASKS:-denoising-dirty-documents,leaf-classification,nomad2018-predict-transparent-conductors,plant-pathology-2020-fgvc7,random-acts-of-pizza,spooky-author-identification,tabular-playground-series-dec-2021,tabular-playground-series-may-2022}
 D=${DIRECTIONS:-/groups/gai51740/aci18914wh/msl/base/metric_directions_run14.json}
 [ "$CKPT" = base ] && CKPT=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['policy']['path'])" "$POOL_SPEC")
 echo "$(date) $NAME: loading $CKPT as v$VER"

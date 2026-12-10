@@ -11,6 +11,10 @@ from pathlib import Path
 
 LAB = Path("/var/lib/msl-lab")
 STORE = LAB / "store"
+# While an experiment runs, its records go to its own hidden folder (LAB_STAGE, set in its terminal by the runner:
+# /workspace/<its folder>/.records). The runner moves them into STORE when the experiment finishes, so the store
+# only ever holds FINISHED experiments: parallel siblings never see each other's work in progress.
+STAGE = Path(os.environ["LAB_STAGE"]) if os.environ.get("LAB_STAGE") else STORE
 SCORE = re.compile(r"score=([-+0-9.eE]+|nan|inf)\b")
 # The grader signs its score line (`score=<s> sig=<hmac16>`); the record keeps that line verbatim as "signed", which
 # the trainer verifies with the task's score key (spool_rollout._lab_store). Records without it never count.
@@ -47,7 +51,17 @@ def ranked(rs):
     return sorted(scored, key=lambda r: r["score"], reverse=not lower_is_better()) + rest
 
 
+def require_hypothesis() -> bool:
+    try:
+        return (LAB / "require_hypothesis").read_text().strip() != "0"
+    except Exception:
+        return False
+
+
 def cmd_record(a):
+    if getattr(a, "output", None) is None and require_hypothesis() and not (a.hypothesis.strip() and a.conclusion.strip()):
+        print("experiments validate: give a non-empty --hypothesis (your idea) and --conclusion (what you learned)", file=sys.stderr)
+        return 2
     sub = Path(a.submission).resolve()
     if not sub.is_file():
         print(f"experiments: no such file: {a.submission}", file=sys.stderr); return 2
@@ -67,7 +81,7 @@ def cmd_record(a):
     # The experiment folder the file is in (also from a subfolder such as exp_x/submissions/), else its directory name.
     fexp = next((q.name for q in [sub.parent, *sub.parent.parents] if q.name.startswith("exp_")), sub.parent.name)
     rid = f"{exp}-{secrets.token_hex(3)}"  # random suffix: ids reveal no order
-    d = STORE / rid
+    d = STAGE / rid
     d.mkdir(parents=True, exist_ok=True)
     src = sub.parent
     for f in list(src.glob("*.py")) + list(src.glob("*.md")) + [sub]:
@@ -99,14 +113,14 @@ def _public(r: dict) -> dict:
 
 
 def gate():
-    return True  # same tool in every phase; the record simply holds only experiments that finished earlier
+    return True  # same tool in every phase; the store holds only experiments that have finished (see STAGE)
 
 
 def cmd_list(a):
     if not gate(): return 0
-    rs = [r for r in ranked(records()) if r.get("phase", 1) < phase()]
+    rs = ranked(records())
     if not rs:
-        print("No earlier experiments recorded yet."); return 0
+        print("No finished experiments recorded yet."); return 0
     for r in rs:
         print(f"{r['id']}  score={r['score']}  {r['hypothesis'][:150]}")
     return 0
@@ -115,16 +129,16 @@ def cmd_list(a):
 def cmd_show(a):
     if not gate(): return 0
     for r in records():
-        if r["id"] == a.id and r.get("phase", 1) < phase():
+        if r["id"] == a.id:
             print(json.dumps(_public(r), indent=1)); print(f"code and submission copies: {STORE / r['id']}"); return 0
     print(f"experiments: no experiment {a.id}"); return 1
 
 
 def cmd_best(a):
     if not gate(): return 0
-    rs = [r for r in ranked(records()) if r.get("phase", 1) < phase() and r.get("score") is not None]
+    rs = [r for r in ranked(records()) if r.get("score") is not None]
     if not rs:
-        print("No earlier scored experiments yet."); return 0
+        print("No finished scored experiments yet."); return 0
     r = rs[0]
     print(json.dumps(_public(r), indent=1)); print(f"code and submission copies: {STORE / r['id']}"); return 0
 

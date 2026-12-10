@@ -142,7 +142,7 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
         HARBOR, "run",
         "-p", str(REPO / a.tasks_dir / task),
         "-a", ("src.rollout.openhands_agent:LabOpenHandsSDK" if LAB else a.agent), "-m", f"litellm_proxy/{a.model}",
-        *([x for k in ("LAB_K", "LAB_M", "LAB_EXP_MAX_ITER", "LAB_EXP_MAX_SECONDS") if os.environ.get(k)
+        *([x for k in ("LAB_K", "LAB_M", "LAB_EXP_MAX_ITER", "LAB_EXP_MAX_SECONDS", "LAB_REQUIRE_HYPOTHESIS", "LAB_DIR_CODE_LEN") if os.environ.get(k)
            for x in ("--ae", f"{k}={os.environ[k]}")] if LAB else []),
         *(["--ae", f"LAB_LOWER_IS_BETTER={int(lab_lower(task))}",
            "--override-memory-mb", str(int(os.environ.get("LAB_MEMORY_MB", "65536")))] if LAB else []),

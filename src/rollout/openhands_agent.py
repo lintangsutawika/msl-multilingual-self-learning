@@ -93,6 +93,9 @@ class LabOpenHandsSDK(CondensingOpenHandsSDK):
         await environment.upload_file(source_path=here / "lab_validate_wrapper.sh", target_path="/tmp/msl-validate-wrapper")
         await environment.exec(command="chmod 755 /installed-agent/run_agent.py /usr/local/bin/experiments && chmod 644 /installed-agent/*.md && "
                                "mkdir -p /var/lib/msl-lab/store && chmod 1777 /var/lib/msl-lab /var/lib/msl-lab/store && "
+                               # /workspace: create and enter, but not list, so siblings cannot find each other's
+                               # random-named folders; root keeps full access for grading. LAB_LIST_WORKSPACE=1 turns it off.
+                               + ("" if os.environ.get("LAB_LIST_WORKSPACE") == "1" else "chmod 1733 /workspace && ") +
                                "if [ -x /usr/local/bin/validate ] && [ ! -e /usr/local/bin/validate.orig ]; then "
                                "mv /usr/local/bin/validate /usr/local/bin/validate.orig && "
                                "install -m 755 /tmp/msl-validate-wrapper /usr/local/bin/validate; fi",
