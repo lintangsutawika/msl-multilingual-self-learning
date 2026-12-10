@@ -132,7 +132,11 @@ def execute(args: ScriptArgs):
     # W&B: on unless WANDB_MODE=disabled. Without an explicit key, wandb uses the ~/.netrc login.
     wandb_args = ""
     if os.environ.get("WANDB_MODE") != "disabled":
-        wandb_args = "--use-wandb --wandb-project %s --wandb-group %s " % (args.wandb_project, args.wandb_run_name)
+        # One W&B run per training run, across restarts: the group/name is WANDB_EXP_NAME (else the run name) with no
+        # random suffix, and the run id is kept in <run dir>/wandb_run_id, so a resumed trainer continues the same
+        # W&B run (WANDB_RUN_ID + WANDB_RESUME=allow, see extra_env_vars) instead of starting a new one.
+        exp_name = os.environ.get("WANDB_EXP_NAME") or args.wandb_run_name
+        wandb_args = "--use-wandb --wandb-project %s --wandb-group %s --disable-wandb-random-suffix " % (args.wandb_project, exp_name)
         if args.wandb_entity:
             wandb_args += "--wandb-team %s " % args.wandb_entity
         key = args.wandb_key or os.environ.get("WANDB_API_KEY", "")
@@ -155,7 +159,19 @@ def execute(args: ScriptArgs):
     critic_args += "--observe-training-entropy " if os.environ.get("OBSERVE_ENTROPY") == "1" else ""
     train_args = ckpt_args + perf_args + ppo_args + optimizer_args + ingest_args + misc_args + wandb_args + seed_args + critic_args
     _msl_src = str(Path(__file__).resolve().parent)
-    extra_env_vars = {"PYTHONPATH": ":".join([_msl_src, args.megatron_path, *agentic_pythonpath_dirs(), str(U.repo_base_dir)]), **harbor_env_vars(args), "PYTORCH_CUDA_ALLOC_CONF": os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"), "EPISODE_CHECKER_MODULE": "src.episode.mlebench", **{k: v for k, v in os.environ.items() if k.startswith("SPOOL_") or k in ("METRIC_DIRECTIONS", "HF_BASE_DIR", "KEEP_HF", "KEEP_HF_EVERY", "KEEP_CKPT", "CRITIC_TRAIN_ITERS")}}
+    wandb_env = {}
+    if os.environ.get("WANDB_MODE") != "disabled":
+        import secrets, string
+        id_file = Path(args.save_dir).parent / "wandb_run_id"
+        if id_file.is_file() and id_file.read_text().strip():
+            run_id = id_file.read_text().strip()
+        else:
+            run_id = "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(8))
+            id_file.parent.mkdir(parents=True, exist_ok=True)
+            id_file.write_text(run_id + "\n")
+        wandb_env = {"WANDB_RUN_ID": run_id, "WANDB_RESUME": "allow"}
+        print(f"[run_train] W&B run {run_id} (group/name {os.environ.get('WANDB_EXP_NAME') or args.wandb_run_name}; resumes it if it exists)", flush=True)
+    extra_env_vars = {"PYTHONPATH": ":".join([_msl_src, args.megatron_path, *agentic_pythonpath_dirs(), str(U.repo_base_dir)]), **harbor_env_vars(args), "PYTORCH_CUDA_ALLOC_CONF": os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"), "EPISODE_CHECKER_MODULE": "src.episode.mlebench", **wandb_env, **{k: v for k, v in os.environ.items() if k.startswith("SPOOL_") or k in ("METRIC_DIRECTIONS", "HF_BASE_DIR", "KEEP_HF", "KEEP_HF_EVERY", "KEEP_CKPT", "CRITIC_TRAIN_ITERS")}}
     U.execute_train(train_args=train_args, config=args, num_gpus_per_node=args.num_gpus_per_node, megatron_model_type=args.megatron_model_type, megatron_path=args.megatron_path, extra_env_vars=extra_env_vars, train_script="train_async.py")
 
 @U.dataclass_cli
