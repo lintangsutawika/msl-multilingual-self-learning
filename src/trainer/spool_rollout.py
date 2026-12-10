@@ -970,13 +970,20 @@ def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float
             x = _to_score(v) if v else None
             if t2 and x is not None:
                 seen.setdefault(t2, set()).add(x)
+        def _phase(t: str) -> int | None:  # "p<phase>e<k>"; records can carry other tags (lab3 step 21 crash)
+            m_ = _re.fullmatch(r"p(\d+)e\d+", str(t))
+            return int(m_.group(1)) if m_ else None
         def _copyable(tag: str) -> set[float]:
-            ph = int(tag[1])
+            ph = _phase(tag)
             out_: set[float] = set()
+            if ph is None:
+                return out_
             for other, vals in seen.items():
                 if other == tag:
                     continue
-                oph = int(other[1])
+                oph = _phase(other)
+                if oph is None:
+                    continue
                 if oph < ph or (oph == ph and other in secs and tag in secs and secs[other] < secs[tag]):
                     out_ |= vals
             return out_
