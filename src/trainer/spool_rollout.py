@@ -752,20 +752,44 @@ def _read_preds(f: Path) -> dict[str, list[str]] | None:
     return {h: [r[i] if i < len(r) else "" for r in body] for i, h in enumerate(head)} | {"__ids__": [r[0] for r in body]}
 
 
+_NOV_MAX_ROWS = 5000  # similarity on a fixed, evenly spaced sample of rows (some submissions have millions)
+
+
+def _tok(v: str) -> list[str]:
+    """Tokens of a structured prediction string (e.g. "0.913 12 34 50 60"): numbers rounded to 2 significant figures."""
+    out = []
+    for t in v.replace(",", " ").replace(";", " ").split():
+        try:
+            out.append(f"{float(t):.2g}")
+        except ValueError:
+            out.append(t.lower())
+    return out
+
+
 def _sim(a: dict, b: dict) -> float | None:
-    """Mean over prediction columns of Pearson r (numeric) or the share of identical values (labels). Robust to
-    huge / non-finite predictions (lab3 step 12 crashed on an OverflowError here): such a column is compared as labels."""
+    """Mean over prediction columns of: Pearson r (numeric columns); share of identical values (short labels, one
+    token each); mean per-row token Jaccard (structured strings such as box lists or text, where exact equality is
+    almost never met and made every follow-up look novel). Robust to huge / non-finite numbers (lab3 step-12 crash)."""
     import math
     if a["__ids__"] != b["__ids__"]:
         return None
+    n_all = len(a["__ids__"])
+    step = max(1, n_all // _NOV_MAX_ROWS)
+    idx = range(0, n_all, step)
     cols = [c for c in a if c != "__ids__" and c in b and c != next(iter(a))]  # prediction columns (not the id)
     sims = []
     for c in cols:
-        x, y = a[c], b[c]
+        x, y = [a[c][i] for i in idx], [b[c][i] for i in idx]
+        if not x:
+            continue
         r = None
         try:
             fx, fy = [float(v) for v in x], [float(v) for v in y]
-            if all(math.isfinite(v) and abs(v) < 1e100 for v in fx + fy):
+            if all(math.isfinite(v) for v in fx + fy):
+                # Rescale each side by its own largest value so squares can neither overflow nor underflow
+                # (Pearson r does not depend on either side's scale).
+                bx, by = max(abs(v) for v in fx) or 1.0, max(abs(v) for v in fy) or 1.0
+                fx, fy = [v / bx for v in fx], [v / by for v in fy]
                 n = len(fx); mx, my = math.fsum(fx) / n, math.fsum(fy) / n
                 vx = math.fsum((v - mx) ** 2 for v in fx); vy = math.fsum((v - my) ** 2 for v in fy)
                 if vx == 0 or vy == 0:
@@ -775,7 +799,14 @@ def _sim(a: dict, b: dict) -> float | None:
         except (ValueError, OverflowError, ZeroDivisionError):
             r = None
         if r is None or not math.isfinite(r):
-            r = sum(p == q for p, q in zip(x, y)) / len(x)
+            if max(len(v.split()) for v in x + y) <= 1:  # short labels
+                r = sum(p == q for p, q in zip(x, y)) / len(x)
+            else:  # structured strings: per-row token Jaccard
+                js = []
+                for p, q in zip(x, y):
+                    tp, tq = set(_tok(p)), set(_tok(q))
+                    js.append(1.0 if not tp and not tq else len(tp & tq) / len(tp | tq))
+                r = sum(js) / len(js)
         sims.append(r)
     return sum(sims) / len(sims) if sims else None
 
