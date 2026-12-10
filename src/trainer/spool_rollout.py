@@ -753,26 +753,39 @@ def _read_preds(f: Path) -> dict[str, list[str]] | None:
 
 
 def _sim(a: dict, b: dict) -> float | None:
+    """Mean over prediction columns of Pearson r (numeric) or the share of identical values (labels). Robust to
+    huge / non-finite predictions (lab3 step 12 crashed on an OverflowError here): such a column is compared as labels."""
+    import math
     if a["__ids__"] != b["__ids__"]:
         return None
     cols = [c for c in a if c != "__ids__" and c in b and c != next(iter(a))]  # prediction columns (not the id)
     sims = []
     for c in cols:
         x, y = a[c], b[c]
+        r = None
         try:
             fx, fy = [float(v) for v in x], [float(v) for v in y]
-            n = len(fx); mx, my = sum(fx) / n, sum(fy) / n
-            vx = sum((v - mx) ** 2 for v in fx); vy = sum((v - my) ** 2 for v in fy)
-            if vx == 0 or vy == 0:
-                sims.append(1.0 if fx == fy else 0.0)
-            else:
-                sims.append(sum((p - mx) * (q - my) for p, q in zip(fx, fy)) / (vx * vy) ** 0.5)
-        except ValueError:
-            sims.append(sum(p == q for p, q in zip(x, y)) / len(x))
+            if all(math.isfinite(v) and abs(v) < 1e100 for v in fx + fy):
+                n = len(fx); mx, my = math.fsum(fx) / n, math.fsum(fy) / n
+                vx = math.fsum((v - mx) ** 2 for v in fx); vy = math.fsum((v - my) ** 2 for v in fy)
+                if vx == 0 or vy == 0:
+                    r = 1.0 if fx == fy else 0.0
+                else:
+                    r = math.fsum((p - mx) * (q - my) for p, q in zip(fx, fy)) / math.sqrt(vx * vy)
+        except (ValueError, OverflowError, ZeroDivisionError):
+            r = None
+        if r is None or not math.isfinite(r):
+            r = sum(p == q for p, q in zip(x, y)) / len(x)
+        sims.append(r)
     return sum(sims) / len(sims) if sims else None
 
 
+_NOV_CACHE: dict[str, dict[str, float]] = {}
+
+
 def _lab_novelty(base: str) -> dict[str, float]:
+    if base in _NOV_CACHE:  # a finished round's submissions never change
+        return _NOV_CACHE[base]
     """Follow-up tag -> N in [0, 1] (1 - max similarity to any phase-1 experiment's best submission)."""
     subs: dict[str, dict] = {}
     for d in TRIALS_DIR.glob(f"{base}/*/agent/submissions"):
@@ -782,12 +795,17 @@ def _lab_novelty(base: str) -> dict[str, float]:
                 subs[f.stem] = pr
     p1 = [v for k, v in subs.items() if k.startswith("p1")]
     out = {}
+    import math
     for tag, pr in subs.items():
         if not tag.startswith("p2") or not p1:
             continue
-        sims = [x for x in (_sim(pr, q) for q in p1) if x is not None]
+        try:
+            sims = [x for x in (_sim(pr, q) for q in p1) if x is not None and math.isfinite(x)]
+        except Exception as e:  # novelty must never stop training
+            _log(f"novelty {base} {tag}: {type(e).__name__}: {e}"); continue
         if sims:
             out[tag] = min(1.0, max(0.0, 1.0 - max(sims)))
+    _NOV_CACHE[base] = out
     return out
 SAT_SHARE, SAT_MIN = float(os.environ.get("SPOOL_SAT_SHARE", "0.10")), int(os.environ.get("SPOOL_SAT_MIN", "20"))
 
@@ -983,7 +1001,10 @@ def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float
         if not prior:
             continue
         mean_prior = sum(prior) / len(prior)
-        nov = _lab_novelty(base) if NOVELTY_LAMBDA else {}
+        try:
+            nov = _lab_novelty(base) if NOVELTY_LAMBDA else {}
+        except Exception as e:  # novelty must never stop training
+            _log(f"novelty {base}: {type(e).__name__}: {e}"); nov = {}
         for tag in list(R):
             if tag.startswith("p2") and tag in nov and best.get(tag) is not None and R[tag] >= mean_prior - NOVELTY_DELTA:
                 R[tag] += NOVELTY_LAMBDA * nov[tag]

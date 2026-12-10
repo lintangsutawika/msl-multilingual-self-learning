@@ -66,7 +66,9 @@ def execute(args: ScriptArgs):
     # RESUME=0 forces a fresh start.
     critic_dir = args.save_dir.rstrip("/") + "_critic"
     resume = os.environ.get("RESUME", "1") == "1" and _has_ckpt(args.save_dir)
-    if resume and not _has_ckpt(critic_dir):
+    # Critic-free runs (CRITIC_FREE / TASK_BASELINE: grpo) save no critic, so only the actor checkpoint is needed.
+    critic_free = os.environ.get("CRITIC_FREE") == "1" or os.environ.get("TASK_BASELINE") == "1"
+    if resume and not critic_free and not _has_ckpt(critic_dir):
         raise SystemExit(f"[run_train] actor checkpoint in {args.save_dir} but no critic checkpoint in {critic_dir}")
     critic_load = critic_dir if resume else args.hf_checkpoint
     if resume:

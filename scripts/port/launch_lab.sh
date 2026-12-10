@@ -61,6 +61,18 @@ pool_ctl() {
   POOL_SPEC="$POOL_SPEC" bash scripts/port/pool.sh "$@"
 }
 
+submit_trainer() {
+  TRAINER_JOB=$(env SPOOL_EXCLUDE_TASKS="$EXCLUDE" SPOOL_SATURATED="@${SATURATED:-/groups/gai51740/aci18914wh/msl/base/saturated_tasks_dojo.json}" CRITIC_FREE="${CRITIC_FREE:-1}" OBSERVE_ENTROPY="${OBSERVE_ENTROPY:-1}" \
+    MILES_SIF="${MILES_SIF:-/home/aci18914wh/mho-model-harness-optimization/miles.sif}" RUN_NAME="$TRAINER_RUN" \
+    SPOOL_DIR="${S}/${ROLLOUT_RUN}/spool" SPOOL_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" METRIC_DIRECTIONS="$D" \
+    ATTEMPTS="${ATTEMPTS:-3}" NUM_ROLLOUT="${NUM_ROLLOUT:-40}" SAVE_INTERVAL="${SAVE_INTERVAL:-2}" KEEP_CKPT="${KEEP_CKPT:-3}" \
+    KEEP_HF_EVERY="${KEEP_HF_EVERY:-10}" ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-64}" GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-64}" \
+    LR="${LR:-2e-6}" SPOOL_MAX_STALENESS="${SPOOL_MAX_STALENESS:-4}" SPOOL_REWARD=lab SPOOL_TRUNC_REWARD=none SPOOL_EPISODE_BUDGET=0 \
+    ${SEED:+SEED="$SEED"} \
+    qsub -N "$TRAINER_RUN" -j oe -o logs/ -P "$PROJECT" -q "$QUEUE" -V -v RTYPE=rt_HF -l select=1 -l walltime="$WALLTIME" scripts/trainer.sh)
+  log "trainer ${TRAINER_JOB}"
+}
+
 start() {
   : "${POOL_SPEC:?set POOL_SPEC=<pool.json> (scripts/port/pool.sh)}"
   [ -f "$POOL_SPEC" ] || { log "POOL_SPEC $POOL_SPEC not found"; exit 1; }
@@ -107,15 +119,7 @@ sys.exit(0 if len(ready) >= int(sys.argv[1]) else 1)' "${FLEET_MIN_HOSTS:-1}"; d
   fi
   mkdir -p "${S}/${ROLLOUT_RUN}" "${S}/${TRAINER_RUN}" logs
   # 2. Trainer (unchanged scripts/trainer.sh): reads the client's spool, publishes LATEST.
-  TRAINER_JOB=$(env SPOOL_EXCLUDE_TASKS="$EXCLUDE" SPOOL_SATURATED="@${SATURATED:-/groups/gai51740/aci18914wh/msl/base/saturated_tasks_dojo.json}" CRITIC_FREE="${CRITIC_FREE:-1}" OBSERVE_ENTROPY="${OBSERVE_ENTROPY:-1}" \
-    MILES_SIF="${MILES_SIF:-/home/aci18914wh/mho-model-harness-optimization/miles.sif}" RUN_NAME="$TRAINER_RUN" \
-    SPOOL_DIR="${S}/${ROLLOUT_RUN}/spool" SPOOL_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" METRIC_DIRECTIONS="$D" \
-    ATTEMPTS="${ATTEMPTS:-3}" NUM_ROLLOUT="${NUM_ROLLOUT:-40}" SAVE_INTERVAL="${SAVE_INTERVAL:-2}" KEEP_CKPT="${KEEP_CKPT:-3}" \
-    KEEP_HF_EVERY="${KEEP_HF_EVERY:-10}" ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-64}" GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-64}" \
-    LR="${LR:-2e-6}" SPOOL_MAX_STALENESS="${SPOOL_MAX_STALENESS:-4}" SPOOL_REWARD=lab SPOOL_TRUNC_REWARD=none SPOOL_EPISODE_BUDGET=0 \
-    ${SEED:+SEED="$SEED"} \
-    qsub -N "$TRAINER_RUN" -j oe -o logs/ -P "$PROJECT" -q "$QUEUE" -V -v RTYPE=rt_HF -l select=1 -l walltime="$WALLTIME" scripts/trainer.sh)
-  log "trainer ${TRAINER_JOB}"
+  submit_trainer
   # 3. Client (CPU): forwarder -> pool, weight watcher (LATEST -> pool), dispatcher (lab rounds) -> fleet.
   CLIENT_JOB=$(env DISPATCH_EXCLUDE="$EXCLUDE" SANDBOX=hpcsb DISPATCH_LAB=1 LAB_K="${LAB_K:-4}" LAB_M="${LAB_M:-4}" \
     LAB_EXP_MAX_ITER="${LAB_EXP_MAX_ITER:-200}" LAB_EXP_MAX_SECONDS="${LAB_EXP_MAX_SECONDS:-3600}" LAB_MEMORY_MB="${LAB_MEMORY_MB:-65536}" LAB_DIRECTIONS="$D" \
@@ -188,6 +192,17 @@ case "${1:-}" in
   start) start ;;
   status) status ;;
   stop) shift; stop "$@" ;;
+  restart-trainer)
+             # Resubmit only the trainer (it resumes from its last checkpoint); pool, fleet and client keep running.
+             load_state
+             qstat "$TRAINER_JOB" >/dev/null 2>&1 && qstat -x -f "$TRAINER_JOB" | grep -q "job_state = [RQH]" && { log "trainer $TRAINER_JOB still running"; exit 1; }
+             mkdir -p "${S}/${TRAINER_RUN}" logs
+             submit_trainer
+             sed -i "s/^TRAINER_JOB=.*/TRAINER_JOB=${TRAINER_JOB%%.*}/" "$STATE"
+             if [ "${AUTO_STOP:-1}" = 1 ]; then
+               (setsid nohup env NAME="$NAME" POOL_SPEC="$POOL_SPEC" HPCSB_FLEET_SPEC="${HPCSB_FLEET_SPEC:-}" bash "$0" _autostop >> "${S}/${ROLLOUT_RUN}/autostop.log" 2>&1 < /dev/null &)
+               log "auto-stop re-armed for trainer ${TRAINER_JOB}"
+             fi ;;
   _autostop) load_state
              # The trainer has ended only when PBS SAYS so (job_state F / unknown job id). A qstat that cannot reach
              # the PBS server (outage, errno 15010) is not an ending: keep waiting, or a PBS outage would stop the
@@ -200,5 +215,5 @@ case "${1:-}" in
                sleep 300
              done
              log "trainer $TRAINER_JOB ended: stopping client, pool and fleet"; stop --services ;;
-  *) echo "usage: $0 start|status|stop [--drain] [--services]   (env: NAME, POOL_SPEC, HPCSB_FLEET_SPEC, ROUNDS_IN_FLIGHT, ...)"; exit 2 ;;
+  *) echo "usage: $0 start|status|stop [--drain] [--services]|restart-trainer   (env: NAME, POOL_SPEC, HPCSB_FLEET_SPEC, ROUNDS_IN_FLIGHT, ...)"; exit 2 ;;
 esac
