@@ -11,6 +11,7 @@
   experiments best                       the best recorded experiment (validation score of its submission)
   experiments tags                       every tag with its number of experiments and their best score
 """
+from __future__ import annotations
 import argparse, ast, hashlib, json, os, re, secrets, shutil, subprocess, sys, time
 from pathlib import Path
 
@@ -208,6 +209,38 @@ def sha256(f: Path) -> str:
     return h.hexdigest()
 
 
+FIELD_HINT = {"hypothesis": "the idea you tested and why you expected it to work",
+              "summary": "what you did, in a few sentences",
+              "details": "model, features, validation scheme, key settings and scores of variants",
+              "conclusion": "what you learned and what to try next or avoid"}
+PUBLIC_DIR = Path(os.environ.get("LAB_PUBLIC") or "/workspace/public")
+
+
+def _rows(f: Path) -> int | None:
+    """Data rows of a CSV (header excluded); quoted newlines handled for files up to 200 MB."""
+    import csv
+    try:
+        if f.stat().st_size <= 200e6:
+            with open(f, newline="", errors="replace") as fh:
+                return max(0, sum(1 for _ in csv.reader(fh)) - 1)
+        with open(f, "rb") as fh:
+            return max(0, sum(b.count(b"\n") for b in iter(lambda: fh.read(1 << 22), b"")) - 1)
+    except Exception:
+        return None
+
+
+def check_rows(f: Path) -> list[str]:
+    """A submission with fewer rows than sample_submission.csv cannot cover every test row."""
+    ref = PUBLIC_DIR / "sample_submission.csv"
+    if not ref.is_file():
+        return []
+    n, m = _rows(f), _rows(ref)
+    if n is not None and m is not None and n < m:
+        return [f"{f.name} has {n} rows, sample_submission.csv has {m} (one per test row): predict every row of "
+                "test.csv, in the format of sample_submission.csv"]
+    return []
+
+
 def validations(d: Path) -> list[dict]:
     out = []
     try:
@@ -244,55 +277,72 @@ def cmd_validate(a):
             pass
     if cap > 0 and d is not None:
         print(f"(validations used: {len(validations(d))} of {cap})")
+    print("(feedback only — nothing recorded; submit once with: experiments submit FILE --entry SCRIPT --hypothesis ... "
+          "--summary ... --details ... --conclusion ... --tags a,b; see experiments submit --help)")
     return rc
 
 
 def cmd_submit(a):
     d, c = exp_dir(), cfg()
     if d is None or not os.environ.get("LAB_EXP"):
-        print("experiments submit: only inside a lab experiment", file=sys.stderr); return 2
+        print("experiments submit: not inside a lab experiment (no LAB_EXP/LAB_STAGE); only an experiment's own "
+              "terminal can submit", file=sys.stderr); return 2
     if (d / ".submitted").exists():
-        print("experiments submit: this experiment has already submitted; it is finished. Stop now.", file=sys.stderr)
+        rid = (d / ".submitted").read_text().strip()
+        print(f"experiments submit: already submitted (record ID {rid}); an experiment submits once. Your experiment "
+              "is finished: stop here.", file=sys.stderr)
         return 2
     errs = []
     mn = int(c["min_field_chars"])
     for k in ("hypothesis", "summary", "details", "conclusion"):
-        if len((getattr(a, k) or "").strip()) < mn:
-            errs.append(f"--{k} must be at least {mn} characters")
+        n = len((getattr(a, k) or "").strip())
+        if n < mn:
+            errs.append(f"--{k} is {n} chars; write at least {mn}: {FIELD_HINT[k]}")
     sub = Path(a.submission)
     sub = (sub if sub.is_absolute() else Path.cwd() / sub)
     if not sub.is_file():
-        errs.append(f"no such file: {a.submission}")
+        errs.append(f"{a.submission}: no such file; give the path of your predictions CSV (relative to the current "
+                    f"directory or absolute), e.g. {d}/predictions.csv")
     elif not _inside(sub, d):
-        errs.append(f"submit a file from your own folder {d} (copy it there first)")
+        other = next((q for q in [sub.resolve().parent, *sub.resolve().parents] if q.name.startswith("exp_")), None)
+        errs.append((f"{a.submission} is in another experiment's folder ({other.name}); " if other else
+                     f"{a.submission} is outside your folder; ") + f"submit a file from {d} (write or copy it there)")
+    else:
+        errs += check_rows(sub)
     entry = Path(a.entry)
     entry_abs = entry if entry.is_absolute() else d / entry
-    if not entry_abs.is_file() or not _inside(entry_abs, d):
-        errs.append(f"--entry {a.entry}: no such file in your folder {d} (give the script that produced the file, "
-                    "relative to your folder)")
+    if not entry_abs.is_file():
+        errs.append(f"--entry {a.entry}: no such file in {d}; give the script that produced the file, relative to "
+                    "your folder, e.g. --entry train.py")
+    elif not _inside(entry_abs, d):
+        errs.append(f"--entry {a.entry} is outside your folder; give a script in {d}, relative to it, e.g. --entry train.py")
     keeps = []
     for k in a.keep or []:
         kp = Path(k)
         kp = kp if kp.is_absolute() else d / kp
-        if not kp.exists() or not _inside(kp, d):
-            errs.append(f"--keep {k}: no such file or folder in your folder {d}")
+        if not kp.exists():
+            errs.append(f"--keep {k}: no such file or folder in {d} (paths are relative to your folder)")
+        elif not _inside(kp, d):
+            errs.append(f"--keep {k} is outside your folder; keep only files in {d}")
         else:
             keeps.append(kp)
     if keeps:
         tot = sum(_size(k) for k in keeps)
         if tot > float(c["keep_max_mb"]) * 1e6:
-            errs.append(f"--keep: {tot / 1e6:.0f} MB in total, over the {float(c['keep_max_mb']):g} MB a record may "
-                        "keep; keep fewer or smaller files")
+            errs.append(f"--keep: {tot / 1e6:.0f} MB in total; a record keeps at most {float(c['keep_max_mb']):g} MB: "
+                        "keep fewer or smaller files")
     if sub.is_file() and sub.stat().st_size > float(c["submission_max_mb"]) * 1e6:
-        errs.append(f"{a.submission} is over {float(c['submission_max_mb']):g} MB")
+        errs.append(f"{a.submission} is {sub.stat().st_size / 1e6:.0f} MB; a submission may be at most "
+                    f"{float(c['submission_max_mb']):g} MB")
     if errs:
-        print("experiments submit: not submitted:\n  " + "\n  ".join(errs), file=sys.stderr)
+        print("experiments submit: NOT submitted (nothing recorded; fix and run it again):\n  - " + "\n  - ".join(errs),
+              file=sys.stderr)
         return 2
     out, err, rc, score, signed = grade(sub.resolve())
     sys.stdout.write(out); sys.stderr.write(err)
     if score is None or signed is None:
-        print("experiments submit: the file did not validate (see above), so nothing was submitted. Fix it and "
-              "submit again.", file=sys.stderr)
+        print(f"experiments submit: NOT submitted: {a.submission} did not validate (see the message above); fix the "
+              "file (every row of test.csv, in the format of sample_submission.csv) and submit again.", file=sys.stderr)
         return 1
     rid = new_id()
     rd = STAGE / rid
@@ -397,7 +447,8 @@ def cmd_show(a):
     for r in records():
         if r.get("id") == a.id:
             _show(r); return 0
-    print(f"experiments: no experiment {a.id}"); return 1
+    print(f"experiments show: no experiment {a.id}; ids are listed by `experiments list` (e.g. experiments show "
+          f"{next((r['id'] for r in records()), 'e3fa9c01d2')})"); return 1
 
 
 def cmd_best(a):
@@ -423,34 +474,101 @@ def cmd_tags(a):
     return 0
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(prog="experiments", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sp = ap.add_subparsers(dest="cmd", required=True)
-    p = sp.add_parser("submit", help="submit your experiment's predictions once; ends the experiment")
-    p.add_argument("submission")
-    p.add_argument("--entry", required=True, help="the script that produced the file, relative to your folder")
-    for k in ("hypothesis", "summary", "details", "conclusion"):
-        p.add_argument(f"--{k}", required=True)
-    p.add_argument("--tags", default="", help="comma-separated, e.g. lightgbm,target-encoding,feature-selection")
-    p.add_argument("--keep", action="append", help="a file or folder (e.g. cached features) to keep with the record")
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"{self.prog}: error: {message}\n(see `{self.prog} --help` for every option with an example)", file=sys.stderr)
+        sys.exit(2)
+
+
+SUBMIT_HELP = """Submit your experiment ONCE: validates FILE, records your experiment in the lab record (with your code, the
+entry point and any --keep files) and ENDS your experiment. A second submit is refused.
+
+FILE must predict every row of /workspace/public/test.csv, in the format of sample_submission.csv, and be in your
+own experiment folder. Your experiment is judged only on this file, graded on test rows you never see: submit the
+version you expect to generalize best, not just your best validation score. Every text field needs at least {mn}
+characters. A file that does not validate, or any other error, is reported and nothing is recorded: fix it and
+submit again.
+
+example:
+  experiments submit preds.csv --entry train.py \\
+    --hypothesis "LightGBM on target-encoded categoricals beats the one-hot baseline" \\
+    --summary "5-fold LightGBM with target encoding of the 6 categoricals; averaged fold models" \\
+    --details "lr 0.03, 2000 rounds, early stopping 100, num_leaves 63; CV 0.871, validate 0.868" \\
+    --conclusion "Target encoding +0.01 over one-hot; deeper trees overfit. Next: add count features" \\
+    --tags gbdt,lightgbm,target-encoding,cv5 --keep features.parquet"""
+
+
+def build_parser():
+    c = cfg()
+    mn, keep = int(c["min_field_chars"]), float(c["keep_max_mb"])
+    ap = _Parser(prog="experiments", formatter_class=argparse.RawDescriptionHelpFormatter,
+                 description="The lab record of this task: every finished experiment (from earlier rounds too) with "
+                             "its idea, write-up, validation score, code and kept files.",
+                 epilog="""commands (run `experiments COMMAND --help` for details):
+  list      one line per recorded experiment          e.g. experiments list --sort recent --limit 30 --tag gbdt
+  show      one experiment in full + paths of its code e.g. experiments show e3fa9c01d2
+  best      the experiment with the best validation score   e.g. experiments best
+  tags      every tag: how many experiments, best score       e.g. experiments tags
+  validate  a validation score for a file; records nothing    e.g. experiments validate preds.csv  (= validate preds.csv)
+  submit    record your experiment ONCE; ends it              e.g. experiments submit preds.csv --entry train.py ...""")
+    sp = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND", parser_class=_Parser)
+    p = sp.add_parser("submit", help="record your experiment once (ends it)", formatter_class=argparse.RawDescriptionHelpFormatter,
+                      description=SUBMIT_HELP.replace("{mn}", str(mn)))
+    p.add_argument("submission", metavar="FILE", help="your predictions CSV in your own folder, e.g. preds.csv")
+    p.add_argument("--entry", required=True, metavar="SCRIPT",
+                   help="the script that produced FILE, relative to your experiment folder, e.g. --entry train.py")
+    for k, ex in (("hypothesis", "LightGBM on target-encoded categoricals beats one-hot"),
+                  ("summary", "5-fold LightGBM with target encoding; averaged fold models"),
+                  ("details", "lr 0.03, 2000 rounds, num_leaves 63; CV 0.871, validate 0.868"),
+                  ("conclusion", "Target encoding +0.01; deeper trees overfit; next: count features")):
+        p.add_argument(f"--{k}", required=True, metavar="TEXT",
+                       help=f"{FIELD_HINT[k]} (at least {mn} chars), e.g. --{k} \"{ex}\"")
+    p.add_argument("--tags", default="", metavar="A,B",
+                   help="comma-separated tags for the approach (lowercased, spaces -> hyphens), e.g. --tags gbdt,nn,pretrained,feature-eng,cv5")
+    p.add_argument("--keep", action="append", metavar="PATH",
+                   help=f"a file or folder in your experiment folder to keep with the record for later experiments "
+                        f"(e.g. cached features); repeatable; at most {keep:g} MB in total, e.g. --keep feats.parquet")
     p.set_defaults(f=cmd_submit)
-    p = sp.add_parser("validate", help="the same as `validate FILE`: a validation score; records nothing")
-    p.add_argument("submission")
+    p = sp.add_parser("validate", help="a validation score for FILE; records nothing (same as `validate FILE`)",
+                      description="Score FILE on the validation set (hidden rows of the test set) and print score=...; "
+                                  "feedback only, nothing is recorded.\n\nexample:\n  experiments validate preds.csv",
+                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("submission", metavar="FILE", help="a predictions CSV (every row of test.csv, sample_submission.csv format)")
     p.add_argument("--hypothesis", help=argparse.SUPPRESS); p.add_argument("--conclusion", help=argparse.SUPPRESS)
     p.set_defaults(f=cmd_validate)
-    p = sp.add_parser("list", help="recorded experiments: --sort score (best first, default) or --sort recent")
+    p = sp.add_parser("list", help="one line per recorded experiment", formatter_class=argparse.RawDescriptionHelpFormatter,
+                      description="One line per recorded experiment: #seq, id, validation score, status, tags, "
+                                  "hypothesis and conclusion.\n\nexamples:\n  experiments list\n"
+                                  "  experiments list --sort recent --limit 50\n  experiments list --tag gbdt --tag cv5")
     # Lenient spellings (smoke 2026-12-12: an agent ran `--sort best`, got a usage error and concluded the record was
     # empty): best/top/scores -> score, new/newest/latest/time -> recent.
     p.add_argument("--sort", type=lambda v: {"best": "score", "top": "score", "scores": "score", "new": "recent",
                                              "newest": "recent", "latest": "recent", "time": "recent"}.get(v.lower(), v.lower()),
-                   choices=("score", "recent"), default="score")
-    p.add_argument("--limit", type=int, default=None, help="how many to show (default 20, 0 = all)")
-    p.add_argument("--tag", action="append", help="only experiments with this tag (repeatable)")
+                   choices=("score", "recent"), default="score",
+                   help="score = best validation score first (default); recent = newest first, e.g. --sort recent")
+    p.add_argument("--limit", type=int, default=None, metavar="N",
+                   help=f"how many lines (default {int(c['list_limit'])}, 0 = all), e.g. --limit 50")
+    p.add_argument("--tag", action="append", metavar="T", help="only experiments with this tag; repeat to require several, e.g. --tag gbdt")
     p.set_defaults(f=cmd_list)
-    p = sp.add_parser("show"); p.add_argument("id"); p.set_defaults(f=cmd_show)
-    sp.add_parser("best").set_defaults(f=cmd_best)
-    sp.add_parser("tags").set_defaults(f=cmd_tags)
-    a = ap.parse_args(argv)
+    p = sp.add_parser("show", help="one experiment in full, with the paths of its code and kept files",
+                      description="One experiment in full: hypothesis, summary, details, conclusion, score, tags, and "
+                                  "the paths of its entry point, code, kept files and submission (read and reuse them)."
+                                  "\n\nexample:\n  experiments show e3fa9c01d2", formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("id", metavar="ID", help="an experiment id from `experiments list`, e.g. e3fa9c01d2")
+    p.set_defaults(f=cmd_show)
+    sp.add_parser("best", help="the experiment with the best validation score",
+                  description="The recorded experiment with the best validation score, in full (like show).\n\n"
+                              "example:\n  experiments best", formatter_class=argparse.RawDescriptionHelpFormatter).set_defaults(f=cmd_best)
+    sp.add_parser("tags", help="every tag with its number of experiments and best score",
+                  description="Every tag (yours and the system's: libraries used, cpu/gpu) with how many experiments "
+                              "carry it and their best validation score.\n\nexample:\n  experiments tags",
+                  formatter_class=argparse.RawDescriptionHelpFormatter).set_defaults(f=cmd_tags)
+    return ap
+
+
+def main(argv=None):
+    a = build_parser().parse_args(argv)
     return a.f(a)
 
 

@@ -16,6 +16,9 @@ def load(monkeypatch, tmp_path, exp="exp_abc"):
     monkeypatch.setenv("LAB_DIR", str(lab))
     monkeypatch.setenv("LAB_EXP", exp)
     monkeypatch.setenv("LAB_STAGE", str(d / ".records"))
+    pub = tmp_path / "public"; pub.mkdir(exist_ok=True)
+    (pub / "sample_submission.csv").write_text("id,pred\n1,0\n")
+    monkeypatch.setenv("LAB_PUBLIC", str(pub))
     # fake grader on PATH: a valid signed score unless the file name contains "bad"
     b = tmp_path / "bin"; b.mkdir(exist_ok=True)
     v = b / "validate"
@@ -60,15 +63,17 @@ def test_submit_once_and_marker(monkeypatch, tmp_path, capsys):
     assert r["entry"] == "train.py" and "train.py" in r["code"]
     assert (recs[0].parent / "sub.csv").is_file() and len(r["sha256"]) == 64
     assert "finished" in capsys.readouterr().out
+    rid = recs[0].parent.name
     assert m.main(submit_args()) == 2  # second submit refused
+    assert f"already submitted (record ID {rid}); an experiment submits once" in capsys.readouterr().err
     assert len(list((d / ".records").glob("*/record.json"))) == 1
 
 
 def test_min_field_lengths_and_entry(monkeypatch, tmp_path, capsys):
     m, lab, d = load(monkeypatch, tmp_path)
     write_exp(d)
-    assert m.main(submit_args(h="short")) == 2
-    assert "--hypothesis must be at least 20" in capsys.readouterr().err
+    assert m.main(submit_args(c="learned a lot")) == 2
+    assert "--conclusion is 13 chars; write at least 20: what you learned and what to try next" in capsys.readouterr().err
     assert m.main(submit_args(entry="missing.py")) == 2
     assert m.main(submit_args(entry="../../etc.py")) == 2
     assert not (d / ".submitted").exists() and not list((d / ".records").glob("*"))
@@ -83,12 +88,13 @@ def test_invalid_file_not_recorded(monkeypatch, tmp_path):
     assert m.main(submit_args()) == 0  # can still submit a valid file
 
 
-def test_file_outside_folder_refused(monkeypatch, tmp_path):
+def test_file_outside_folder_refused(monkeypatch, tmp_path, capsys):
     m, lab, d = load(monkeypatch, tmp_path)
     write_exp(d)
     other = tmp_path / "ws" / "exp_other"; other.mkdir()
     (other / "s.csv").write_text("id,pred\n1,0.9\n")
     assert m.main(submit_args(f=str(other / "s.csv"))) == 2
+    assert f"is in another experiment's folder (exp_other); submit a file from {d}" in capsys.readouterr().err
 
 
 def test_keep_and_cap(monkeypatch, tmp_path, capsys):
@@ -97,7 +103,7 @@ def test_keep_and_cap(monkeypatch, tmp_path, capsys):
     (d / "feats").mkdir(); (d / "feats" / "emb.npy").write_bytes(b"0" * 1000)
     (d / "big.npy").write_bytes(b"0" * 2_000_000)
     assert m.main(submit_args(keep=["big.npy"])) == 2
-    assert "over the 1 MB" in capsys.readouterr().err
+    assert "a record keeps at most 1 MB" in capsys.readouterr().err
     assert m.main(submit_args(keep=["feats"])) == 0
     rd = next((d / ".records").glob("*/record.json")).parent
     r = json.loads((rd / "record.json").read_text())
@@ -182,7 +188,9 @@ def test_validate_records_nothing_and_cap(monkeypatch, tmp_path, capsys):
     m, lab, d = load(monkeypatch, tmp_path)
     write_exp(d)
     assert m.main(["validate", "sub.csv"]) == 0
-    assert "score=0.75" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "score=0.75" in out
+    assert out.strip().splitlines()[-1].startswith("(feedback only — nothing recorded; submit once with: experiments submit FILE --entry")
     assert not list((d / ".records").glob("*")) and not list((lab / "store").glob("*"))
     assert len(m.validations(d)) == 1
     cfg = json.loads((lab / "config.json").read_text()); cfg["validate_cap"] = 2
@@ -199,3 +207,43 @@ def test_nosub_record(monkeypatch, tmp_path):
     assert r["status"] == "no-submission" and r["score"] is None
     assert "12 model calls" in r["summary"] and "last validation score 0.75" in r["summary"]
     assert "train.py" in r["code"]
+
+
+def test_rows_check(monkeypatch, tmp_path, capsys):
+    m, lab, d = load(monkeypatch, tmp_path)
+    write_exp(d)
+    (tmp_path / "public" / "sample_submission.csv").write_text("id,pred\n1,0\n2,0\n3,0\n")
+    assert m.main(submit_args()) == 2
+    assert "sub.csv has 1 rows, sample_submission.csv has 3 (one per test row): predict every row of test.csv" in capsys.readouterr().err
+
+
+def test_help_documents_everything(monkeypatch, tmp_path, capsys):
+    m, lab, d = load(monkeypatch, tmp_path)
+    with pytest.raises(SystemExit):
+        m.main(["--help"])
+    top = capsys.readouterr().out
+    for c in ("submit", "validate", "list", "show", "best", "tags"):
+        assert f"e.g. experiments {c}" in top
+    with pytest.raises(SystemExit):
+        m.main(["submit", "--help"])
+    h = " ".join(capsys.readouterr().out.split())
+    for flag in ("--entry", "--hypothesis", "--summary", "--details", "--conclusion", "--tags", "--keep"):
+        assert f"e.g. {flag}" in h, flag
+    for phrase in ("ENDS your experiment", "every row of /workspace/public/test.csv", "sample_submission.csv",
+                   "own experiment folder", "at least 20", "relative to your experiment folder", "at most 1 MB",
+                   "example:"):
+        assert phrase in h, phrase
+    for c, flags in (("list", ("--sort", "--limit", "--tag")), ("show", ("ID",)), ("validate", ("FILE",)),
+                     ("best", ()), ("tags", ())):
+        with pytest.raises(SystemExit):
+            m.main([c, "--help"])
+        h = capsys.readouterr().out
+        assert "example" in h and all(f in h for f in flags)
+
+
+def test_missing_flag_points_to_help(monkeypatch, tmp_path, capsys):
+    m, lab, d = load(monkeypatch, tmp_path)
+    with pytest.raises(SystemExit):
+        m.main(["submit", "sub.csv", "--hypothesis", LONG])
+    err = capsys.readouterr().err
+    assert "--entry" in err and "experiments submit --help" in err
