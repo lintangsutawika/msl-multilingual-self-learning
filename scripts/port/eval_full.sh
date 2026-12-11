@@ -14,12 +14,14 @@
 # EVAL_TASKS=a,b,c (a subset of those). Knobs (defaults): LAB_K=4 LAB_M=4 LAB_EXP_MAX_SECONDS=3600 LAB_EXP_MAX_ITER=200
 # LAB_MEMORY_MB=16384 (the task's 16 GB) ROUNDS_IN_FLIGHT=20 SLOTS_PER_HOST=5 (hosts = ceil(in flight / slots))
 # EVAL_WALLTIME=14:00:00 (73 rounds x ~2.5 h / 20 in flight ~ 10 h, + pool start and margin) POOL_TEMPLATE,
-# FLEET_TEMPLATE (spec templates: the 9B eval pool / fleet).
+# FLEET_TEMPLATE (spec templates: the 9B eval pool / fleet), LLM_TIMEOUT (default: the pool template's msl.llm_timeout, else 60).
+# Qwen3.8-27B base: POOL_TEMPLATE=configs/pool/msl-pool-27b-eval.json (1 node x 8 TP1, model-card sampling, think-split
+#   chat template; see the spec _comment), e.g. POOL_TEMPLATE=configs/pool/msl-pool-27b-eval.json scripts/port/eval_full.sh full-base-27b base 0
 # Output: /groups/gai51740/aci18914wh/msl/runs/<eval name>/{trials,spool,validate,spec}; score with
 #   python3 ~/wbq/lab/fullscore.py <eval name> [<eval name> ...]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-[ $# -ge 3 ] || { sed -n '2,20p' "$0"; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,22p' "$0"; exit 2; }
 NAME=$1; CKPT=$2; VER=$3; ROUNDS=${4:-1}
 export PATH=/opt/pbs/bin:$PATH
 umask 022   # the fleet spec must be readable by the sandbox hosts' jobs (see configs/sandboxhost/msl-fleet.json)
@@ -64,8 +66,11 @@ json.dump(f, open(f"{out}/fleet.json", "w"), indent=1)
 PY
 chmod 644 "$SPEC/pool.json" "$SPEC/fleet.json"
 tr , "\\n" <<< "$TASKS" > "$SPEC/tasks.txt"   # the scorer (fullscore.py) counts a task without a finished round as 0
+# Agent-side timeout of one model call (lab_runner default 60 s): the pool template's "msl": {"llm_timeout": s} unless
+# LLM_TIMEOUT is set (the 27B's long thinking calls exceed 60 s; a timed-out call is retried from scratch).
+LLM_TO=${LLM_TIMEOUT:-$(python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("msl") or {}).get("llm_timeout", 0))' "$SPEC/pool.json")}
 [ "$CKPT" = base ] && CKPT_LOG="base ($(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["policy"]["path"])' "$SPEC/pool.json"))" || CKPT_LOG=$CKPT
-echo "$(date) eval $NAME: $CKPT_LOG as v$VER, $NT tasks x $ROUNDS rounds, $INFLIGHT in flight on $HOSTS hosts x $SLOTS, walltime $WALL"
+echo "$(date) eval $NAME: $CKPT_LOG as v$VER, $NT tasks x $ROUNDS rounds, $INFLIGHT in flight on $HOSTS hosts x $SLOTS, walltime $WALL, llm timeout ${LLM_TO}s (0 = agent default 60)"
 
 env SANDBOX=hpcsb DISPATCH_LAB=1 LAB_FINAL=best LAB_K="${LAB_K:-4}" LAB_M="${LAB_M:-4}" \
   LAB_EXP_MAX_ITER="${LAB_EXP_MAX_ITER:-200}" LAB_EXP_MAX_SECONDS="${LAB_EXP_MAX_SECONDS:-3600}" LAB_MEMORY_MB="${LAB_MEMORY_MB:-16384}" \
@@ -74,7 +79,7 @@ env SANDBOX=hpcsb DISPATCH_LAB=1 LAB_FINAL=best LAB_K="${LAB_K:-4}" LAB_M="${LAB
   DISPATCH_TASKS="$TASKS" DISPATCH_TASKS_DIR="$TL/all" SCORE_KEYS_DIR="$TL/all" \
   AGENT_TIMEOUT_MULTIPLIER="${AGENT_TIMEOUT_MULTIPLIER:-1}" TRIAL_MAX_SECONDS="${TRIAL_MAX_SECONDS:-14400}" EPISODE_BUDGET=0 MAX_ITERATIONS=500 TRIAL_MAX_STEPS=500 \
   DISPATCH_TRIAL_TIMEOUT="${DISPATCH_TRIAL_TIMEOUT:-21600}" DISPATCH_ROUNDS="$ROUNDS" DISPATCH_MAX_CONCURRENT="$INFLIGHT" DISPATCH_LAUNCH_BATCH=10 \
-  CONDENSER_MAX_EVENTS=120 MAX_GEN_TOKENS=16384 TERMINAL_MAX_TIMEOUT="${TERMINAL_MAX_TIMEOUT:-600}" \
+  LLM_TIMEOUT="$LLM_TO" CONDENSER_MAX_EVENTS=120 MAX_GEN_TOKENS=16384 TERMINAL_MAX_TIMEOUT="${TERMINAL_MAX_TIMEOUT:-600}" \
   POOL_SPEC="$SPEC/pool.json" HPCSB_FLEET_SPEC="$SPEC/fleet.json" EVAL_CKPT="$CKPT" EVAL_VER="$VER" EVAL_WALLTIME="$WALL" \
   qsub -N "evf-$NAME" -j oe -o logs/ -P gai51740 -q R9920261300 -V -v RTYPE=rt_HC -l select=1 -l walltime="$WALL" \
   scripts/port/eval_full_job.sh
