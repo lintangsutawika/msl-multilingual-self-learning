@@ -17,6 +17,8 @@
 #   LITE_VALIDATE=0      1 = keep the `validate` oracle (valsplit data, host grader, validate workflow in the
 #                        instruction); 0 = MLExpert: no oracle, the agent validates on its own split
 #   AGENT_HOURS=12       agent wall-clock budget (task.toml [agent] timeout_sec); MAX_ITERATIONS=3000 agent steps
+#   LITE_AUTO_CONTINUE=1 when the agent ends its conversation early, tell it the time/steps left and continue it (same
+#                        conversation; steps count across continuations); LITE_MAX_CONTINUES=50, LITE_MIN_REMAINING_S=600
 #   CMD_MINUTES=30       TERMINAL_MAX_TIMEOUT / 60: longest a single command blocks (the instruction says so)
 #   GPU_STACK=torch      torch = CUDA PyTorch baked into the task image (needs its prepared image: see below); none
 #   IN_FLIGHT            runs at once (default all: tasks x runs); HOSTS = ceil(IN_FLIGHT / 8) rt_HF sandbox hosts
@@ -101,12 +103,14 @@ LLM_TO=${LLM_TIMEOUT:-$(python3 -c 'import json,sys; print((json.load(open(sys.a
 cat > "$SPEC/protocol.txt" <<EOF
 eval $NAME: $CKPT_LOG as v$VER; tasks $TV ($NT tasks) x $RUNS runs; validate oracle $([ "$VAL" = 1 ] && echo ON || echo OFF)
 agent: src.rollout.openhands_agent:LiteOpenHandsSDK, MAX_ITERATIONS $STEPS, agent timeout ${AGENT_S}s, trial kill ${TRIAL_TO}s,
-  condenser 120 events, terminal cap $(( CMDMIN * 60 ))s, llm timeout ${LLM_TO}s (0 = 60), max gen tokens 16384
+  auto-continue ${LITE_AUTO_CONTINUE:-1} (max ${LITE_MAX_CONTINUES:-50}, min remaining ${LITE_MIN_REMAINING_S:-600}s), condenser 120 events, terminal cap $(( CMDMIN * 60 ))s, llm timeout ${LLM_TO}s (0 = 60), max gen tokens 16384
 sandboxes: fleet $SPEC/fleet.json ($HOSTS rt_HF hosts x $SLOTS, 1 GPU + 20 CPUs + 220 GB each), $INFLIGHT in flight; walltime $WALL
 EOF
 cat "$SPEC/protocol.txt"
 
 env SANDBOX=hpcsb DISPATCH_AGENT=src.rollout.openhands_agent:LiteOpenHandsSDK LITE_VALIDATE="$VAL" \
+  LITE_AUTO_CONTINUE="${LITE_AUTO_CONTINUE:-1}" LITE_AGENT_SECONDS="$AGENT_S" LITE_MAX_CONTINUES="${LITE_MAX_CONTINUES:-50}" \
+  LITE_MIN_REMAINING_S="${LITE_MIN_REMAINING_S:-600}" DISPATCH_AGENT_ENV=LITE_AUTO_CONTINUE,LITE_AGENT_SECONDS,LITE_MAX_CONTINUES,LITE_MIN_REMAINING_S \
   LAB_DIRECTIONS="$TV/metric_directions.json" RUN_NAME="$NAME" DISPATCH_STOP_AFTER_VALIDATES=0 \
   DISPATCH_TASKS="$TASKS" DISPATCH_TASKS_DIR="$TV" SCORE_KEYS_DIR="$TV" \
   AGENT_TIMEOUT_MULTIPLIER=1 TRIAL_MAX_SECONDS="$AGENT_S" EPISODE_BUDGET=0 MAX_ITERATIONS="$STEPS" TRIAL_MAX_STEPS="$STEPS" \

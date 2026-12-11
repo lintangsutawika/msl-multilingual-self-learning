@@ -247,6 +247,9 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
         "--ae", f"LLM_BASE_URL={base}",
         "--ae", f"LLM_MODEL=litellm_proxy/{a.model}",
         "--ae", f"MAX_ITERATIONS={a.max_iterations}",
+        # DISPATCH_AGENT_ENV=K1,K2: pass these dispatcher env vars to the in-sandbox agent (e.g. LITE_AUTO_CONTINUE)
+        *[x for k in os.environ.get("DISPATCH_AGENT_ENV", "").split(",") if k and k in os.environ
+          for x in ("--ae", f"{k}={os.environ[k]}")],
         *(["--ae", f"CONDENSER_MAX_EVENTS={a.condenser_max_events}"] if a.condenser_max_events else []),
         *(["--ae", f"TERMINAL_MAX_TIMEOUT={a.terminal_max_timeout}"] if a.terminal_max_timeout else []),
         *(["--ae", f"LLM_TIMEOUT={a.llm_timeout}"] if a.llm_timeout else []),

@@ -64,6 +64,16 @@ NOVAL_WORKFLOW = """# Workflow
 - Only `/workspace/predictions.csv` is graded.
 """
 
+LAB_RESOURCES = """# Resources
+
+- Hardware: one NVIDIA H200 GPU (141 GB), {cpus} CPU cores and {mem} GB of RAM for this whole lab round. The other
+  experiments of your phase run at the same time on the same machine and the SAME GPU: keep your GPU memory to about
+  a quarter of it (~35 GB) and your CPU use to about a quarter of the cores (e.g. n_jobs=5, num_workers<=4).
+- Software: Python 3.12 with pandas, numpy, scipy and scikit-learn{torch}.
+  Install anything else with `pip install <package>` (internet access is available).
+- At most {steps} agent steps (tool calls) per experiment.
+"""
+
 VAL_WORKFLOW_NOTE = """
 {resources}"""
 
@@ -77,6 +87,10 @@ def render_instruction(text: str, a) -> str:
                            torch=(", and PyTorch / torchvision / torchaudio with CUDA (they use the GPU)"
                                   if a.gpu_stack == "torch" else
                                   "; `pip install torch torchvision` installs CUDA builds that use the GPU"))
+    if a.lab:
+        res = LAB_RESOURCES.format(cpus=a.cpus, mem=a.memory_gb, steps=a.max_steps,
+                                   torch=(", and PyTorch / torchvision / torchaudio with CUDA (they use the GPU)"
+                                          if a.gpu_stack == "torch" else ""))
     if a.validate == "off":
         return text[:i + 1] + NOVAL_WORKFLOW.format(resources=res)
     tail = text[i + 1:]
@@ -135,11 +149,15 @@ def main() -> int:
     ap.add_argument("--storage-gb", type=int, default=500)
     ap.add_argument("--gpu-stack", choices=("torch", "none"), default="torch")
     ap.add_argument("--tier", default="low")
+    ap.add_argument("--lab", action="store_true", help="lab-format variant (scripts/port/eval_lite_lab.sh): validate on; "
+                    "Resources section for parallel experiments sharing the GPU; --max-steps = per experiment")
     ap.add_argument("--force", action="store_true", help="rebuild an existing variant")
     a = ap.parse_args()
+    if a.lab:
+        a.validate = "on"
     src = Path(a.src)
-    name = (f"{'noval' if a.validate == 'off' else 'val'}-{a.agent_hours:g}h{'-torch' if a.gpu_stack == 'torch' else ''}"
-            + (f"-{a.max_steps}steps" if a.max_steps != 3000 else "") + (f"-cmd{a.cmd_minutes}m" if a.cmd_minutes != 30 else "")
+    name = (("lab-" if a.lab else "") + f"{'noval' if a.validate == 'off' else 'val'}-{a.agent_hours:g}h{'-torch' if a.gpu_stack == 'torch' else ''}"
+            + (f"-{a.max_steps}steps" if a.max_steps != (375 if a.lab else 3000) else "") + (f"-cmd{a.cmd_minutes}m" if a.cmd_minutes != 30 else "")
             + (f"-{a.cpus}cpu-{a.memory_gb}gb" if (a.cpus, a.memory_gb) != (20, 220) else ""))
     dst = Path(a.dst or src.parent / "mlebench-tasks-lite" / name)
     tiers = json.load(open(src / "tiers.json"))
