@@ -71,11 +71,44 @@ def _rollback_points(dirs: list[Path]) -> set[Path]:
     return keep
 
 
+def _publish_adapter(args, rollout_id: int, adapter: Path) -> None:
+    """LoRA without a merged export (no --save-hf): copy the HF PEFT adapter (adapter_config.json +
+    adapter_model.*) of <save>/iter_N/adapter to <run>/hf/step_N and publish that; the pool hot-loads it as an
+    adapter (src/pool/msl_pool.py load_adapter). The Megatron iter_N dirs (native shards + optimizer) are pruned
+    by KEEP_CKPT independently."""
+    files = [f for f in adapter.iterdir() if f.name == "adapter_config.json" or f.name.startswith("adapter_model.")]
+    if not any(f.name.startswith("adapter_model.") for f in files):
+        _log(f"no adapter_model.* in {adapter}; not publishing")
+        return
+    run_dir = Path(args.save).parent
+    hf = run_dir / "hf" / f"step_{rollout_id}"
+    tmp = hf.with_name(hf.name + ".tmp")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    for f in files:
+        shutil.copy(f, tmp / f.name)
+    shutil.rmtree(hf, ignore_errors=True)
+    os.replace(tmp, hf)
+    try:
+        prev = int(json.loads((run_dir / "LATEST").read_text())["version"])
+    except Exception:
+        prev = 0
+    version = max(rollout_id + 1, prev + 1)
+    _publish(run_dir, version, hf)
+    _log(f"published LoRA adapter v{version} -> {hf}")
+    old = [d for d in hf.parent.glob("step_*") if d != hf]
+    protect = _rollback_points(old)
+    _prune([d for d in old if d.resolve() not in protect], int(os.environ.get("KEEP_HF", "3")) - 1, {hf.resolve()})
+
+
 def post_save(args, rollout_id: int, checkpoint_dir, hf_checkpoint_dir) -> None:
     ckpt = Path(checkpoint_dir)
     _prune([d for d in ckpt.parent.glob("iter_*") if d != ckpt], int(os.environ.get("KEEP_CKPT", "1")) - 1, set())
     if hf_checkpoint_dir is None:
-        return  # critic save
+        adapter = ckpt / "adapter"
+        if int(os.environ.get("LORA_RANK", "0") or 0) > 0 and (adapter / "adapter_config.json").exists():
+            _publish_adapter(args, rollout_id, adapter)
+        return  # critic save (or a LoRA adapter, published above)
     hf = Path(hf_checkpoint_dir)
     if not any(hf.glob("*.safetensors")):
         _log(f"no weights in {hf}; not publishing")
