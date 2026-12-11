@@ -138,7 +138,9 @@ def main() -> int:
     ap.add_argument("--force", action="store_true", help="rebuild an existing variant")
     a = ap.parse_args()
     src = Path(a.src)
-    name = f"{'noval' if a.validate == 'off' else 'val'}-{a.agent_hours:g}h{'-torch' if a.gpu_stack == 'torch' else ''}"
+    name = (f"{'noval' if a.validate == 'off' else 'val'}-{a.agent_hours:g}h{'-torch' if a.gpu_stack == 'torch' else ''}"
+            + (f"-{a.max_steps}steps" if a.max_steps != 3000 else "") + (f"-cmd{a.cmd_minutes}m" if a.cmd_minutes != 30 else "")
+            + (f"-{a.cpus}cpu-{a.memory_gb}gb" if (a.cpus, a.memory_gb) != (20, 220) else ""))
     dst = Path(a.dst or src.parent / "mlebench-tasks-lite" / name)
     tiers = json.load(open(src / "tiers.json"))
     tasks = sorted(t for t, tier in tiers.items() if tier == a.tier)
