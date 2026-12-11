@@ -34,6 +34,7 @@
 #                      run 14: 3 = 12h on 4h tasks); keep DISPATCH_TRIAL_TIMEOUT above the result
 #   TRIAL_MAX_SECONDS  >0: the budget note also shows the wall-clock time left (set = task timeout x multiplier)
 #   LLM_TIMEOUT        agent-side timeout of one model call, seconds (default 0 = the agent's 60)
+#   DISPATCH_AGENT     harbor agent import path for non-lab trials (default src.rollout.openhands_agent:CondensingOpenHandsSDK)
 #   CONDENSER_MAX_EVENTS  agent summarizes older history past this many events (default 120; 0 = off)
 #   MAX_GEN_TOKENS     cap on tokens per model call, set by the forwarder (default 16384; 0 = no cap)
 #   TERMINAL_MAX_TIMEOUT  cap on how long one agent terminal action may block, seconds (default 1800; 0 = no cap)
@@ -292,6 +293,7 @@ if [ -n "${DISPATCH_TASKS:-}" ]; then
     --max-concurrent "${DISPATCH_MAX_CONCURRENT:-2}" --max-iterations "${MAX_ITERATIONS:-200}" --trial-timeout "${DISPATCH_TRIAL_TIMEOUT:-14400}" \
     --rounds "${DISPATCH_ROUNDS:-1}" --stop-after-validates "${DISPATCH_STOP_AFTER_VALIDATES:-0}" --condenser-max-events "${CONDENSER_MAX_EVENTS:-120}" --terminal-max-timeout "${TERMINAL_MAX_TIMEOUT:-1800}" \
     --agent-timeout-multiplier "${AGENT_TIMEOUT_MULTIPLIER:-0}" --llm-timeout "${LLM_TIMEOUT:-0}" \
+    $( [ -n "${DISPATCH_AGENT:-}" ] && echo --agent "$DISPATCH_AGENT" ) \
     $( [ "${DISPATCH_SHUFFLE:-0}" = 1 ] && echo --shuffle ) $( [ -n "${SEED:-}" ] && echo --seed "$SEED" ) \
     > "${LOG_DIR}/dispatch.log" 2>&1 &
   DISP_PID=$!; PIDS+=("$DISP_PID")

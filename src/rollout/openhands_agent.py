@@ -100,3 +100,17 @@ class LabOpenHandsSDK(CondensingOpenHandsSDK):
                                "mv /usr/local/bin/validate /usr/local/bin/validate.orig && "
                                "install -m 755 /tmp/msl-validate-wrapper /usr/local/bin/validate; fi",
                                user="root")
+
+
+class LiteOpenHandsSDK(CondensingOpenHandsSDK):
+    """MLE-bench Lite, MLExpert protocol (scripts/port/eval_lite.sh): the single-agent condensing runner. Unless
+    LITE_VALIDATE=1 (in the dispatcher's environment), the task image's validation oracle is removed before the agent
+    starts (the `validate` command, its root helper and sudo rule, the /workspace/validate.py stub), so the agent must
+    validate on its own split; the instruction (scripts/port/make_lite_tasks.py --validate off) does not mention it."""
+
+    async def install(self, environment) -> None:
+        await super().install(environment)
+        if os.environ.get("LITE_VALIDATE", "0") != "1":
+            await environment.exec(command="rm -f /usr/local/bin/validate /usr/local/bin/validate-root "
+                                   "/usr/local/bin/validate.orig /workspace/validate.py /etc/sudoers.d/validate",
+                                   user="root")
