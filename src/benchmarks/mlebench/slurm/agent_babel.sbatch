@@ -92,22 +92,30 @@ if [ -n "${LLM_ENV_FILE:-}" ]; then
   # line or job config. No GPU needed (agent_babel_remote.sbatch).
   log "host=$(hostname) model=${MODEL} (remote, ${LLM_PREFIX:?set LLM_PREFIX, e.g. QWEN9B}) port=${PORT} tasks=${todo[*]}"
   # Our own proxy must be the one answering: if PORT is taken (another job's proxy on this node), the bind fails and
-  # a reachable port would be someone else's, which goes away with that job. So: the proxy must still be running
-  # after the check, else try another port.
+  # a reachable port would be someone else's, which goes away with that job. So the proxy writes READY only after it
+  # has bound the port; until then (or if it exits) nothing is asked of the port, and a failed bind tries another.
   PROXY=
-  trap '[ -n "$PROXY" ] && kill $PROXY 2>/dev/null' EXIT
+  READY="${JOBS_DIR}/proxy-${TAG}.ready"
+  trap '[ -n "$PROXY" ] && kill $PROXY 2>/dev/null; rm -f "$READY"' EXIT
   trap 'exit 143' TERM INT
   ok=""
   for try in 1 2 3 4 5; do
+    rm -f "$READY"
     MAX_GEN_TOKENS="$MAX_GEN_TOKENS" .venv/bin/python -m src.relay.local_proxy --port "$PORT" --env-file "$LLM_ENV_FILE" \
-      --prefix "$LLM_PREFIX" >> "${JOBS_DIR}/proxy-${TAG}.log" 2>&1 &
+      --prefix "$LLM_PREFIX" --ready-file "$READY" >> "${JOBS_DIR}/proxy-${TAG}.log" 2>&1 &
     PROXY=$!
-    for _ in $(seq 1 30); do
+    for _ in $(seq 1 60); do
       kill -0 $PROXY 2>/dev/null || break
-      curl -sf "http://127.0.0.1:${PORT}/v1/models" >/dev/null 2>&1 && { ok=1; break; }
-      sleep 2
+      [ -s "$READY" ] && break
+      sleep 1
     done
-    sleep 1
+    if [ -s "$READY" ]; then
+      for _ in $(seq 1 30); do
+        kill -0 $PROXY 2>/dev/null || break
+        curl -sf "http://127.0.0.1:${PORT}/v1/models" >/dev/null 2>&1 && { ok=1; break; }
+        sleep 2
+      done
+    fi
     if [ -n "$ok" ] && kill -0 $PROXY 2>/dev/null; then break; fi
     ok=""; kill $PROXY 2>/dev/null; wait $PROXY 2>/dev/null
     log "proxy could not serve on port ${PORT}; trying another"

@@ -85,12 +85,16 @@ stage_public() {
     stage_entry "$(printf '%s %s' "$src" "$(stat -c %Y "$src")" | sha1sum | cut -c1-16)" "$(du -sk "$src" | cut -f1)" \
         cp -a "$src" || { echo "    stage: using the shared disk"; STAGED=$src; SFD=; }
 }
-# An archive on the data server (path relative to its root): downloaded and checked once per node.
+# stage_url REL [SHA256 UNPACKED_BYTES]: an archive on the data server (path relative to its root), downloaded and
+# checked once per node. SHA256 and size come from task.toml (pack writes them), so a node that already holds the
+# archive needs no server; only tasks packed before that ask the server for them.
 DS=(.venv/bin/python -m src.benchmarks.mlebench.datasource)
 stage_url() {
-    local rel=$1 info sha bytes
-    info=$("${DS[@]}" info "$rel") || return 1
-    read -r sha bytes <<< "$info"
+    local rel=$1 sha=${2:-} bytes=${3:-} info
+    if [ -z "$sha" ] || [ -z "$bytes" ]; then
+        info=$("${DS[@]}" info "$rel") || return 1
+        read -r sha bytes <<< "$info"
+    fi
     stage_entry "$(printf 'url %s %s' "$rel" "$sha" | sha1sum | cut -c1-16)" $(( bytes / 1024 + 1 )) \
         "${DS[@]}" fetch "$rel" --sha256 "$sha" --dest
 }
@@ -99,15 +103,16 @@ for TASK in "$@"; do
     TASK=$(realpath "$TASK")
     NAME=$(basename "$TASK")
     # Data locations: local paths (public_data, val_answers) or archives on a data server (*_url).
-    IFS='|' read -r PUB PUB_URL VAL VAL_URL < <(.venv/bin/python -c 'import sys,tomllib
+    IFS='|' read -r PUB PUB_URL PUB_SHA PUB_BYTES VAL VAL_URL VAL_SHA VAL_BYTES < <(.venv/bin/python -c 'import sys,tomllib
 m = tomllib.load(open(sys.argv[1], "rb")).get("metadata", {})
-print(*(m.get(k, "") for k in ("public_data", "public_data_url", "val_answers", "val_answers_url")), sep="|")' "$TASK/task.toml")
+print(*(m.get(f"{d}{s}", "") for d in ("public_data", "val_answers") for s in ("", "_url", "_sha256", "_unpacked_bytes")),
+      sep="|")' "$TASK/task.toml")
     PFD=; VFD=
     if [ -n "$PUB_URL" ]; then
-        stage_url "$PUB_URL" || { echo "SKIP $NAME: could not download its public data ($PUB_URL)"; rc=1; continue; }
+        stage_url "$PUB_URL" "$PUB_SHA" "$PUB_BYTES" || { echo "SKIP $NAME: could not download its public data ($PUB_URL)"; rc=1; continue; }
         PUB=$STAGED; PFD=$SFD
         if [ -n "$VAL_URL" ]; then
-            stage_url "$VAL_URL" || { echo "SKIP $NAME: could not download its validation answers"; exec {PFD}>&-; rc=1; continue; }
+            stage_url "$VAL_URL" "$VAL_SHA" "$VAL_BYTES" || { echo "SKIP $NAME: could not download its validation answers"; exec {PFD}>&-; rc=1; continue; }
             VAL=$STAGED; VFD=$SFD
         fi
     else

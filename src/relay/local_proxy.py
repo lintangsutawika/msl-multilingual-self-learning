@@ -57,8 +57,7 @@ def make_handler(base: urllib.parse.SplitResult, key: str, max_gen: int):
         def _forward(self):
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0)) if self.command == "POST" else None
             path = self.path
-            if path.startswith("/v1"):
-                path = path[3:]
+            path = path.removeprefix("/v1")
             if body and max_gen and path.rstrip("/") in ("/chat/completions", "/completions"):
                 try:
                     req = json.loads(body)
@@ -114,16 +113,23 @@ def main() -> None:
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--env-file", required=True)
     ap.add_argument("--prefix", required=True, help="variable prefix in the env file, e.g. QWEN9B")
+    ap.add_argument("--ready-file", help="written once the port is bound, so a caller knows this proxy is the one "
+                    "listening (and not another process that already held the port)")
     a = ap.parse_args()
     env = read_env(Path(a.env_file).expanduser())
     base, key = env.get(f"{a.prefix}_BASE_URL"), env.get(f"{a.prefix}_API_KEY")
     if not base or not key:
         sys.exit(f"{a.env_file}: needs {a.prefix}_BASE_URL and {a.prefix}_API_KEY")
     max_gen = int(os.environ.get("MAX_GEN_TOKENS", "16384"))
-    srv = ThreadingHTTPServer(("127.0.0.1", a.port),
-                              make_handler(urllib.parse.urlsplit(base), key, max_gen))
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", a.port),
+                                  make_handler(urllib.parse.urlsplit(base), key, max_gen))
+    except OSError as e:
+        sys.exit(f"local_proxy: cannot listen on 127.0.0.1:{a.port}: {e.strerror}")
     srv.daemon_threads = True
     print(f"local_proxy: 127.0.0.1:{a.port} -> {base} (max_tokens default {max_gen})", flush=True)
+    if a.ready_file:
+        Path(a.ready_file).write_text(f"{os.getpid()} {a.port}\n")
     srv.serve_forever()
 
 
