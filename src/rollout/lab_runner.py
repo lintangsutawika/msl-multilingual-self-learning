@@ -155,9 +155,31 @@ def publish(d: Path) -> int:
         try:
             if r.is_dir() and not dest.exists():
                 shutil.move(str(r), str(dest)); n += 1
+                _stamp(dest)
         except Exception as e:
             print(f"[lab] publish {r.name} failed: {e}", flush=True)
     return n
+
+
+_SEQ_LOCK = threading.Lock()
+
+
+def _stamp(dest: Path) -> None:
+    """Record publish order: "seq" (1, 2, ... across the whole store, which may span rounds when the record
+    accumulates) and "published_at" (unix time), so `experiments list --sort recent` can order the record."""
+    f = dest / "record.json"
+    if not f.is_file():
+        return
+    with _SEQ_LOCK:
+        seqf = LAB_DIR / "seq"
+        try:
+            seq = int(seqf.read_text().strip()) + 1
+        except Exception:
+            seq = 1 + sum(1 for _ in (LAB_DIR / "store").glob("*/record.json")) - 1
+        seqf.write_text(str(seq))
+        rec = json.loads(f.read_text())
+        rec.update(seq=seq, published_at=round(time.time(), 1))
+        f.write_text(json.dumps(rec, indent=1))
 
 
 def _code(taken: set) -> str:

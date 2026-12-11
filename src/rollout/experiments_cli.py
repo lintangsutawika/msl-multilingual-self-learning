@@ -2,7 +2,7 @@
 """`experiments`: the lab's shared experiment store (MSL lab runner).
 
   experiments validate FILE --hypothesis TEXT --conclusion TEXT   validate FILE and record this experiment
-  experiments list                       all recorded experiments, best score first
+  experiments list [--sort score|recent] [--limit N]   finished experiments, best first or newest first
   experiments show ID                    one experiment: hypothesis, conclusion, score, code location
   experiments best                       the best experiment so far
 """
@@ -108,8 +108,8 @@ def _tag(exp: str):
 
 
 def _public(r: dict) -> dict:
-    """What an experiment sees of a record: no time, phase or session tag (nothing that reveals order)."""
-    return {k: v for k, v in r.items() if k not in ("time", "phase", "tag", "signed", "own_file", "file_experiment")}
+    """What an experiment sees of a record: publish order (seq) yes; session tag, phase, raw times and signature no."""
+    return {k: v for k, v in r.items() if k not in ("time", "published_at", "phase", "tag", "signed", "own_file", "file_experiment")}
 
 
 def gate():
@@ -118,11 +118,21 @@ def gate():
 
 def cmd_list(a):
     if not gate(): return 0
-    rs = ranked(records())
+    rs = records()
     if not rs:
         print("No finished experiments recorded yet."); return 0
-    for r in rs:
-        print(f"{r['id']}  score={r['score']}  {r['hypothesis'][:150]}")
+    if getattr(a, "sort", "score") == "recent":
+        rs = sorted(rs, key=lambda r: r.get("seq") or 0, reverse=True)
+        head = "most recent first"
+    else:
+        rs = ranked(rs)
+        head = f"best score first ({'lower' if lower_is_better() else 'higher'} is better)"
+    n = len(rs); lim = getattr(a, "limit", 20) or n
+    print(f"{n} finished experiment record(s), {head}" + (f"; showing {min(lim, n)} (--limit N for more)" if lim < n else ""))
+    for r in rs[:lim]:
+        seq = f"#{r['seq']}" if r.get("seq") else "#?"
+        print(f"{seq:>5}  {r['id']}  score={r['score']}  hypothesis: {str(r.get('hypothesis', ''))[:140]}"
+              f"  | conclusion: {str(r.get('conclusion', ''))[:120]}")
     return 0
 
 
@@ -150,7 +160,10 @@ def main():
     p.add_argument("--hypothesis", required=True); p.add_argument("--conclusion", required=True); p.set_defaults(f=cmd_record)
     p = sp.add_parser("_autorecord"); p.add_argument("submission"); p.add_argument("output")
     p.set_defaults(f=cmd_record, hypothesis="(not stated: plain validate)", conclusion="(not stated)")
-    sp.add_parser("list").set_defaults(f=cmd_list)
+    p = sp.add_parser("list", help="finished experiments: --sort score (best first, default) or --sort recent")
+    p.add_argument("--sort", choices=("score", "recent"), default="score")
+    p.add_argument("--limit", type=int, default=20, help="how many to show (0 = all)")
+    p.set_defaults(f=cmd_list)
     p = sp.add_parser("show"); p.add_argument("id"); p.set_defaults(f=cmd_show)
     sp.add_parser("best").set_defaults(f=cmd_best)
     a = ap.parse_args()

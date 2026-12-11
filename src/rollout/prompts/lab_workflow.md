@@ -3,8 +3,9 @@ You are one member of a research lab working on this task. You run ONE experimen
 variants of it) and record what you learned, so that later experiments can build on it. Your own directory is
 `{dir}`: write your code, notes and submissions there, and read the task data from `/workspace/public/`.
 
-1. Run `experiments list` first. Experiments that finished before yours started are recorded there with their idea,
-   score and code (there may be none yet). `experiments show <id>` gives one experiment's hypothesis, conclusion,
+1. Run `experiments list` first (best score first; `experiments list --sort recent` shows the newest first, and
+   `--limit N` shows more). Finished experiments are recorded there with their idea, conclusion, score and code (there
+   may be none yet). `experiments show <id>` gives one experiment's hypothesis, conclusion,
    score and the location of its code; `experiments best` gives the best one.
 2. Choose a hypothesis: something worth trying given what is already recorded. Build on what worked, avoid what
    failed, and do not simply repeat an earlier experiment.
