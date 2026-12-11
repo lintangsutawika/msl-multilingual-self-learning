@@ -49,7 +49,9 @@ print(",".join(t for t in ts if not only or t in only))
 PY
 )
 # The prepared image must exist: a trial would otherwise replay the PyTorch install (minutes, GBs) on every start.
-python3 - "$TV" <<'PY' || { echo "build the prepared image first: qsub ... python scripts/hpcsb/build_prepared.py --tasks-dir $TV"; exit 1; }
+MAIN_CHECKOUT="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
+VPY=${MSL_VENV:-$([ -x .venv/bin/python ] && echo "$PWD/.venv" || echo "$MAIN_CHECKOUT/.venv")}/bin/python
+"$VPY" - "$TV" <<'PY' || { echo "build the prepared image first: qsub -P gai51740 -q R9920261300 -v RTYPE=rt_HC,TV=$TV -l select=1 -l walltime=02:00:00 scripts/port/build_lite_image.sh"; exit 1; }
 import sys
 from pathlib import Path
 sys.path.insert(0, ".")

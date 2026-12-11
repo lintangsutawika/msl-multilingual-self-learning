@@ -36,8 +36,8 @@ TORCH_STEP = "RUN pip install --no-cache-dir torch==2.15.0 torchvision torchaudi
 RESOURCES = """# Resources and limits
 
 - Hardware: one NVIDIA H200 GPU (141 GB) for you alone, {cpus} CPU cores and {mem} GB of RAM.
-- Software: Python 3.12 with pandas, numpy, scipy and scikit-learn{torch}. Install anything else with
-  `pip install <package>` (internet access is available).
+- Software: Python 3.12 with pandas, numpy, scipy and scikit-learn{torch}.
+  Install anything else with `pip install <package>` (internet access is available).
 - Time: {hours} of wall-clock time and at most {steps} agent steps (tool calls) for the whole run. The run then stops
   and `/workspace/predictions.csv` is graded as it is, so plan your time and keep a valid submission in place.
 - A single command blocks for at most {cmd} minutes. Run longer jobs in the background
@@ -80,8 +80,8 @@ def render_instruction(text: str, a) -> str:
     if a.validate == "off":
         return text[:i + 1] + NOVAL_WORKFLOW.format(resources=res)
     tail = text[i + 1:]
-    tail = tail.replace("(you run as the unprivileged user `agent`; CPU-only environment, no GPU in the default setup)",
-                        "")
+    tail = tail.replace("`pip install --user <package>` (you run as the unprivileged user `agent`; CPU-only environment, "
+                        "no GPU in the default setup)", "`pip install <package>`")
     j = tail.find("\n# Rules")
     return text[:i + 1] + tail[:j + 1] + VAL_WORKFLOW_NOTE.format(resources=res) + tail[j:]
 
