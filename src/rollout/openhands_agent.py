@@ -78,12 +78,16 @@ class CondensingOpenHandsSDK(OpenHandsSDK):
         await environment.exec(command="chmod +x /installed-agent/run_agent.py", user="root")
 
 
+ARCHIVE_MOUNT = "/var/lib/msl-lab/.archive-mount"  # src/rollout/dispatch.py mounts the round's record snapshot here
+
+
 class LabOpenHandsSDK(CondensingOpenHandsSDK):
     """MSL accumulating lab (docs/accum/DESIGN.md): one trial = one task's lab round. The runner
     (src/rollout/lab_runner.py) runs LAB_PHASES phases of LAB_K fresh-context experiments, each on its own model session
     <trial>-p<phase>e<k>; experiments read and extend the task's record through the `experiments` command
-    (src/rollout/experiments_cli.py). The record of earlier rounds is a read-only bind mount at /var/lib/msl-lab/archive
-    (the dispatcher's per-round snapshot of runs/<run>/records/<task>)."""
+    (src/rollout/experiments_cli.py). The record of earlier rounds is a root-owned copy at /var/lib/msl-lab/archive
+    (the dispatcher's per-round snapshot of runs/<run>/records/<task>, mounted at ARCHIVE_MOUNT and copied there by
+    root at install)."""
 
     async def install(self, environment) -> None:
         await super().install(environment)
@@ -95,6 +99,12 @@ class LabOpenHandsSDK(CondensingOpenHandsSDK):
         await environment.upload_file(source_path=here / "lab_validate_wrapper.sh", target_path="/tmp/msl-validate-wrapper")
         await environment.exec(command="chmod 755 /installed-agent/run_agent.py /usr/local/bin/experiments && chmod 644 /installed-agent/*.md && "
                                "mkdir -p /var/lib/msl-lab/store && chmod 1777 /var/lib/msl-lab /var/lib/msl-lab/store && "
+                               # The record of earlier rounds: the dispatcher bind-mounts its snapshot (on /groups) at
+                               # ARCHIVE_MOUNT. Lustre refuses the pod's non-root users there whatever the modes (smoke
+                               # 2026-12-12), so root copies it to a local, root-owned, world-readable archive.
+                               f"if [ -d {ARCHIVE_MOUNT} ]; then mkdir -p /var/lib/msl-lab/archive && "
+                               f"cp -a {ARCHIVE_MOUNT}/. /var/lib/msl-lab/archive/ && rm -f /var/lib/msl-lab/archive/.lock && "
+                               "chown -R root:root /var/lib/msl-lab/archive && chmod -R a+rX,go-w /var/lib/msl-lab/archive; fi && "
                                # /workspace: create and enter, but not list, so siblings cannot find each other's
                                # random-named folders; root keeps full access for grading. LAB_LIST_WORKSPACE=1 turns it off.
                                + ("" if os.environ.get("LAB_LIST_WORKSPACE") == "1" else "chmod 1733 /workspace && ") +

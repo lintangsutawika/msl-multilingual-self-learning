@@ -439,7 +439,11 @@ def main(argv=None):
     p.add_argument("--hypothesis", help=argparse.SUPPRESS); p.add_argument("--conclusion", help=argparse.SUPPRESS)
     p.set_defaults(f=cmd_validate)
     p = sp.add_parser("list", help="recorded experiments: --sort score (best first, default) or --sort recent")
-    p.add_argument("--sort", choices=("score", "recent"), default="score")
+    # Lenient spellings (smoke 2026-12-12: an agent ran `--sort best`, got a usage error and concluded the record was
+    # empty): best/top/scores -> score, new/newest/latest/time -> recent.
+    p.add_argument("--sort", type=lambda v: {"best": "score", "top": "score", "scores": "score", "new": "recent",
+                                             "newest": "recent", "latest": "recent", "time": "recent"}.get(v.lower(), v.lower()),
+                   choices=("score", "recent"), default="score")
     p.add_argument("--limit", type=int, default=None, help="how many to show (default 20, 0 = all)")
     p.add_argument("--tag", action="append", help="only experiments with this tag (repeatable)")
     p.set_defaults(f=cmd_list)

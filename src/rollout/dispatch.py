@@ -153,7 +153,7 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
         from src.rollout.lab_record import snapshot
         snap = a.run_dir / "record_snapshots" / trial
         n = snapshot(a.run_dir / "records" / task, snap)
-        mounts = ["--mounts", json.dumps([{"type": "bind", "source": str(snap), "target": "/var/lib/msl-lab/archive",
+        mounts = ["--mounts", json.dumps([{"type": "bind", "source": str(snap), "target": "/var/lib/msl-lab/.archive-mount",
                                            "read_only": True}])]
         log(f"{trial}: record snapshot with {n} earlier experiment(s)")
     cmd = [

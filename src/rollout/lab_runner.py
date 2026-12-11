@@ -337,6 +337,12 @@ def main():
         "code_file_max_mb": float(env("LAB_CODE_FILE_MAX_MB") or 2),
         "submission_max_mb": float(env("LAB_SUBMISSION_MAX_MB") or 500)}))
     archive = _read_records(LAB_DIR / "archive")  # earlier rounds (read-only snapshot mounted by the dispatcher)
+    try:  # diagnostics: is the archive mount there and readable?
+        diag = subprocess.run("id; ls -la /var/lib/msl-lab /var/lib/msl-lab/archive 2>&1 | head -20; "
+                              "grep msl-lab /proc/mounts", shell=True, capture_output=True, text=True, timeout=30)
+        (logs_dir / "lab_env.txt").write_text(diag.stdout + diag.stderr)
+    except Exception:
+        pass
     (LAB_DIR / "seq").write_text(str(max([int(r.get("seq") or 0) for r in archive] + [0])))
     P, K = int(env("LAB_PHASES") or 2), int(env("LAB_K") or 4)
     print(f"[lab] trial {trial}: {P} phases x {K} experiments; record holds {len(archive)} earlier experiment(s)", flush=True)

@@ -145,6 +145,8 @@ def test_list_sort_limit_tag(monkeypatch, tmp_path, capsys):
     assert [l.split()[1] for l in out[1:]] == ["eb", "ed", "ea", "ec"]
     m.main(["list", "--sort", "recent", "--limit", "2"]); out = capsys.readouterr().out.splitlines()
     assert [l.split()[1] for l in out[1:]] == ["ed", "ec"] and "showing 2" in out[0]
+    m.main(["list", "--sort", "best"]); out = capsys.readouterr().out.splitlines()
+    assert [l.split()[1] for l in out[1:]] == ["eb", "ed", "ea", "ec"]
     m.main(["list", "--tag", "LightGBM"]); out = capsys.readouterr().out.splitlines()
     assert [l.split()[1] for l in out[1:]] == ["ed", "ea"]
     m.main(["list", "--tag", "lightgbm", "--tag", "stacking"]); out = capsys.readouterr().out.splitlines()
