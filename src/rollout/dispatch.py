@@ -108,11 +108,15 @@ def fresh_validates(spool: Path) -> int:
 
 
 LAB = os.environ.get("DISPATCH_LAB") == "1"  # one trial = one task's lab round (src/rollout/lab_runner.py)
-# Accumulating lab (docs/accum/DESIGN.md): each task keeps a persistent record, runs/<run>/records/<task>/
-# (src/rollout/lab_record.py); a round starts from a read-only snapshot of it and its new records are merged back when
-# it ends. DISPATCH_LAB_RECORD=0 turns it off (every round starts from an empty record, e.g. evals).
+# Asynchronous accumulating lab (docs/accum/DESIGN.md): one trial = one experiment. Each task keeps a persistent
+# record, runs/<run>/records/<task>/ (src/rollout/lab_record.py); an experiment starts from a snapshot of it (its record
+# index t = the snapshot's record count, kept in runs/<run>/lab_index/<trial>.json) and its record is merged back as
+# soon as its trial ends. DISPATCH_LAB_RECORD=0 turns the record off (every experiment starts from an empty record,
+# e.g. evals). Scheduling (LabScheduler): LAB_INFLIGHT (= --max-concurrent) experiments in flight, ~LAB_PER_TASK per
+# active task, started at least LAB_TASK_GAP seconds apart per task; a task leaves the active set after LAB_TASK_QUOTA
+# experiments and the next task of the shuffled list takes its place.
 LAB_RECORD = LAB and os.environ.get("DISPATCH_LAB_RECORD", "1") == "1"
-LAB_AE = ("LAB_K", "LAB_PHASES", "LAB_EXP_MAX_ITER", "LAB_EXP_MAX_SECONDS", "LAB_DIR_CODE_LEN", "LAB_MIN_FIELD_CHARS",
+LAB_AE = ("LAB_EXP_MAX_ITER", "LAB_CPUS", "LAB_EXP_MAX_SECONDS", "LAB_DIR_CODE_LEN", "LAB_MIN_FIELD_CHARS",
           "LAB_VALIDATE_CAP", "LAB_KEEP_MAX_MB", "LAB_CODE_MAX_MB", "LAB_CODE_FILE_MAX_MB", "LAB_SUBMISSION_MAX_MB",
           "LAB_FINAL", "LAB_WORKFLOW")
 
@@ -155,14 +159,21 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
         n = snapshot(a.run_dir / "records" / task, snap)
         mounts = ["--mounts", json.dumps([{"type": "bind", "source": str(snap), "target": "/var/lib/msl-lab/.archive-mount",
                                            "read_only": True}])]
-        log(f"{trial}: record snapshot with {n} earlier experiment(s)")
+        idx = a.run_dir / "lab_index"
+        idx.mkdir(exist_ok=True)
+        (idx / f"{trial}.json").write_text(json.dumps({"task": task, "t": n, "started": round(time.time(), 1),
+                                                       "snapshot": sorted(p.name for p in snap.iterdir())}))
+        log(f"{trial}: record snapshot t={n}")
     cmd = [
         HARBOR, "run",
         "-p", str(REPO / a.tasks_dir / task),
         "-a", ("src.rollout.openhands_agent:LabOpenHandsSDK" if LAB else a.agent), "-m", f"litellm_proxy/{a.model}",
         *([x for k in LAB_AE if os.environ.get(k) for x in ("--ae", f"{k}={os.environ[k]}")] if LAB else []),
+        # One experiment per sandbox: LAB_MEMORY_MB (memory watchdog) and LAB_CPUS (reported CPU count; hpc-sandbox
+        # applies no CPU limit, the runner caps thread pools to it instead).
         *(["--ae", f"LAB_LOWER_IS_BETTER={int(lab_lower(task))}",
-           "--override-memory-mb", str(int(os.environ.get("LAB_MEMORY_MB", "65536")))] if LAB else []),
+           "--override-memory-mb", str(int(os.environ.get("LAB_MEMORY_MB", "16384")))] if LAB else []),
+        *(["--override-cpus", os.environ["LAB_CPUS"]] if LAB and os.environ.get("LAB_CPUS") else []),
         "-e", HPCSB_ENV if HPCSB else "sail.harbor:SailboxEnvironment",
         "-n", "1",
         "--ae", f"LLM_API_KEY={ep['RELAY_SECRET']}",
@@ -184,14 +195,61 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
 
 
 def merge_record(trial: str, a) -> None:
-    """Merge a finished round's new records into its task's persistent record; drop the round's snapshot."""
+    """Merge a finished experiment's record into its task's archive at once (a stub no-submission record if it made
+    model calls but left none); drop its snapshot."""
     from src.rollout.lab_record import merge
     task = trial.split("__")[0]
     try:
-        merge(a.run_dir / "records" / task, a.jobs_dir / trial, trial, log=log)
-    except Exception as e:  # a failed merge loses one round's records, never the dispatcher
+        idx = json.loads((a.run_dir / "lab_index" / f"{trial}.json").read_text())
+    except Exception:
+        idx = {}
+    spool = Path(read_env(a.run_dir / "endpoint.env").get("SPOOL_DIR") or a.run_dir / "spool") / f"{trial}.jsonl"
+    made_calls = spool.is_file() and spool.stat().st_size > 0
+    try:
+        merge(a.run_dir / "records" / task, a.jobs_dir / trial, trial, log=log, t=idx.get("t"), stub=made_calls)
+    except Exception as e:  # a failed merge loses one experiment's record, never the dispatcher
         log(f"record merge {trial} FAILED: {type(e).__name__}: {e}")
     shutil.rmtree(a.run_dir / "record_snapshots" / trial, ignore_errors=True)
+
+
+class LabScheduler:
+    """Which task the next experiment runs on. Keeps ceil(inflight / per_task) tasks active, each with up to per_task
+    experiments in flight, started at least `gap` seconds apart (staggered: the experiments of a task never start
+    together, so they see different records). A task leaves the active set once `quota` experiments were started in
+    this visit; the next task of the (reshuffled each pass) task list takes its place, so every task is visited and
+    revisits continue its archive."""
+
+    def __init__(self, tasks, inflight, per_task, quota, gap, rng=random):
+        self.tasks, self.per_task, self.quota, self.gap, self.rng = list(tasks), per_task, quota, gap, rng
+        self.n_active = max(1, min(len(self.tasks), -(-inflight // max(1, per_task))))
+        self.order: list[str] = []
+        self.active: dict[str, dict] = {}
+
+    def _next_task(self):
+        for _ in range(2 * len(self.tasks) + 1):
+            if not self.order:
+                self.order = self.rng.sample(self.tasks, len(self.tasks))
+            t = self.order.pop(0)
+            if t not in self.active:
+                return t
+        return None
+
+    def pick(self, inflight_by_task: dict, now: float):
+        for t in [t for t, v in self.active.items() if v["started"] >= self.quota]:
+            del self.active[t]
+        while len(self.active) < self.n_active:
+            t = self._next_task()
+            if t is None:
+                break
+            self.active[t] = {"started": 0, "last": float("-inf")}
+        cands = [t for t, v in self.active.items()
+                 if inflight_by_task.get(t, 0) < self.per_task and now - v["last"] >= self.gap]
+        if not cands:
+            return None
+        t = min(cands, key=lambda x: (inflight_by_task.get(x, 0), self.active[x]["last"]))
+        self.active[t]["started"] += 1
+        self.active[t]["last"] = now
+        return t
 
 
 def main() -> int:
@@ -286,6 +344,22 @@ def main() -> int:
             r += 1
 
     pending = trials()
+    sched = None
+    n_lab = [0]
+    if LAB:
+        per = int(os.environ.get("LAB_PER_TASK", "4"))
+        exp_s = float(os.environ.get("LAB_EXP_MAX_SECONDS", "3600"))
+        sched = LabScheduler(tasks, a.max_concurrent, per, int(os.environ.get("LAB_TASK_QUOTA", str(2 * per))),
+                             float(os.environ.get("LAB_TASK_GAP", str(exp_s / max(1, per)))))
+        log(f"lab: {a.max_concurrent} experiments in flight, {sched.n_active} active tasks x {per}, quota "
+            f"{sched.quota} per visit, {sched.gap:.0f}s between starts of a task")
+
+    def inflight_by_task() -> dict:
+        out: dict = {}
+        for t in running:
+            k = t.split("__")[0]
+            out[k] = out.get(k, 0) + 1
+        return out
     if a.seed is not None:
         random.seed(a.seed)
     spool_dir = Path(ep.get("SPOOL_DIR") or run_dir / "spool")
@@ -321,6 +395,9 @@ def main() -> int:
             left = [t for t, p in running.items() if p.poll() is None]
             for t in left:
                 running[t].kill()
+            if LAB_RECORD:  # stopped experiments: merge what came back (or a stub), drop their snapshots
+                for t in running:
+                    merge_record(t, a)
             log(f"stopped; {len(left)} trial(s) killed after the grace period")
             return 143
         if not exhausted and stop_file.exists():
@@ -341,7 +418,14 @@ def main() -> int:
         while not paused and not held and not exhausted and len(running) < a.max_concurrent:
             if batch and launched >= batch:
                 break
-            nxt = next(pending, None)
+            if sched is not None:
+                tk = sched.pick(inflight_by_task(), time.time())
+                if tk is None:
+                    break
+                n_lab[0] += 1
+                nxt = (tk, f"{tk}__{datetime.now().strftime('%m%d%H%M%S')}x{n_lab[0]}")
+            else:
+                nxt = next(pending, None)
             if nxt is None:
                 exhausted = True
                 break

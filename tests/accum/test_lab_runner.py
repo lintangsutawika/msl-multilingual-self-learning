@@ -75,27 +75,36 @@ def test_submit_ends_and_publishes(env):
     d = tmp / "ws" / "exp_aaa"
     FakeConv.behaviour["fn"] = agent_submits
     t0 = time.time()
-    m.run_experiment("p1e1", d, "prompt", "m", "k", "http://x/sessions/", "trial", logs, results)
+    m.run_experiment("exp", d, "prompt", "m", "k", "http://x/sessions/trial/v1", "trial", logs, results)
     assert time.time() - t0 < 6  # ended by the submit watcher, not the 8 s limit
-    r = results["p1e1"]
+    r = results["exp"]
     assert r["submitted"] and r["ended_by"] == "submit" and len(r["records"]) == 1
     rid = r["records"][0]
     rec = json.loads((lab / "store" / rid / "record.json").read_text())
-    assert rec["seq"] == 8 and rec["tag"] == "p1e1" and rec["phase"] == 1 and rec["round"] == "trial"
+    assert rec["tag"] == "exp" and rec["trial"] == "trial" and "phase" not in rec
     assert rec["system_tags"] == ["xgboost", "cpu"] and rec["tags"] == ["xgb"]
     assert (logs / "records" / rid / "code" / "run.py").is_file()
-    assert (logs / "submissions" / "p1e1.csv").read_text() == "id,y\n1,2\n"
+    assert (logs / "submissions" / "exp.csv").read_text() == "id,y\n1,2\n"
 
 
 def test_no_submission_record(env):
     m, lab, tmp = env
     logs = tmp / "logs"; results = {}
     FakeConv.behaviour["fn"] = lambda ws: (ws / "a.py").write_text("x=1\n")
-    m.run_experiment("p2e1", tmp / "ws" / "exp_bbb", "p", "m", "k", "http://x/sessions/", "trial", logs, results)
-    r = results["p2e1"]
+    m.run_experiment("exp", tmp / "ws" / "exp_bbb", "p", "m", "k", "http://x/sessions/trial/v1", "trial", logs, results)
+    r = results["exp"]
     assert not r["submitted"] and r["ended_by"] == "time"
     rec = json.loads((lab / "store" / r["records"][0] / "record.json").read_text())
-    assert rec["status"] == "no-submission" and rec["phase"] == 2 and "a.py" in rec["code"]
+    assert rec["status"] == "no-submission" and "a.py" in rec["code"]
     assert not (logs / "submissions").exists()
     store = m._read_records(lab / "store")
     assert m.choose_final(store) is None
+
+
+def test_thread_env(env, monkeypatch):
+    m, lab, tmp = env
+    monkeypatch.setenv("LAB_CPUS", "2")
+    e = m._thread_env()
+    assert e["OMP_NUM_THREADS"] == "2" and e["LOKY_MAX_CPU_COUNT"] == "2"
+    monkeypatch.delenv("LAB_CPUS")
+    assert m._thread_env() == {}

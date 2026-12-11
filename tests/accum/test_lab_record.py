@@ -1,40 +1,44 @@
-"""lab_record: snapshot (hard links, unaffected by later merges), merge (seq at merge, private test scores, idempotent)."""
+"""lab_record: snapshot (hard links, unaffected by later merges), merge (seq at merge, t, private test scores,
+idempotent), stub no-submission record for a stopped experiment."""
 import json
 from pathlib import Path
 
 from src.rollout import lab_record
 
 
-def round_dir(tmp, trial, recs, grades):
+def trial_dir(tmp, trial, rid, status="submitted", grade=0.8, records=True):
     t = tmp / "trials" / trial / "t1"
-    for i, (rid, tag, status) in enumerate(recs):
+    if records:
         d = t / "agent" / "records" / rid
         (d / "code").mkdir(parents=True)
         (d / "code" / "a.py").write_text("print(1)")
-        (d / "record.json").write_text(json.dumps({"id": rid, "tag": tag, "status": status, "seq": 10 + i,
-                                                   "score": 0.5, "sha256": "h" + rid}))
+        (d / "record.json").write_text(json.dumps({"id": rid, "tag": "exp", "status": status, "score": 0.5,
+                                                   "sha256": "h" + rid, "trial": trial}))
     (t / "verifier").mkdir(parents=True)
-    (t / "verifier" / "grade.json").write_text(json.dumps({"experiments": grades}))
+    (t / "verifier" / "grade.json").write_text(json.dumps({"experiments": {"exp": {"score": grade, "valid": True}}}))
     return tmp / "trials" / trial
 
 
-def test_merge_and_snapshot(tmp_path):
+def test_merge_snapshot_stub(tmp_path):
     arch = tmp_path / "records" / "task"
-    r1 = round_dir(tmp_path, "task__1", [("ea", "p1e1", "submitted"), ("eb", "p1e2", "no-submission")],
-                   {"p1e1": {"score": 0.8, "valid": True}})
-    out = lab_record.merge(arch, r1, "task__1", log=lambda m: None)
-    assert out["merged"] == 2 and out["records"] == 2
+    q = lambda m: None
+    assert lab_record.merge(arch, trial_dir(tmp_path, "task__1", "ea"), "task__1", log=q, t=0)["merged"] == 1
     ra = json.loads((arch / "ea" / "record.json").read_text())
-    assert ra["seq"] == 1 and ra["round_seq"] == 10 and ra["round"] == "task__1"
+    assert ra["seq"] == 1 and ra["t"] == 0 and ra["trial"] == "task__1"
     priv = json.loads((arch / "private.json").read_text())
-    assert priv["ea"]["test_score"] == 0.8 and priv["ea"]["test_valid"] and not priv["eb"]["test_valid"]
-    assert lab_record.merge(arch, r1, "task__1", log=lambda m: None)["merged"] == 0  # idempotent
+    assert priv["ea"]["test_score"] == 0.8 and priv["ea"]["t"] == 0
+    assert lab_record.merge(arch, trial_dir(tmp_path, "task__1b", "ea"), "task__1b", log=q, t=0)["merged"] == 0
     snap = tmp_path / "snap"
-    assert lab_record.snapshot(arch, snap) == 2
-    assert not (snap / "private.json").exists() and not (snap / "seq").exists()
+    assert lab_record.snapshot(arch, snap) == 1
+    assert not (snap / "private.json").exists()
     assert (snap / "ea" / "code" / "a.py").stat().st_ino == (arch / "ea" / "code" / "a.py").stat().st_ino
-    r2 = round_dir(tmp_path, "task__2", [("ec", "p1e1", "submitted")], {"p1e1": {"score": 0.9, "valid": True}})
-    lab_record.merge(arch, r2, "task__2", log=lambda m: None)
-    assert json.loads((arch / "ec" / "record.json").read_text())["seq"] == 3
-    assert not (snap / "ec").exists()  # the snapshot did not change
-    assert json.loads((snap / "ea" / "record.json").read_text())["seq"] == 1
+    lab_record.merge(arch, trial_dir(tmp_path, "task__2", "eb", status="no-submission"), "task__2", log=q, t=1)
+    assert json.loads((arch / "eb" / "record.json").read_text())["seq"] == 2 and not (snap / "eb").exists()
+    # a stopped experiment without records: stub once (if it made calls), never twice
+    td = trial_dir(tmp_path, "task__3", None, records=False)
+    assert lab_record.merge(arch, td, "task__3", log=q, t=2, stub=False)["merged"] == 0
+    assert lab_record.merge(arch, td, "task__3", log=q, t=2, stub=True)["merged"] == 1
+    assert lab_record.merge(arch, td, "task__3", log=q, t=2, stub=True)["merged"] == 0
+    stub = [json.loads(p.read_text()) for p in arch.glob("s*/record.json")]
+    assert len(stub) == 1 and stub[0]["status"] == "no-submission" and stub[0]["t"] == 2 and stub[0]["seq"] == 3
+    assert not list(arch.glob(".stub-*"))

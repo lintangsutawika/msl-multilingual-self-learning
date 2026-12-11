@@ -1,21 +1,20 @@
-"""MSL accumulating lab runner (docs/accum/DESIGN.md): one task, many experiments, each a fresh-context OpenHands
-conversation (a sub-agent).
+"""MSL accumulating lab runner, asynchronous (docs/accum/DESIGN.md): one trial = ONE experiment, a fresh-context
+OpenHands conversation (a sub-agent) on one task.
 
 Installed in place of harbor's run_agent.py by src.rollout.openhands_agent:LabOpenHandsSDK. Same CLI as harbor's
-runner (--instruction, --logs-dir, --trajectory-path). A round = LAB_PHASES phases (default 2) of LAB_K experiments
-(default 4) run in parallel threads, each in its own directory /workspace/exp_<code> and on its own model session
-<trial>-p<phase>e<k> (so the forwarder captures each experiment separately). Every phase reads the whole record through
-`experiments`: the task's earlier rounds (/var/lib/msl-lab/archive, a read-only snapshot of runs/<run>/records/<task>
-mounted by the dispatcher) plus this round's finished experiments (/var/lib/msl-lab/store).
+runner (--instruction, --logs-dir, --trajectory-path). The experiment works in /workspace/exp_<code> on the trial's
+own model session (LLM_BASE_URL .../sessions/<trial>/v1) and reads the task's record through `experiments`: every
+finished experiment on this task (/var/lib/msl-lab/archive, a root-owned copy of the dispatcher's snapshot of
+runs/<run>/records/<task>, taken when this trial started).
 
-An experiment ends with `experiments submit` (one record: its submission, validation score, code, write-up), or
-without (the runner writes a `no-submission` record). Records and submissions are copied to <logs>/records/<id>/ and
-<logs>/submissions/<tag>.csv: the verifier grades every submission on the test split, the dispatcher merges the
-records into the task's persistent record.
+It ends with `experiments submit` (one record: its submission, validation score, code, write-up), or without (the
+runner writes a `no-submission` record). The record and the submission are copied to <logs>/records/<id>/ and
+<logs>/submissions/exp.csv: the verifier grades the submission on the test split, the dispatcher merges the record into
+the task's archive as soon as the trial ends.
 
-Env: LLM_MODEL, LLM_API_KEY, LLM_BASE_URL (.../sessions/<trial>/v1), LLM_TIMEOUT, LLM_TEMPERATURE, LAB_PHASES (2),
-LAB_K (4), LAB_EXP_MAX_ITER (100), LAB_EXP_MAX_SECONDS (5400), LAB_MIN_FIELD_CHARS (20), LAB_VALIDATE_CAP (0 = off),
-LAB_KEEP_MAX_MB (200), LAB_CODE_MAX_MB (10), LAB_CODE_FILE_MAX_MB (2), CONDENSER_MAX_EVENTS, CONDENSER_KEEP_FIRST,
+Env: LLM_MODEL, LLM_API_KEY, LLM_BASE_URL (.../sessions/<trial>/v1), LLM_TIMEOUT, LLM_TEMPERATURE, LAB_EXP_MAX_ITER
+(100), LAB_EXP_MAX_SECONDS (5400), LAB_MIN_FIELD_CHARS (20), LAB_VALIDATE_CAP (0 = off), LAB_KEEP_MAX_MB (200),
+LAB_CODE_MAX_MB (10), LAB_CODE_FILE_MAX_MB (2), LAB_CPUS (thread caps), CONDENSER_MAX_EVENTS, CONDENSER_KEEP_FIRST,
 TERMINAL_MAX_TIMEOUT.
 """
 import secrets
@@ -60,7 +59,7 @@ def _sections(instruction: str) -> dict[str, str]:
 
 def lab_prompt(instruction: str, d: Path) -> str:
     """One experiment's prompt: lab_template.md filled from the task's instruction sections and lab_workflow.md.
-    Identical for every phase (only the record's contents differ)."""
+    Identical for every experiment (only the record's contents differ)."""
     pd = _prompt_dir()
     minutes = max(1, round(float(os.environ.get("LAB_EXP_MAX_SECONDS", "5400")) / 60))
     direction = "lower" if os.environ.get("LAB_LOWER_IS_BETTER") == "1" else "higher"
@@ -88,6 +87,18 @@ def lab_prompt(instruction: str, d: Path) -> str:
     return text.replace("/workspace/predictions.csv", f"{d}/predictions.csv")
 
 
+def _thread_env() -> dict:
+    """LAB_CPUS (the sandbox's CPU share; hpc-sandbox applies no CPU limit, every pod sees all host cores): cap the
+    thread pools of the common libraries (BLAS/OpenMP, joblib/loky, torch, polars) to it, so n_jobs=-1 and friends do
+    not oversubscribe a host shared by many experiments."""
+    n = os.environ.get("LAB_CPUS")
+    if not n:
+        return {}
+    return {k: n for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_MAX_THREADS",
+                           "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "LOKY_MAX_CPU_COUNT", "POLARS_MAX_THREADS",
+                           "RAYON_NUM_THREADS", "TORCH_NUM_THREADS")}
+
+
 def make_agent(model, api_key, base_url, exp=None):
     kw = {"model": model, "api_key": api_key, "base_url": base_url, "timeout": float(os.environ.get("LLM_TIMEOUT", "60"))}
     if os.environ.get("LLM_TEMPERATURE"):
@@ -98,7 +109,7 @@ def make_agent(model, api_key, base_url, exp=None):
     # Each experiment also gets its own temp and cache folders inside its own directory, so siblings running in the
     # same sandbox do not share scratch files (/tmp, ~/.cache). HOME stays shared: packages may live under it.
     env = {"LAB_EXP": exp, "LAB_STAGE": f"/workspace/{exp}/.records", "TMPDIR": f"/workspace/{exp}/.tmp", "XDG_CACHE_HOME": f"/workspace/{exp}/.cache",
-           "MPLCONFIGDIR": f"/workspace/{exp}/.cache/matplotlib"} if exp else None
+           "MPLCONFIGDIR": f"/workspace/{exp}/.cache/matplotlib", **_thread_env()} if exp else None
     term = Tool(name=TerminalTool.name, params={"env": env}) if env else Tool(name=TerminalTool.name)
     agent_kwargs = {"llm": llm, "tools": [term, Tool(name=FileEditorTool.name),
                                           Tool(name=TaskTrackerTool.name)],
@@ -145,10 +156,10 @@ def _count_calls(conv) -> int:
         return 0
 
 
-def run_experiment(tag, d, prompt, model, api_key, root, trial, logs_dir, results):
-    """One experiment = one conversation. It ends when the agent submits (`experiments submit` writes d/.submitted;
-    a watcher pauses the conversation), stops on its own, or hits LAB_EXP_MAX_SECONDS / LAB_EXP_MAX_ITER. An
-    experiment without a submit gets a minimal `no-submission` record. The record is then published."""
+def run_experiment(tag, d, prompt, model, api_key, base_url, trial, logs_dir, results):
+    """The experiment = one conversation. It ends when the agent submits (`experiments submit` writes d/.submitted;
+    a watcher pauses the conversation), stops on its own, or hits LAB_EXP_MAX_SECONDS / LAB_EXP_MAX_ITER. Without a
+    submit it gets a minimal `no-submission` record. The record is then published (store + logs)."""
     d.mkdir(parents=True, exist_ok=True)
     for sub in (".tmp", ".cache/matplotlib", ".records"):
         (d / sub).mkdir(parents=True, exist_ok=True)
@@ -157,7 +168,7 @@ def run_experiment(tag, d, prompt, model, api_key, root, trial, logs_dir, result
     t0 = time.time()
     status, calls, ended_by = "ok", 0, "agent"
     try:
-        agent = make_agent(model, api_key, f"{root}{trial}-{tag}/v1", exp=d.name)
+        agent = make_agent(model, api_key, base_url, exp=d.name)
         conv = Conversation(agent=agent, workspace=str(d),
                             max_iteration_per_run=int(os.environ.get("LAB_EXP_MAX_ITER", "100")))
         why = {}
@@ -188,7 +199,7 @@ def run_experiment(tag, d, prompt, model, api_key, root, trial, logs_dir, result
                     fh.write(json.dumps({"type": type(ev).__name__, "text": str(ev)[:20000]}) + "\n")
                 except Exception:
                     pass
-    except Exception as e:  # one experiment failing must not stop the others
+    except Exception as e:  # a crash still leaves a record
         status = f"error: {type(e).__name__}: {e}"[:500]
     secs = round(time.time() - t0)
     submitted = (d / ".submitted").exists()
@@ -196,20 +207,19 @@ def run_experiment(tag, d, prompt, model, api_key, root, trial, logs_dir, result
         try:
             _cli().nosub_record(d, d / ".records", calls, secs)
         except Exception as e:
-            print(f"[lab] {tag}: no-submission record failed: {e}", flush=True)
+            print(f"[lab] no-submission record failed: {e}", flush=True)
     ids = publish(d, tag, trial, logs_dir)
-    results[tag] = {"dir": str(d), "seconds": secs, "status": status, "phase": int(tag[1:].split("e")[0]),
-                    "submitted": submitted, "ended_by": ended_by if not submitted else "submit", "calls": calls,
-                    "records": ids}
-    print(f"[lab] {tag} done in {secs}s ({status}; {'submitted' if submitted else 'no submission'}, "
+    results[tag] = {"dir": str(d), "seconds": secs, "status": status, "submitted": submitted,
+                    "ended_by": ended_by if not submitted else "submit", "calls": calls, "records": ids}
+    print(f"[lab] experiment done in {secs}s ({status}; {'submitted' if submitted else 'no submission'}, "
           f"ended by {results[tag]['ended_by']})", flush=True)
 
 
 def publish(d: Path, tag: str | None = None, trial: str | None = None, logs_dir: Path | None = None) -> list[str]:
-    """Move a finished experiment's staged record (d/.records/<id>/) into the round's store, stamp its publish order,
-    and copy it (record + code + kept files + submission) to <logs>/records/<id>/ and its submission to
-    <logs>/submissions/<tag>.csv: the logs are synced back, the verifier grades the submissions on the test split and
-    the dispatcher merges the records into the task's persistent record."""
+    """Move the finished experiment's staged record (d/.records/<id>/) into the store and copy it (record + code +
+    kept files + submission) to <logs>/records/<id>/ and its submission to <logs>/submissions/<tag>.csv: the logs are
+    synced back, the verifier grades the submission on the test split and the dispatcher merges the record into the
+    task's archive (assigning its seq)."""
     ids = []
     stage = d / ".records"
     if not stage.is_dir():
@@ -220,10 +230,9 @@ def publish(d: Path, tag: str | None = None, trial: str | None = None, logs_dir:
             if not (r.is_dir() and (r / "record.json").is_file()) or dest.exists():
                 continue
             rec = json.loads((r / "record.json").read_text())
-            rec.update(tag=tag, phase=int(tag[1:].split("e")[0]) if tag else None, round=trial, experiment=d.name)
+            rec.update(tag=tag, trial=trial, experiment=d.name, published_at=round(time.time(), 1))
             (r / "record.json").write_text(json.dumps(rec, indent=1))
             shutil.move(str(r), str(dest))
-            _stamp(dest)
             ids.append(r.name)
             if logs_dir is not None:
                 shutil.copytree(dest, logs_dir / "records" / r.name, dirs_exist_ok=True)
@@ -236,55 +245,9 @@ def publish(d: Path, tag: str | None = None, trial: str | None = None, logs_dir:
     return ids
 
 
-_SEQ_LOCK = threading.Lock()
-
-
-def _stamp(dest: Path) -> None:
-    """Record publish order: "seq" continues the archive's numbering (LAB_DIR/seq starts at the archive's highest),
-    so `experiments list --sort recent` orders the whole record. The dispatcher renumbers at merge."""
-    f = dest / "record.json"
-    if not f.is_file():
-        return
-    with _SEQ_LOCK:
-        seqf = LAB_DIR / "seq"
-        try:
-            seq = int(seqf.read_text().strip()) + 1
-        except Exception:
-            seq = 1
-        seqf.write_text(str(seq))
-        rec = json.loads(f.read_text())
-        rec.update(seq=seq, published_at=round(time.time(), 1))
-        (dest / "record.json.tmp").write_text(json.dumps(rec, indent=1))
-        os.replace(dest / "record.json.tmp", f)
-
-
-def _code(taken: set) -> str:
+def _code() -> str:
     alphabet = "abcdefghijkmnpqrstuvwxyz23456789"  # no 0/o, 1/l look-alikes
-    while True:
-        c = "".join(secrets.choice(alphabet) for _ in range(int(os.environ.get("LAB_DIR_CODE_LEN", "16"))))
-        if f"exp_{c}" not in taken:
-            return c
-
-
-def phase(n, count, instruction, model, api_key, root, trial, logs_dir, results):
-    (LAB_DIR / "phase").write_text(str(n))
-    threads = []
-    for k in range(1, count + 1):
-        # Phases are operationally identical (same prompt, same tools); only the record's contents differ. Directory
-        # names are random codes (exp_<16 alphanumerics>: unguessable, and /workspace is unlistable, see
-        # LabOpenHandsSDK.install), so neither phase nor order shows and siblings cannot find each other; tags.json
-        # maps each code to its session tag p<phase>e<k> for the trainer.
-        tags = json.loads((LAB_DIR / "tags.json").read_text()) if (LAB_DIR / "tags.json").exists() else {}
-        code = _code(set(tags))
-        tag, d = f"p{n}e{k}", Path(f"/workspace/exp_{code}")
-        tags[d.name] = tag
-        (LAB_DIR / "tags.json").write_text(json.dumps(tags))
-        prompt = lab_prompt(instruction, d)
-        t = threading.Thread(target=run_experiment, args=(tag, d, prompt, model, api_key, root, trial, logs_dir, results))
-        t.start()
-        threads.append(t)
-    for t in threads:
-        t.join()
+    return "".join(secrets.choice(alphabet) for _ in range(int(os.environ.get("LAB_DIR_CODE_LEN", "16"))))
 
 
 def _read_records(root: Path) -> list[dict]:
@@ -298,8 +261,8 @@ def _read_records(root: Path) -> list[dict]:
 
 
 def choose_final(store: list[dict]) -> dict | None:
-    """The round's final answer (/workspace/predictions.csv, graded by the verifier like any MLE-bench run): this
-    round's submitted record with the best VALIDATION score (MLE-bench lab evals: final = best submitted record)."""
+    """The trial's final answer (/workspace/predictions.csv, graded by the task's own verifier like any MLE-bench run):
+    the experiment's submitted file (MLE-bench lab evals: the best submitted record by validation score)."""
     lower = os.environ.get("LAB_LOWER_IS_BETTER") == "1"
     cands = sorted((r for r in store if r.get("status") == "submitted" and r.get("score") is not None),
                    key=lambda r: r["score"], reverse=not lower)
@@ -313,6 +276,9 @@ def choose_final(store: list[dict]) -> dict | None:
     return None
 
 
+EXP_TAG = "exp"  # the experiment's name in logs/submissions (one experiment per trial)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--instruction", required=True)
@@ -324,7 +290,7 @@ def main():
     if not (model and api_key and m):
         print(f"lab runner: need LLM_MODEL, LLM_API_KEY and LLM_BASE_URL=.../sessions/<trial>/v1 (got {base_url!r})", file=sys.stderr)
         sys.exit(1)
-    root, trial = m.group(1), m.group(2)
+    trial = m.group(2)
     logs_dir = Path(a.logs_dir)
     logs_dir.mkdir(parents=True, exist_ok=True)
     cap_terminal()
@@ -336,31 +302,20 @@ def main():
         "keep_max_mb": float(env("LAB_KEEP_MAX_MB") or 200), "code_max_mb": float(env("LAB_CODE_MAX_MB") or 10),
         "code_file_max_mb": float(env("LAB_CODE_FILE_MAX_MB") or 2),
         "submission_max_mb": float(env("LAB_SUBMISSION_MAX_MB") or 500)}))
-    archive = _read_records(LAB_DIR / "archive")  # earlier rounds (read-only snapshot mounted by the dispatcher)
-    try:  # diagnostics: is the archive mount there and readable?
-        diag = subprocess.run("id; ls -la /var/lib/msl-lab /var/lib/msl-lab/archive 2>&1 | head -20; "
-                              "grep msl-lab /proc/mounts", shell=True, capture_output=True, text=True, timeout=30)
-        (logs_dir / "lab_env.txt").write_text(diag.stdout + diag.stderr)
-    except Exception:
-        pass
-    (LAB_DIR / "seq").write_text(str(max([int(r.get("seq") or 0) for r in archive] + [0])))
-    P, K = int(env("LAB_PHASES") or 2), int(env("LAB_K") or 4)
-    print(f"[lab] trial {trial}: {P} phases x {K} experiments; record holds {len(archive)} earlier experiment(s)", flush=True)
+    archive = _read_records(LAB_DIR / "archive")  # the task's finished experiments (snapshot taken at trial start)
+    print(f"[lab] trial {trial}: one experiment; the record holds {len(archive)} finished experiment(s)", flush=True)
+    d = Path(f"/workspace/exp_{_code()}")
     results: dict = {}
-    for n in range(1, P + 1):
-        phase(n, K, a.instruction, model, api_key, root, trial, logs_dir, results)
-    # Safety net: publish anything still staged (e.g. an experiment thread that died) before the store is read.
-    tags = json.loads((LAB_DIR / "tags.json").read_text()) if (LAB_DIR / "tags.json").exists() else {}
-    for name, tag in tags.items():
-        publish(Path("/workspace") / name, tag, trial, logs_dir)
+    run_experiment(EXP_TAG, d, lab_prompt(a.instruction, d), model, api_key, base_url, trial, logs_dir, results)
+    publish(d, EXP_TAG, trial, logs_dir)  # safety net: anything still staged
     store = _read_records(LAB_DIR / "store")
     final = choose_final(store) if env("LAB_FINAL", "best") == "best" else None
-    keep = ("id", "seq", "status", "score", "signed", "sha256", "tag")
+    keep = ("id", "seq", "status", "score", "signed", "sha256")
     Path(a.trajectory_path).write_text(json.dumps({
-        "lab": True, "accum": True, "trial": trial, "phases": P, "k": K, "experiments": results, "store": store,
+        "lab": True, "accum": True, "async": True, "trial": trial, "experiments": results, "store": store,
         "archive": [{k: r.get(k) for k in keep} for r in archive], "final": final}, indent=1))
-    print(f"[lab] done: {len(results)} experiments, {len(store)} new records "
-          f"({sum(r.get('status') == 'submitted' for r in store)} submitted)", flush=True)
+    print(f"[lab] done: {len(store)} record(s) ({sum(r.get('status') == 'submitted' for r in store)} submitted)",
+          flush=True)
 
 
 if __name__ == "__main__":
