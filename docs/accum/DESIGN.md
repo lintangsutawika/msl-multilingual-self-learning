@@ -83,8 +83,11 @@ Status: approved direction (user, 2026-12-12); OpenHands harness. Supersedes lab
   stop). `validate` / `experiments validate` = feedback only, logged per experiment in `<exp>/.validations.jsonl`
   (count + last score for the no-submission summary; `LAB_VALIDATE_CAP`, default 0 = off).
 - Archive delivery: the dispatcher makes a hard-link snapshot (cp -al, no data copied) of `runs/<run>/records/<task>/`
-  per round in `runs/<run>/record_snapshots/<trial>/` and bind-mounts it read-only at /var/lib/msl-lab/archive
-  (harbor `--mounts`; hpc_sandbox_env binds user mounts also on fleet hosts, from port/fullsuite-eval). Archive files
+  per round in `runs/<run>/record_snapshots/<trial>/` and bind-mounts it read-only at /var/lib/msl-lab/.archive-mount
+  (harbor `--mounts`; hpc_sandbox_env binds user mounts also on fleet hosts, from port/fullsuite-eval). Lustre refuses
+  the pod's non-root users on that mount whatever the file modes (smoke 2026-12-12: the first smoke's second rounds
+  saw an empty record), so the agent install copies it as root into /var/lib/msl-lab/archive (root-owned, a+rX,
+  read-only to agents). Archive files
   are never rewritten in place, so a snapshot stays fixed while concurrent rounds merge. Merge = after the round, on the
   client, under flock (src/rollout/lab_record.py); seq is assigned at merge in the round's publish order. Test-split
   scores of archived records live in `records/<task>/private.json` (never in a snapshot); the trainer reads them for the
@@ -100,6 +103,8 @@ Status: approved direction (user, 2026-12-12); OpenHands harness. Supersedes lab
   data/mle-dojo-harbor-tasks-v2-nokaggle-accum) run the original verifier as tests/test_final.sh, then
   tests/grade_experiments.py, which adds `experiments: {tag: {score, valid, error}}` to grade.json (also
   experiments.json); verifier timeout 3600 s.
+- Prompt: the {workflow} body is the user-approved text (2026-12-12) in src/rollout/prompts/lab_workflow.md; the
+  `experiments` CLI documents every command and flag with examples in `--help` and its errors say what to fix.
 - Lab-format MLE-bench eval (follow-up on port/fullsuite-eval): run with DISPATCH_LAB_RECORD=0 (empty record, no
   merge), LAB_PHASES/LAB_K as in training, the same runner/CLI/prompt; final = best submitted record by validation
   score (choose_final). The eval tasks' validate runs on the host (validate_host.py) and prints the same signed line,
