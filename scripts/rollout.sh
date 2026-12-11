@@ -201,7 +201,11 @@ RELAY_SECRET="$(openssl rand -hex 16)"
 export SANDBOX="${SANDBOX:-sail}"
 if [ "$SANDBOX" = hpcsb ]; then
   LOCAL_DIR="/dev/shm/msl-${JOBTAG}-${RUN_NAME}"; mkdir -p "$LOCAL_DIR"; chmod 700 "$LOCAL_DIR"
-  LOCAL_SOCKET="${LOCAL_DIR}/llm.sock"; LOCAL_PORT="$((PORT + 200))"; AGENT_PORT=39317
+  LOCAL_SOCKET="${LOCAL_DIR}/llm.sock"; AGENT_PORT=39317
+  # Host-side TCP port of the forwarder (health check, startup probe): a FREE port, not PORT+200. CPU nodes are
+  # shared between jobs, and two clients on one node with the same fixed port (30210) made the second forwarder
+  # crash-loop (2026-12-11: 35B smoke + 27B eval on hnode004). Pods use the per-job unix socket either way.
+  LOCAL_PORT="${LOCAL_PORT:-$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')}"
   RELAY_URL="http://127.0.0.1:${LOCAL_PORT}"   # host side: health check, startup probe
   AGENT_URL="http://llm:${AGENT_PORT}"         # inside the pods
   HPCSB_UPSTREAMS="llm=${LOCAL_SOCKET}@${AGENT_PORT}"
