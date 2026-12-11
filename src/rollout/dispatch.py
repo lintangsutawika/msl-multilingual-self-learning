@@ -34,6 +34,7 @@ import json
 import os
 import random
 import urllib.request
+import shutil
 import signal
 import subprocess
 import sys
@@ -42,6 +43,8 @@ from datetime import datetime
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))  # src.rollout.lab_record
 VENV = Path(os.environ.get("MSL_VENV") or REPO / ".venv")
 HARBOR = os.environ.get("DISPATCH_HARBOR") or str(VENV / "bin" / "harbor")
 DOTENV = Path(os.environ.get("MSL_DOTENV") or REPO / ".env")
@@ -105,6 +108,13 @@ def fresh_validates(spool: Path) -> int:
 
 
 LAB = os.environ.get("DISPATCH_LAB") == "1"  # one trial = one task's lab round (src/rollout/lab_runner.py)
+# Accumulating lab (docs/accum/DESIGN.md): each task keeps a persistent record, runs/<run>/records/<task>/
+# (src/rollout/lab_record.py); a round starts from a read-only snapshot of it and its new records are merged back when
+# it ends. DISPATCH_LAB_RECORD=0 turns it off (every round starts from an empty record, e.g. evals).
+LAB_RECORD = LAB and os.environ.get("DISPATCH_LAB_RECORD", "1") == "1"
+LAB_AE = ("LAB_K", "LAB_PHASES", "LAB_EXP_MAX_ITER", "LAB_EXP_MAX_SECONDS", "LAB_DIR_CODE_LEN", "LAB_MIN_FIELD_CHARS",
+          "LAB_VALIDATE_CAP", "LAB_KEEP_MAX_MB", "LAB_CODE_MAX_MB", "LAB_CODE_FILE_MAX_MB", "LAB_SUBMISSION_MAX_MB",
+          "LAB_FINAL", "LAB_WORKFLOW")
 
 
 def lab_lower(task: str) -> bool:
@@ -138,12 +148,19 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
         env.setdefault(k, v)
     env["SAIL_API_KEY"] = env.get("SAIL_API_KEY") or env.get("SAIL_KEY", "")
     env["PYTHONPATH"] = f"{REPO}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(REPO)  # -a src.rollout...
+    mounts = []
+    if LAB_RECORD:
+        from src.rollout.lab_record import snapshot
+        snap = a.run_dir / "record_snapshots" / trial
+        n = snapshot(a.run_dir / "records" / task, snap)
+        mounts = ["--mounts", json.dumps([{"type": "bind", "source": str(snap), "target": "/var/lib/msl-lab/archive",
+                                           "read_only": True}])]
+        log(f"{trial}: record snapshot with {n} earlier experiment(s)")
     cmd = [
         HARBOR, "run",
         "-p", str(REPO / a.tasks_dir / task),
         "-a", ("src.rollout.openhands_agent:LabOpenHandsSDK" if LAB else a.agent), "-m", f"litellm_proxy/{a.model}",
-        *([x for k in ("LAB_K", "LAB_M", "LAB_EXP_MAX_ITER", "LAB_EXP_MAX_SECONDS", "LAB_REQUIRE_HYPOTHESIS", "LAB_DIR_CODE_LEN") if os.environ.get(k)
-           for x in ("--ae", f"{k}={os.environ[k]}")] if LAB else []),
+        *([x for k in LAB_AE if os.environ.get(k) for x in ("--ae", f"{k}={os.environ[k]}")] if LAB else []),
         *(["--ae", f"LAB_LOWER_IS_BETTER={int(lab_lower(task))}",
            "--override-memory-mb", str(int(os.environ.get("LAB_MEMORY_MB", "65536")))] if LAB else []),
         "-e", HPCSB_ENV if HPCSB else "sail.harbor:SailboxEnvironment",
@@ -156,6 +173,7 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
         *(["--ae", f"TERMINAL_MAX_TIMEOUT={a.terminal_max_timeout}"] if a.terminal_max_timeout else []),
         *(["--ae", f"LLM_TIMEOUT={a.llm_timeout}"] if a.llm_timeout else []),
         *(["--agent-timeout-multiplier", str(a.agent_timeout_multiplier)] if a.agent_timeout_multiplier else []),
+        *mounts,
         "--job-name", trial,
         "-o", str(a.jobs_dir), "-y",
     ]
@@ -163,6 +181,17 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
     log(f"start {trial} (task {task}) -> {base}")
     return subprocess.Popen(["timeout", str(a.trial_timeout), *cmd], cwd=REPO, env=env,
                             stdout=out, stderr=subprocess.STDOUT)
+
+
+def merge_record(trial: str, a) -> None:
+    """Merge a finished round's new records into its task's persistent record; drop the round's snapshot."""
+    from src.rollout.lab_record import merge
+    task = trial.split("__")[0]
+    try:
+        merge(a.run_dir / "records" / task, a.jobs_dir / trial, trial, log=log)
+    except Exception as e:  # a failed merge loses one round's records, never the dispatcher
+        log(f"record merge {trial} FAILED: {type(e).__name__}: {e}")
+    shutil.rmtree(a.run_dir / "record_snapshots" / trial, ignore_errors=True)
 
 
 def main() -> int:
@@ -207,6 +236,7 @@ def main() -> int:
     if HPCSB and os.environ.get("HPCSB_FLEET_SPEC"):
         log(f"sandboxes on fleet {os.environ['HPCSB_FLEET_SPEC']} (local slots: {os.environ.get('HPCSB_LOCAL_SLOTS', '0')})")
     run_dir = Path(a.run_dir)
+    a.run_dir = run_dir
     ep = read_env(run_dir / "endpoint.env")
     if not ep.get("RELAY_URL") or not ep.get("RELAY_SECRET"):
         log(f"no endpoint in {run_dir}/endpoint.env")
@@ -315,7 +345,11 @@ def main() -> int:
             if nxt is None:
                 exhausted = True
                 break
-            running[nxt[1]] = launch(*nxt, ep, a, logs)
+            try:
+                running[nxt[1]] = launch(*nxt, ep, a, logs)
+            except Exception as e:  # e.g. the record snapshot failed: a failed trial, not a dead dispatcher
+                log(f"LAUNCH ERROR {nxt[1]}: {type(e).__name__}: {e}")
+                running[nxt[1]] = subprocess.Popen(["false"])
             started[nxt[1]] = time.time()
             launched += 1
             n_started += 1
@@ -333,6 +367,8 @@ def main() -> int:
                 log(f"done {trial} exit={p.returncode} after {secs:.0f}s" + (" INFRA FAILURE (sandbox lost; excluded)"
                                                                             if infra else ""))
                 del running[trial]
+                if LAB_RECORD:
+                    merge_record(trial, a)
                 n_done += 1
                 if trial in early_stopped:
                     early_stopped.discard(trial)

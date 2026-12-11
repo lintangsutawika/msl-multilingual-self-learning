@@ -67,7 +67,7 @@ submit_trainer() {
     SPOOL_DIR="${S}/${ROLLOUT_RUN}/spool" SPOOL_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" METRIC_DIRECTIONS="$D" \
     ATTEMPTS="${ATTEMPTS:-3}" NUM_ROLLOUT="${NUM_ROLLOUT:-40}" SAVE_INTERVAL="${SAVE_INTERVAL:-2}" KEEP_CKPT="${KEEP_CKPT:-3}" \
     KEEP_HF_EVERY="${KEEP_HF_EVERY:-10}" ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-64}" GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-64}" \
-    LR="${LR:-2e-6}" SPOOL_MAX_STALENESS="${SPOOL_MAX_STALENESS:-4}" SPOOL_REWARD=lab SPOOL_TRUNC_REWARD=none SPOOL_EPISODE_BUDGET=0 \
+    LR="${LR:-2e-6}" SPOOL_MAX_STALENESS="${SPOOL_MAX_STALENESS:-4}" SPOOL_REWARD="${SPOOL_REWARD:-lab}" SPOOL_TRUNC_REWARD=none SPOOL_EPISODE_BUDGET=0 \
     ${SEED:+SEED="$SEED"} \
     qsub -N "$TRAINER_RUN" -j oe -o logs/ -P "$PROJECT" -q "$QUEUE" -V -v RTYPE=rt_HF -l select=1 -l walltime="$WALLTIME" scripts/trainer.sh)
   log "trainer ${TRAINER_JOB}"
@@ -164,6 +164,7 @@ status() {
   echo "-- spool: $(ls "$R/spool" 2>/dev/null | wc -l) session files, weight_version $(cat "$R/weight_version" 2>/dev/null), rounds finished $(ls -d "$R"/trials/*/*/result.json 2>/dev/null | wc -l)"
   echo "-- trainer: $(tail -1 "$REPO/logs/trainer-${TRAINER_JOB}.progress" 2>/dev/null)"
   echo "-- LATEST: $(cat "${S}/${TRAINER_RUN}/LATEST" 2>/dev/null)"
+  [ -d "$R/records" ] && echo "-- task records (accum): $(ls "$R/records" | wc -l) tasks, $(ls -d "$R"/records/*/e*/ 2>/dev/null | wc -l) records, $(du -sh "$R/records" 2>/dev/null | cut -f1)"
   echo "-- pool:"; POOL_SPEC="$POOL_SPEC" pool_ctl status 2>&1 | tail -5 || true
   if [ -n "${HPCSB_FLEET_SPEC:-}" ]; then echo "-- fleet:"; fleet_ctl status 2>&1 | tail -8 || true; fi
 }

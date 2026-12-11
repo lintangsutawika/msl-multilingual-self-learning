@@ -57,6 +57,10 @@ Env:
                          gain; "binary" = 1 if it beats the trial's best, first scored episode skipped;
                          "rank" = like binary, but only a score that passes at least one more
                          leaderboard entry than the trial's best counts (needs a leaderboard)
+                         "lab" = lab rounds (phase-2 advantage over phase 1, best validated score; _lab_eligible);
+                         "lab_accum" = accumulating lab (test-split score of each experiment's submitted file,
+                         leave-one-out advantage within its phase, all phases trained; _lab_accum_eligible,
+                         docs/accum/DESIGN.md; SPOOL_LAB_NOVAL_R, SPOOL_LAB_FRONTIER_BONUS, SPOOL_RECORDS_DIR)
     SPOOL_TRUNC_REWARD   reward of an episode with a call that hit the generation cap (default -1);
                          "none": no truncation penalty, the episode keeps its ordinary reward
     SPOOL_MALFORMED_REWARD  if set: reward of an episode with a malformed tool call, i.e. a response
@@ -566,6 +570,8 @@ def _eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float]]:
     """Unconsumed (segment, reward) pairs from closed episodes, oldest first, for trainer step `step`."""
     if REWARD == "lab":
         return _lab_eligible(consumed, step)
+    if REWARD == "lab_accum":
+        return _lab_accum_eligible(consumed, step)
     directions = _directions()
     timeline = _sota_timeline(directions) if REWARD == "sota" else {}
     out: list[tuple[list[dict], float]] = []
@@ -1070,6 +1076,185 @@ def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float
                 f"advantage {[round(r - mean_prior, 3) for t, r in sorted(R.items()) if t.startswith('p2')]}"
                 + (f"; novelty {[round(nov.get(t, float('nan')), 3) for t in sorted(R) if t.startswith('p2')]}" if NOVELTY_LAMBDA else ""))
         if _LAB_LOGGED.get(base) != line:  # every poll re-scores every finished round: log each result once
+            _LAB_LOGGED[base] = line
+            _log(line)
+    out.sort(key=lambda x: x[0][0].get("ts", 0))
+    return out
+
+
+# --- SPOOL_REWARD=lab_accum: the accumulating lab (docs/accum/DESIGN.md §3) -----------------------------------------
+# R(e) = option-3 percentile (_task_reward) of experiment e's SUBMITTED file graded on the TEST split by the round's
+# verifier (grade.json "experiments", src/rollout/accum_verifier/grade_experiments.py); no submission, an unverified
+# record, an invalid file or a copy (below) -> SPOOL_LAB_NOVAL_R. Optional frontier bonus: + SPOOL_LAB_FRONTIER_BONUS
+# if R(e) beats the best R of the task's record before this round (the round's snapshot; test scores from
+# runs/<rollout run>/records/<task>/private.json). Advantage A(e) = R(e) - mean R of the OTHER experiments of the same
+# phase of the same round (leave-one-out); every phase is trained. Copy guard: a submission whose sha256 equals an
+# earlier record's, or whose validation AND test scores both equal an earlier record's, earns the no-submission value
+# (earlier = the round's snapshot + this round's records published before it).
+FRONTIER_BONUS = float(os.environ.get("SPOOL_LAB_FRONTIER_BONUS", "0") or 0)
+RECORDS_DIR = Path(os.environ.get("SPOOL_RECORDS_DIR", str(SPOOL_DIR.parent / "records")))
+_ACCUM_TAG = re.compile(r"^(.*)-p(\d+)e(\d+)$")
+
+
+def _accum_round(base: str) -> tuple[dict, dict] | None:
+    """(trajectory.json, verifier grade.json) of a finished accum round, or None while either is missing."""
+    traj = grade = None
+    for t in TRIALS_DIR.glob(f"{base}/*/agent/trajectory.json"):
+        try:
+            traj = json.loads(t.read_text())
+        except Exception:
+            return None
+    g = _grade(base)
+    if g is not None:
+        grade = g
+    if not traj or grade is None:
+        return None
+    return traj, grade
+
+
+def _verify_signed(comp: str, line: str | None) -> float | None:
+    import hashlib, hmac
+    m = re.match(r"score=(\S+)\s+sig=([0-9a-f]{16})$", line or "")
+    if not m:
+        return None
+    key = None
+    for d in (os.environ.get("SCORE_KEYS_DIR"), str(TASKS_DIR)):
+        f = Path(d) / comp / "environment" / "score_key" if d else None
+        if f and f.is_file():
+            key = f.read_bytes().strip(); break
+    if key is None:
+        return None
+    want = hmac.new(key, f"{comp}:{m.group(1)}".encode(), hashlib.sha256).hexdigest()[:16]
+    return _to_score(m.group(1)) if hmac.compare_digest(m.group(2), want) else None
+
+
+def accum_rewards(comp: str, traj: dict, grade: dict, private: dict, board, low: bool, base: str = "") -> dict:
+    """Per-experiment R, advantage and diagnostics of one finished accum round (pure given its inputs, apart from the
+    own-run score history used for saturated tasks). Returns {tag: {phase, R, A, status, test, why}}."""
+    exps = traj.get("experiments") or {}
+    tests = grade.get("experiments") or {}
+    store = {r.get("tag"): r for r in traj.get("store") or [] if r.get("tag")}
+    archive = traj.get("archive") or []
+    # Earlier records for the copy guard: (seq, sha256, val score, test score).
+    earlier = []
+    for r in archive:
+        p = private.get(r.get("id")) or {}
+        earlier.append((r.get("seq") or 0, r.get("sha256"), _to_score(r.get("score")),
+                        _to_score(p.get("test_score")) if p.get("test_valid") else None))
+    for tag, r in store.items():
+        t = tests.get(tag) or {}
+        earlier.append((r.get("seq") or 0, r.get("sha256"), _to_score(r.get("score")),
+                        _to_score(t.get("score")) if t.get("valid") else None))
+    out = {}
+    for tag, e in exps.items():
+        m = re.fullmatch(r"p(\d+)e\d+", str(tag))
+        if not m:
+            continue
+        rec, t = store.get(tag), tests.get(tag) or {}
+        info = {"phase": int(m.group(1)), "status": (rec or {}).get("status") or "no-record", "test": None, "why": ""}
+        x = None
+        if not rec or rec.get("status") != "submitted":
+            info["why"] = "no submission"
+        elif _verify_signed(comp, rec.get("signed")) is None:
+            info["why"] = "unverified signature"
+        elif not t.get("valid") or _to_score(t.get("score")) is None:
+            info["why"] = "invalid on test"
+        else:
+            x = _to_score(t["score"])
+            val, sha, seq = _to_score(rec.get("score")), rec.get("sha256"), rec.get("seq") or 0
+            for s2, h2, v2, x2 in earlier:
+                if s2 >= seq:
+                    continue
+                if (sha and h2 == sha) or (val is not None and v2 == val and x2 is not None and x2 == x):
+                    info["why"] = "copy of an earlier record"
+                    x = None
+                    break
+        info["test"] = x
+        out[tag] = info
+    for tag, info in out.items():
+        if info["test"] is not None:
+            _own_add(comp, f"{base}:{tag}", info["test"], board, low)
+    prev = [_to_score(p.get("test_score")) for r in archive for p in [private.get(r.get("id")) or {}]
+            if p.get("test_valid") and _to_score(p.get("test_score")) is not None]
+    prev_best = max((_task_reward(comp, v, board, low) for v in prev), default=None)
+    for tag, info in out.items():
+        info["R"] = _task_reward(comp, info["test"], board, low)
+        info["frontier"] = bool(FRONTIER_BONUS and info["test"] is not None and prev_best is not None
+                                and info["R"] > prev_best)
+        if info["frontier"]:
+            info["R"] += FRONTIER_BONUS
+    for tag, info in out.items():
+        others = [o["R"] for t2, o in out.items() if t2 != tag and o["phase"] == info["phase"]]
+        info["A"] = info["R"] - sum(others) / len(others) if others else None
+    return out
+
+
+def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float]]:
+    directions = _directions()
+    groups: dict[str, dict[str, list[dict]]] = {}
+    for f in sorted(SPOOL_DIR.glob("*.jsonl")):
+        m = _ACCUM_TAG.match(f.stem)
+        if not m or not _wanted(m.group(1)):
+            continue
+        groups.setdefault(m.group(1), {})[f"p{m.group(2)}e{m.group(3)}"] = f
+    out: list[tuple[list[dict], float]] = []
+    for base, files in groups.items():
+        if not any(TRIALS_DIR.glob(f"{base}/*/result.json")) or _infra_failed(base):
+            continue
+        comp = _competition(base)
+        direction = directions.get(comp)
+        if direction is None:
+            continue
+        rnd = _accum_round(base)
+        if rnd is None or "experiments" not in rnd[1]:
+            msg = f"accum round {base}: no trajectory or no per-experiment test grades; not trained"
+            if _LAB_LOGGED.get(base) != msg:
+                _LAB_LOGGED[base] = msg; _log(msg)
+            continue
+        traj, grade = rnd
+        try:
+            private = json.loads((RECORDS_DIR / comp / "private.json").read_text())
+        except Exception:
+            private = {}
+        res = accum_rewards(comp, traj, grade, private, _leaderboard(comp), direction == "lower", base)
+        _own_save()
+        for tag, f in files.items():
+            info = res.get(tag)
+            if not info or info["A"] is None:
+                continue
+            recs = []
+            for line in f.read_text().splitlines():
+                try:
+                    recs.append(json.loads(line))
+                except Exception:
+                    continue
+            if not recs or any(r.get("capture_gap") for r in recs):
+                continue
+            calls = sorted(recs, key=lambda r: r.get("ts", 0))
+            _STATS[calls[0]["id"]] = {"reward": info["R"], "calls": len(calls), "partial": False}
+            for seg in _segments(calls):
+                if seg[0]["id"] in consumed:
+                    continue
+                if not all(c.get("ids_logprobs_aligned") and c.get("response_token_ids") for c in seg):
+                    continue
+                if _seq_len(seg) > MAX_TOKENS:
+                    continue
+                if MAX_STALENESS:
+                    steps = [_eff_version(c["weight_version"]) for c in seg if c.get("weight_version") is not None]
+                    if steps and step - min(steps) > int(MAX_STALENESS):
+                        continue
+                _EPISODE_OF[seg[0]["id"]] = calls[0]["id"]
+                out.append((seg, info["A"]))
+        phases = sorted({i["phase"] for i in res.values()})
+        fmt = lambda v: "-" if v is None else f"{v:.3f}"
+        line = (f"accum round {base} [{'own-run ranking' if comp in _OWN['saturated'] else 'leaderboard'}]: "
+                + "; ".join(f"phase {p}: R [{', '.join(fmt(res[t]['R']) for t in sorted(res) if res[t]['phase'] == p)}] "
+                            f"A [{', '.join(fmt(res[t]['A']) for t in sorted(res) if res[t]['phase'] == p)}]" for p in phases)
+                + f"; test {[res[t]['test'] for t in sorted(res)]}"
+                + (("; no-reward " + ", ".join(f"{t}: {res[t]['why']}" for t in sorted(res) if res[t]["why"]))
+                   if any(i["why"] for i in res.values()) else "")
+                + (f"; frontier {[t for t in sorted(res) if res[t]['frontier']]}" if FRONTIER_BONUS else ""))
+        if _LAB_LOGGED.get(base) != line:
             _LAB_LOGGED[base] = line
             _log(line)
     out.sort(key=lambda x: x[0][0].get("ts", 0))

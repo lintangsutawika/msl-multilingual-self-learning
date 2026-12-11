@@ -79,9 +79,11 @@ class CondensingOpenHandsSDK(OpenHandsSDK):
 
 
 class LabOpenHandsSDK(CondensingOpenHandsSDK):
-    """MSL lab mode: one trial = one task's lab round. The runner (src/rollout/lab_runner.py) runs LAB_K fresh-context
-    experiments in parallel, then LAB_M that can read them through the `experiments` command
-    (src/rollout/experiments_cli.py), each on its own model session <trial>-p<phase>e<k>."""
+    """MSL accumulating lab (docs/accum/DESIGN.md): one trial = one task's lab round. The runner
+    (src/rollout/lab_runner.py) runs LAB_PHASES phases of LAB_K fresh-context experiments, each on its own model session
+    <trial>-p<phase>e<k>; experiments read and extend the task's record through the `experiments` command
+    (src/rollout/experiments_cli.py). The record of earlier rounds is a read-only bind mount at /var/lib/msl-lab/archive
+    (the dispatcher's per-round snapshot of runs/<run>/records/<task>)."""
 
     async def install(self, environment) -> None:
         await super().install(environment)
@@ -97,6 +99,6 @@ class LabOpenHandsSDK(CondensingOpenHandsSDK):
                                # random-named folders; root keeps full access for grading. LAB_LIST_WORKSPACE=1 turns it off.
                                + ("" if os.environ.get("LAB_LIST_WORKSPACE") == "1" else "chmod 1733 /workspace && ") +
                                "if [ -x /usr/local/bin/validate ] && [ ! -e /usr/local/bin/validate.orig ]; then "
-                               "mv /usr/local/bin/validate /usr/local/bin/validate.orig && "
-                               "install -m 755 /tmp/msl-validate-wrapper /usr/local/bin/validate; fi",
+                               "mv /usr/local/bin/validate /usr/local/bin/validate.orig; fi && "
+                               "install -m 755 /tmp/msl-validate-wrapper /usr/local/bin/validate",
                                user="root")
