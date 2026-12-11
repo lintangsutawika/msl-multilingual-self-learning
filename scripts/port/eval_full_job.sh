@@ -7,6 +7,9 @@ umask 022
 export PATH=/opt/pbs/bin:$PATH
 : "${POOL_SPEC:?}" "${HPCSB_FLEET_SPEC:?}" "${EVAL_CKPT:?}" "${EVAL_VER:?}" "${RUN_NAME:?}"
 log() { echo "[eval-full $(date +%F' '%T)] $*"; }
+# PBS copies the job output to logs/ only at the end: keep a live copy in the run dir.
+mkdir -p "/groups/gai51740/aci18914wh/msl/runs/$RUN_NAME"
+exec > >(tee -a "/groups/gai51740/aci18914wh/msl/runs/$RUN_NAME/eval_full.log") 2>&1
 FL=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["harnessforge_src"])' "$HPCSB_FLEET_SPEC")
 FPY=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["python"])' "$HPCSB_FLEET_SPEC")
 fleet() { PYTHONPATH=$FL $FPY -m harnessforge.sandboxhost "$1" --spec "$HPCSB_FLEET_SPEC" "${@:2}"; }
