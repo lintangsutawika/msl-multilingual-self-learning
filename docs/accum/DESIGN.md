@@ -89,7 +89,9 @@ Status: approved direction (user, 2026-12-12); OpenHands harness. Supersedes lab
   task's rules lines about `validate` are dropped (no mention of validate in any of the 113 tasks' prompts); agents
   build their own validation split and `experiments submit` requires `--self-score X` (stored as `self_score`, shown
   as "self-reported, unverified"); no validation score is recorded (format/row checks still apply). Copy guard when
-  off: sha256 identity or equal test score. SPOOL_LAB_REWARD_SPLIT=val with LAB_VALIDATE=off is refused (launcher and
+  off: sha256 identity or equal test score. Smoke finding (LAB_VALIDATE=off, titanic): the equal-test-score rule flagged 2 of
+  15 experiments whose predictions differed from the earlier record in 22 and 35 of 323 rows (accuracy on a few
+  hundred rows ties often), i.e. false positives; consider sha256-only (or a prediction-similarity threshold) for off. SPOOL_LAB_REWARD_SPLIT=val with LAB_VALIDATE=off is refused (launcher and
   spool import).
 - Test scores are never visible to agents, in any mode: they exist only in grade.json (written by the verifier after
   the agent has ended), runs/<run>/records/<task>/private.json (mode 600, never snapshotted) and the trainer's logs.
