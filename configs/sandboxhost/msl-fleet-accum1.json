@@ -1,9 +1,9 @@
 {
- "_comment": "9B accum run 1: 8 rt_HC hosts x 5 rounds (as lab3; umask 022 required, see msl-fleet.json).",
+ "_comment": "9B async accum run 1: 10 rt_HC hosts (32 cores, 320 GB each) x 16 one-experiment sandboxes = 160 in flight; LAB_CPUS=2 (thread caps; hpc-sandbox sets no CPU limit), LAB_MEMORY_MB=16384 (memory watchdog): 16 x 16 GB = 256 GB per host. umask 022 required, see msl-fleet.json.",
  "fleet_id": "sbh-msl-accum1",
  "state_root": "~/hf-dev/sandboxhosts/state",
- "hosts": 8,
- "slots_per_host": 5,
+ "hosts": 10,
+ "slots_per_host": 16,
  "lease_s": 900,
  "python": "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python",
  "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-dppo/src",

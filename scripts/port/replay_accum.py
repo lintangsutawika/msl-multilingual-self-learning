@@ -2,8 +2,8 @@
 
     python scripts/port/replay_accum.py <rollout run dir> [SPOOL_INCLUDE prefixes, comma-separated] [--json out.json]
 
-Prints the spool's per-round line (R and leave-one-out advantage per phase, test scores, no-reward reasons) and a
-summary. Use SPOOL_INCLUDE subsets on big runs (every round's spool is read into memory).
+Prints the spool's per-experiment line (task, t, R, test score or reason, case, peers' t, advantage) and a summary.
+SPOOL_NOW=<unix time> replays as of that time (peer timeout); SPOOL_INCLUDE subsets keep memory small on big runs.
 """
 import contextlib, importlib, io, json, os, re, sys, tempfile
 from pathlib import Path
@@ -18,16 +18,17 @@ os.environ.update(SPOOL_DIR=str(run / "spool"), SPOOL_TRIALS_DIR=str(run / "tria
                   SPOOL_STATE=f"{tmp}/consumed.json", SPOOL_OWN_SCORES=f"{tmp}/own_scores.json", SPOOL_TASKS_DIR=T,
                   SCORE_KEYS_DIR=T, SPOOL_INCLUDE=inc,
                   METRIC_DIRECTIONS=os.environ.get("METRIC_DIRECTIONS", f"{G}/base/metric_directions_dojo_v2.json"),
-                  SPOOL_SATURATED=os.environ.get("SPOOL_SATURATED", f"@{G}/base/saturated_tasks_dojo.json"))
+                  SPOOL_SATURATED=os.environ.get("SPOOL_SATURATED", f"@{G}/base/saturated_tasks_dojo_accum.json"),
+                  SPOOL_LAB_FIXED=f"{tmp}/fixed.json")
 sys.path.insert(0, str(REPO))
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     sr = importlib.import_module("src.trainer.spool_rollout")
     out = sr._lab_accum_eligible(set(), 0)
-lines = [l for l in buf.getvalue().splitlines() if "accum round" in l]
+lines = [l for l in buf.getvalue().splitlines() if "accum " in l]
 print("\n".join(lines))
-rounds = [l for l in lines if "phase 1:" in l]
-print(f"\n{len(rounds)} scored round(s), {len(lines) - len(rounds)} skipped; {len(out)} training segments, "
+exps = [l for l in lines if "accum exp " in l]
+print(f"\n{len(exps)} trainable experiment(s), {len(lines) - len(exps)} skipped; {len(out)} training segments, "
       f"advantage sum {sum(a for _, a in out):+.4f}, mean {sum(a for _, a in out) / max(1, len(out)):+.4f}")
 if "--json" in sys.argv:
     json.dump({"lines": lines, "segments": len(out)}, open(sys.argv[sys.argv.index("--json") + 1], "w"))

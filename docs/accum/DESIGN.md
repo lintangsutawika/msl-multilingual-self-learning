@@ -19,7 +19,7 @@ Status: approved direction (user, 2026-12-12); OpenHands harness. Supersedes lab
   time, last validated score if any). Its reward is the no-submission value (SPOOL_LAB_NOVAL_R, −0.1).
 - Record fields: id, seq (publish order), tags (agent + system), hypothesis, summary, details, conclusion,
   score (the submitted file's VALIDATION score, signed — the only score shown to agents), code + submission copies,
-  status. Never shown: phase, session tag, raw times, signature, private score.
+  status. Never shown: trial, record index t, raw times, signature, private (test) score.
 - What a record keeps of the experiment's code (user addition, 2026-12-12):
   - ALL source files in the experiment's own folder, recursively: .py .sh .ipynb .md .txt .json .yaml .yml .toml .cfg
     .r; skipped: data/caches/outputs (any other extension: .csv .parquet .npy .pkl .pt .bin, images, ...), hidden files
@@ -38,74 +38,84 @@ Status: approved direction (user, 2026-12-12); OpenHands harness. Supersedes lab
 - System tags from the experiment's code (libraries used: lightgbm/xgboost/catboost/sklearn/torch/…; gpu used yes/no).
   Agent tags normalized (lowercase, hyphens); suggested vocabulary in the prompt. **No reward depends on tags.**
 
-## 2. The record accumulates per task
-- One persistent record per task and run: `runs/<run>/records/<task>/` on /groups (records + code/submission copies,
-  `seq` counter). A round starts from a snapshot of it (copied into the sandbox store at agent install, read-only to
-  agents as now); at round end the round's new records are merged back (by the dispatcher on the client node, from the
-  synced trajectory/store). Rounds of the same task running concurrently both start from the same snapshot and merge
-  afterwards (seq assigned at merge).
-- A round = P phases (`LAB_PHASES`, default 2) of K parallel experiments (`LAB_K`, default 4); every phase reads the
-  whole accumulated record (one line per experiment).
+## 2. Asynchronous lab: one experiment per trial; the record accumulates per task (user change, 2026-12-12)
+- No phases and no rounds. Unit of work = ONE experiment per Harbor trial / sandbox: one OpenHands conversation with
+  the same tools, isolation, prompt, submit-once and caps (60 min, 200 calls, 600-s commands).
+- One persistent record per task and run: `runs/<run>/records/<task>/` on /groups (records + code/submission/kept
+  copies, `seq` counter, `private.json` with test scores and t, never shown to agents). An experiment starts from a
+  snapshot of it (taken when its trial is launched) and its record is merged back IMMEDIATELY when its trial ends
+  (file lock; seq assigned at merge). An experiment started after another one finished sees its record.
+- Record index t(e) = number of records in the task's archive when e's snapshot was taken (runs/<run>/lab_index/
+  <trial>.json, record.json `t`, private.json; never shown to agents).
+- Scheduler (dispatcher): `LAB_INFLIGHT` experiments in flight (default 160); when one ends another starts. Active
+  tasks = ceil(LAB_INFLIGHT / LAB_PER_TASK) (default 4 per task -> 40 tasks), each with up to LAB_PER_TASK experiments
+  in flight, started at least `LAB_TASK_GAP` apart (default 60 min / 4 = 15 min: staggered, never synchronized). A task
+  leaves the active set after `LAB_TASK_QUOTA` experiments in a visit (default 8) and the next task of the task list
+  (reshuffled each pass) takes its place, so every task is visited and revisits continue its archive.
+- Sandbox: one experiment each, `LAB_CPUS` 2 / `LAB_MEMORY_MB` 16384 (rt_HC host = 32 cores / 320 GB; 16 sandboxes
+  per host, 10 hosts = 160). hpc-sandbox applies no CPU limit (pods see all 192 node cores), so the runner caps thread
+  pools to LAB_CPUS (OMP/MKL/OpenBLAS/NumExpr/loky/polars/rayon/torch env vars); memory is a watchdog limit. Today's
+  lab3 gave 4 experiments 64 GB and ~6 cores per round sandbox: 16 GB each, about the same CPU.
 - `experiments list [--sort score|recent] [--limit N] [--tag T ...]`, `experiments show ID`, `experiments best`,
-  `experiments tags` (tag → count, best score). Default limit 20. (list sort/limit + seq stamping: done, c8af684.)
+  `experiments tags` (tag -> count, best score). Default limit 20. The record is just "finished experiments".
 
 ## 3. Reward and advantage
-- R(e) = leaderboard percentile (option-3 own-run ranking for saturated tasks, as now) of the experiment's
-  **submitted file graded on the TEST split** (Dojo `tests/private/answers.csv`, never visible to agents). Graded by the
-  round's verifier (tests/test.sh, root, in the sandbox): it grades every experiment's submission saved by the runner
-  (logs/agent/submissions/<tag>.csv) and writes per-experiment scores into grade.json. No submission → −0.1.
-  Validation hill-climbing therefore no longer pays: only the submitted file counts, on unseen rows.
-- Advantage: A(e) = R(e) − mean R(other experiments of the same phase of the same round) (leave-one-out; K ≥ 2).
-  Every phase is trained, including phase 1. Batch centring off (SPOOL_LAB_ADV_CENTER=none).
-- Optional frontier bonus (`SPOOL_LAB_FRONTIER_BONUS`, default 0, e.g. 0.1): + bonus if R(e) beats the best R in the
-  task's record before this round.
-- Novelty term: kept available (SPOOL_LAB_NOVELTY_LAMBDA) but default 0 for the first accum run (one change at a time
-  relative to the new reward).
-- Copy guard: a submission whose predictions equal (or whose score equals) an earlier record's → R = no-submission value.
-- Training segments: unchanged (each experiment's calls, sharing its advantage).
+- R(e) = leaderboard percentile (option-3 own-run ranking for saturated tasks) of the experiment's **submitted file
+  graded on the TEST split** by its trial's verifier (tests/test.sh as root; grades logs/agent/submissions/exp.csv into
+  grade.json "experiments"). No submission / invalid / unverified / copy -> SPOOL_LAB_NOVAL_R (−0.1). Saturated seed
+  for accum: base/saturated_tasks_dojo_accum.json (the old list + the tasks lab2/lab3/q36-lab3 found saturated online,
+  incl. playground-series-s3e12; 28 tasks).
+- Advantage: A(e) = R(e) − mean R over e's PEERS = the same task's other FINISHED experiments with
+  |t(e') − t(e)| <= W (`SPOOL_LAB_WINDOW`, 4), earlier and later starters alike. e is trainable once it has
+  >= `SPOOL_LAB_MIN_PEERS` (2) peers; otherwise `SPOOL_LAB_PEER_TIMEOUT` (3 h) after it finished, against the task's
+  running mean R over its last 8 other finished experiments (case "fallback"; none -> 0, "fallback-empty"). The spool
+  logs each experiment once: task, t, R, test score or reason, case, peers' t, A, and the running case counts;
+  batch/accum_fallback_frac goes to W&B. An experiment's advantage is frozen when its first segment is trained
+  (runs/<run>/accum_fixed.json, survives trainer restarts). Weight staleness still bounds every segment. Every
+  experiment is trainable. No batch centring (SPOOL_LAB_ADV_CENTER none).
+- Optional frontier bonus (`SPOOL_LAB_FRONTIER_BONUS`, default 0): + bonus if R(e) beats the best R in e's snapshot.
+- Novelty: not applied by SPOOL_REWARD=lab_accum (kept for SPOOL_REWARD=lab).
+- Copy guard (submission level): sha256 equal to a record in e's snapshot, or validation AND test score both equal to
+  one -> no-submission value.
+- Training segments: unchanged (the experiment's calls, sharing its advantage).
 
 ## 4. Budget, model, evaluation
-- First accum run: current CPU budget (60-min experiments, 200 calls, 10-min commands, 40 rounds in flight), 9B,
-  lr 2e-6, 100 steps. 12 h / 3000-call / GPU-sandbox rounds are a later option.
-- Lab-format evals (MLE-bench): empty record at start (new tasks), P phases, final = best submitted record by
-  validation score; scorer unchanged otherwise.
+- First accum run: 60-min experiments, 200 calls, 10-min commands, 160 experiments in flight (10 CPU hosts x 16), 9B,
+  lr 2e-6, batch 128, 100 steps (scripts/port/run_accum.sh). 12 h / 3000-call / GPU-sandbox experiments are a later
+  option.
+- Lab-format evals (MLE-bench): empty record at start (DISPATCH_LAB_RECORD=0) or an eval-time archive; final = the
+  experiment's submitted file; scorer unchanged otherwise.
 
 ## 5. What to measure
 - Same-task within-mode trend (track.py), validations per experiment, no-submission rate, field quality (length,
-  trivial share), tag diversity per task over time, record growth, R by phase index within a task's history
+  trivial share), tag diversity per task over time, record growth, R by record index t within a task
   (does later = better?), held-out full-suite + Lite evals at checkpoints.
 - Later (pinned): retention eval on early training tasks; within-task weight-update experiment.
 
 ## Implementation notes (port/accum, 2026-12-12) — where the implementation deviates from or pins down the above
 - `experiments submit` refuses (without using up the single submit) a file that does not validate, a file outside the
-  experiment's own folder, missing/short fields, a missing --entry, and --keep over the cap. A successful submit writes
-  `<exp>/.submitted`; the runner's watcher pauses that conversation within ~2 s (the CLI output also tells the agent to
-  stop). `validate` / `experiments validate` = feedback only, logged per experiment in `<exp>/.validations.jsonl`
-  (count + last score for the no-submission summary; `LAB_VALIDATE_CAP`, default 0 = off).
+  experiment's own folder, fewer rows than sample_submission.csv, missing/short fields, a missing --entry, and --keep
+  over the cap; errors say what to fix and `--help` documents every command and flag with examples. A successful submit
+  writes `<exp>/.submitted`; the runner's watcher pauses the conversation within ~2 s. `validate` /
+  `experiments validate` = feedback only, logged in `<exp>/.validations.jsonl` (`LAB_VALIDATE_CAP`, default 0 = off).
 - Archive delivery: the dispatcher makes a hard-link snapshot (cp -al, no data copied) of `runs/<run>/records/<task>/`
-  per round in `runs/<run>/record_snapshots/<trial>/` and bind-mounts it read-only at /var/lib/msl-lab/.archive-mount
+  per trial in `runs/<run>/record_snapshots/<trial>/` and bind-mounts it read-only at /var/lib/msl-lab/.archive-mount
   (harbor `--mounts`; hpc_sandbox_env binds user mounts also on fleet hosts, from port/fullsuite-eval). Lustre refuses
-  the pod's non-root users on that mount whatever the file modes (smoke 2026-12-12: the first smoke's second rounds
-  saw an empty record), so the agent install copies it as root into /var/lib/msl-lab/archive (root-owned, a+rX,
-  read-only to agents). Archive files
-  are never rewritten in place, so a snapshot stays fixed while concurrent rounds merge. Merge = after the round, on the
-  client, under flock (src/rollout/lab_record.py); seq is assigned at merge in the round's publish order. Test-split
-  scores of archived records live in `records/<task>/private.json` (never in a snapshot); the trainer reads them for the
-  frontier bonus and the copy guard.
-- Copy guard: "score equals" is pinned to "validation score AND test score both equal an earlier record's" (exact), or
-  equal sha256 of the submitted file. A single equal validation score is common for discrete metrics (accuracy on a
-  few hundred rows), so it alone would punish honest experiments. Earlier = the round's snapshot + this round's records
-  with a lower publish seq.
-- Frontier bonus: only when the record has at least one earlier valid test score (an empty record gives no bonus).
-- Novelty: the term stays available for SPOOL_REWARD=lab only; SPOOL_REWARD=lab_accum does not apply it (default 0).
-- Round's final predictions (/workspace/predictions.csv, graded by the task's own verifier as before): this round's
-  submitted record with the best validation score. The accum task copies (scripts/port/make_accum_tasks.py ->
+  the pod's non-root users on that mount whatever the file modes (first smoke: second rounds saw an empty record), so
+  the agent install copies it as root into /var/lib/msl-lab/archive (root-owned, a+rX, read-only to agents). Archive
+  files are never rewritten in place, so a snapshot stays fixed while other experiments of the task merge.
+- Merge (src/rollout/lab_record.py) runs on the client as soon as a trial ends, also for trials stopped by SIGTERM:
+  whatever record came back is merged; a trial that made model calls but left no record gets a stub `no-submission`
+  record; snapshots are removed.
+- Copy guard: "score equals" is pinned to "validation score AND test score both equal" (exact), or equal sha256. A
+  single equal validation score is common for discrete metrics (three different titanic models scored 0.818 in the
+  smoke), so it alone would punish honest experiments.
+- Final predictions of a trial (/workspace/predictions.csv, graded by the task's own verifier as before): the
+  experiment's submitted file. The accum task copies (scripts/port/make_accum_tasks.py ->
   data/mle-dojo-harbor-tasks-v2-nokaggle-accum) run the original verifier as tests/test_final.sh, then
-  tests/grade_experiments.py, which adds `experiments: {tag: {score, valid, error}}` to grade.json (also
-  experiments.json); verifier timeout 3600 s.
-- Prompt: the {workflow} body is the user-approved text (2026-12-12) in src/rollout/prompts/lab_workflow.md; the
-  `experiments` CLI documents every command and flag with examples in `--help` and its errors say what to fix.
-- Lab-format MLE-bench eval (follow-up on port/fullsuite-eval): run with DISPATCH_LAB_RECORD=0 (empty record, no
-  merge), LAB_PHASES/LAB_K as in training, the same runner/CLI/prompt; final = best submitted record by validation
-  score (choose_final). The eval tasks' validate runs on the host (validate_host.py) and prints the same signed line,
-  so `experiments submit` works unchanged; the eval scorer reads grade.json's final score as now.
+  tests/grade_experiments.py (grade.json "experiments", also experiments.json); verifier timeout 3600 s.
+- Prompt: the {workflow} body is the user-approved text (2026-12-12) in src/rollout/prompts/lab_workflow.md.
+- Lab-format MLE-bench eval (follow-up on port/fullsuite-eval): bring this branch's src/rollout (runner, CLI, prompt,
+  install, dispatcher scheduler); DISPATCH_LAB_RECORD=0 for an empty record (or keep the record for an eval-time lab);
+  the eval tasks' validate runs on the host (validate_host.py) and prints the same signed line, so `experiments submit`
+  should work unchanged (untested); the eval scorer reads grade.json's final score as now.

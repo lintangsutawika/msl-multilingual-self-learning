@@ -78,15 +78,15 @@ class CondensingOpenHandsSDK(OpenHandsSDK):
         await environment.exec(command="chmod +x /installed-agent/run_agent.py", user="root")
 
 
-ARCHIVE_MOUNT = "/var/lib/msl-lab/.archive-mount"  # src/rollout/dispatch.py mounts the round's record snapshot here
+ARCHIVE_MOUNT = "/var/lib/msl-lab/.archive-mount"  # src/rollout/dispatch.py mounts the trial's record snapshot here
 
 
 class LabOpenHandsSDK(CondensingOpenHandsSDK):
-    """MSL accumulating lab (docs/accum/DESIGN.md): one trial = one task's lab round. The runner
-    (src/rollout/lab_runner.py) runs LAB_PHASES phases of LAB_K fresh-context experiments, each on its own model session
-    <trial>-p<phase>e<k>; experiments read and extend the task's record through the `experiments` command
-    (src/rollout/experiments_cli.py). The record of earlier rounds is a root-owned copy at /var/lib/msl-lab/archive
-    (the dispatcher's per-round snapshot of runs/<run>/records/<task>, mounted at ARCHIVE_MOUNT and copied there by
+    """MSL asynchronous accumulating lab (docs/accum/DESIGN.md): one trial = ONE experiment on one task. The runner
+    (src/rollout/lab_runner.py) runs one fresh-context conversation on the trial's model session; it reads and extends
+    the task's record through the `experiments` command (src/rollout/experiments_cli.py). The task's finished
+    experiments are a root-owned copy at /var/lib/msl-lab/archive (the dispatcher's snapshot of
+    runs/<run>/records/<task> taken when the trial started, mounted at ARCHIVE_MOUNT and copied there by
     root at install)."""
 
     async def install(self, environment) -> None:
@@ -99,7 +99,7 @@ class LabOpenHandsSDK(CondensingOpenHandsSDK):
         await environment.upload_file(source_path=here / "lab_validate_wrapper.sh", target_path="/tmp/msl-validate-wrapper")
         await environment.exec(command="chmod 755 /installed-agent/run_agent.py /usr/local/bin/experiments && chmod 644 /installed-agent/*.md && "
                                "mkdir -p /var/lib/msl-lab/store && chmod 1777 /var/lib/msl-lab /var/lib/msl-lab/store && "
-                               # The record of earlier rounds: the dispatcher bind-mounts its snapshot (on /groups) at
+                               # The task's finished experiments: the dispatcher bind-mounts its snapshot (on /groups) at
                                # ARCHIVE_MOUNT. Lustre refuses the pod's non-root users there whatever the modes (smoke
                                # 2026-12-12), so root copies it to a local, root-owned, world-readable archive.
                                f"if [ -d {ARCHIVE_MOUNT} ]; then mkdir -p /var/lib/msl-lab/archive && "

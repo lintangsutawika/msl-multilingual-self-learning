@@ -6,9 +6,9 @@
         submit FILE (your experiment's predictions) ONCE: validates it, records your experiment in the lab record
         (with your code, the entry point that produced FILE and any --keep files) and ENDS your experiment.
   experiments validate FILE              the same as `validate FILE`: a validation score, nothing is recorded
-  experiments list [--sort score|recent] [--limit N] [--tag T ...]   one line per recorded experiment
+  experiments list [--sort score|recent] [--limit N] [--tag T ...]   one line per finished experiment
   experiments show ID                    one experiment in full, with the paths of its code and kept files
-  experiments best                       the best recorded experiment (validation score of its submission)
+  experiments best                       the best finished experiment (validation score of its submission)
   experiments tags                       every tag with its number of experiments and their best score
 """
 from __future__ import annotations
@@ -16,8 +16,8 @@ import argparse, ast, hashlib, json, os, re, secrets, shutil, subprocess, sys, t
 from pathlib import Path
 
 LAB = Path(os.environ.get("LAB_DIR") or "/var/lib/msl-lab")
-STORE = LAB / "store"      # this round's finished experiments (published by the runner)
-ARCHIVE = LAB / "archive"  # earlier rounds' records of this task (read-only snapshot of runs/<run>/records/<task>)
+STORE = LAB / "store"      # this experiment's own record once finished (published by the runner)
+ARCHIVE = LAB / "archive"  # the task's finished experiments (root-owned copy of a snapshot of runs/<run>/records/<task>)
 # While an experiment runs, its record goes to its own hidden folder (LAB_STAGE, set in its terminal by the runner:
 # /workspace/<its folder>/.records). The runner publishes it into STORE when the experiment finishes, so parallel
 # siblings never see each other's work in progress.
@@ -60,7 +60,7 @@ def lower_is_better() -> bool:
 
 
 def records() -> list[dict]:
-    """Every recorded experiment: the archive (earlier rounds) and this round's store; each with "_dir"."""
+    """Every finished experiment: the archive and the store; each with "_dir"."""
     out, seen = [], set()
     for root in (STORE, ARCHIVE):
         for f in sorted(root.glob("*/record.json")):
@@ -394,7 +394,7 @@ def nosub_record(d: Path, stage: Path, calls: int, seconds: float) -> dict:
 
 
 def public(r: dict) -> dict:
-    """What an experiment sees of a record: never phase, session tag, round, times, signature or test score."""
+    """What an experiment sees of a record: never its trial, index t, times, signature or test score."""
     return {k: r[k] for k in PUBLIC if k in r}
 
 
@@ -413,7 +413,7 @@ def cmd_list(a):
     if want:
         rs = [r for r in rs if set(want) <= set((r.get("tags") or []) + (r.get("system_tags") or []))]
     if not rs:
-        print("No recorded experiments" + (f" with tag(s) {', '.join(want)}" if want else " yet") + "."); return 0
+        print("No finished experiments" + (f" with tag(s) {', '.join(want)}" if want else " yet") + "."); return 0
     if a.sort == "recent":
         rs = sorted(rs, key=lambda r: r.get("seq") or 0, reverse=True)
         head = "most recent first"
@@ -422,7 +422,7 @@ def cmd_list(a):
         head = f"best validation score first ({'lower' if lower_is_better() else 'higher'} is better)"
     n = len(rs)
     lim = n if a.limit == 0 else (a.limit if a.limit is not None else int(cfg()["list_limit"]))
-    print(f"{n} recorded experiment(s){' with tag(s) ' + ', '.join(want) if want else ''}, {head}"
+    print(f"{n} finished experiment(s){' with tag(s) ' + ', '.join(want) if want else ''}, {head}"
           + (f"; showing {min(lim, n)} (--limit N for more, 0 = all)" if lim < n else ""))
     for r in rs[:lim]:
         print(_line(r))
@@ -454,7 +454,7 @@ def cmd_show(a):
 def cmd_best(a):
     rs = [r for r in ranked(records()) if r.get("score") is not None]
     if not rs:
-        print("No scored experiments recorded yet."); return 0
+        print("No finished experiment with a score yet."); return 0
     _show(rs[0]); return 0
 
 
@@ -503,10 +503,10 @@ def build_parser():
     c = cfg()
     mn, keep = int(c["min_field_chars"]), float(c["keep_max_mb"])
     ap = _Parser(prog="experiments", formatter_class=argparse.RawDescriptionHelpFormatter,
-                 description="The lab record of this task: every finished experiment (from earlier rounds too) with "
+                 description="The lab record of this task: every finished experiment on it with "
                              "its idea, write-up, validation score, code and kept files.",
                  epilog="""commands (run `experiments COMMAND --help` for details):
-  list      one line per recorded experiment          e.g. experiments list --sort recent --limit 30 --tag gbdt
+  list      one line per finished experiment          e.g. experiments list --sort recent --limit 30 --tag gbdt
   show      one experiment in full + paths of its code e.g. experiments show e3fa9c01d2
   best      the experiment with the best validation score   e.g. experiments best
   tags      every tag: how many experiments, best score       e.g. experiments tags
@@ -537,8 +537,8 @@ def build_parser():
     p.add_argument("submission", metavar="FILE", help="a predictions CSV (every row of test.csv, sample_submission.csv format)")
     p.add_argument("--hypothesis", help=argparse.SUPPRESS); p.add_argument("--conclusion", help=argparse.SUPPRESS)
     p.set_defaults(f=cmd_validate)
-    p = sp.add_parser("list", help="one line per recorded experiment", formatter_class=argparse.RawDescriptionHelpFormatter,
-                      description="One line per recorded experiment: #seq, id, validation score, status, tags, "
+    p = sp.add_parser("list", help="one line per finished experiment", formatter_class=argparse.RawDescriptionHelpFormatter,
+                      description="One line per finished experiment: #seq, id, validation score, status, tags, "
                                   "hypothesis and conclusion.\n\nexamples:\n  experiments list\n"
                                   "  experiments list --sort recent --limit 50\n  experiments list --tag gbdt --tag cv5")
     # Lenient spellings (smoke 2026-12-12: an agent ran `--sort best`, got a usage error and concluded the record was
@@ -558,7 +558,7 @@ def build_parser():
     p.add_argument("id", metavar="ID", help="an experiment id from `experiments list`, e.g. e3fa9c01d2")
     p.set_defaults(f=cmd_show)
     sp.add_parser("best", help="the experiment with the best validation score",
-                  description="The recorded experiment with the best validation score, in full (like show).\n\n"
+                  description="The finished experiment with the best validation score, in full (like show).\n\n"
                               "example:\n  experiments best", formatter_class=argparse.RawDescriptionHelpFormatter).set_defaults(f=cmd_best)
     sp.add_parser("tags", help="every tag with its number of experiments and best score",
                   description="Every tag (yours and the system's: libraries used, cpu/gpu) with how many experiments "

@@ -1,9 +1,9 @@
 {
- "_comment": "accum smoke: 1 rt_HC host x 3 rounds.",
+ "_comment": "async accum smoke: 1 rt_HC host x 8 one-experiment sandboxes (2 CPUs / 16 GB each).",
  "fleet_id": "sbh-msl-accum-smoke",
  "state_root": "~/hf-dev/sandboxhosts/state",
  "hosts": 1,
- "slots_per_host": 3,
+ "slots_per_host": 8,
  "lease_s": 900,
  "python": "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python",
  "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-dppo/src",
