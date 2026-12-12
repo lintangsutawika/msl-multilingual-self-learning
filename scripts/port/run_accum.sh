@@ -25,5 +25,11 @@ export NUM_ROLLOUT=${NUM_ROLLOUT:-100} SAVE_INTERVAL=${SAVE_INTERVAL:-2} KEEP_HF
 export SPOOL_REWARD=lab_accum SPOOL_LAB_ADV_CENTER=${SPOOL_LAB_ADV_CENTER:-none} SPOOL_LAB_NOVELTY_LAMBDA=${SPOOL_LAB_NOVELTY_LAMBDA:-0}
 export SPOOL_LAB_WINDOW=${SPOOL_LAB_WINDOW:-4} SPOOL_LAB_MIN_PEERS=${SPOOL_LAB_MIN_PEERS:-2} SPOOL_LAB_PEER_TIMEOUT=${SPOOL_LAB_PEER_TIMEOUT:-10800}
 export SPOOL_LAB_FRONTIER_BONUS=${SPOOL_LAB_FRONTIER_BONUS:-0} SPOOL_LAB_NOVAL_R=${SPOOL_LAB_NOVAL_R:--0.1}
+# LAB_VALIDATE=off: no validation oracle in the sandbox (agents validate on their own split, report --self-score);
+# SPOOL_LAB_REWARD_SPLIT=test|val: R from the submitted file's test-split score (default) or its signed validation score.
+export LAB_VALIDATE=${LAB_VALIDATE:-on} SPOOL_LAB_REWARD_SPLIT=${SPOOL_LAB_REWARD_SPLIT:-test}
+if [ "$LAB_VALIDATE" = off ] && [ "$SPOOL_LAB_REWARD_SPLIT" = val ]; then
+  echo "run_accum.sh: SPOOL_LAB_REWARD_SPLIT=val needs validation scores, but LAB_VALIDATE=off records none; use test" >&2; exit 2
+fi
 export WANDB_EXP_NAME=${WANDB_EXP_NAME:-9b-accum1-async-lr2e-6-submit-testreward-window4}  # one W&B run across trainer restarts
 exec scripts/port/launch_lab.sh "$@"

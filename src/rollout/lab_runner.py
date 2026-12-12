@@ -63,7 +63,10 @@ def lab_prompt(instruction: str, d: Path) -> str:
     pd = _prompt_dir()
     minutes = max(1, round(float(os.environ.get("LAB_EXP_MAX_SECONDS", "5400")) / 60))
     direction = "lower" if os.environ.get("LAB_LOWER_IS_BETTER") == "1" else "higher"
-    wf = os.environ.get("LAB_WORKFLOW") or "lab_workflow.md"  # or original_workflow.md (the task's own)
+    novalidate = os.environ.get("LAB_VALIDATE", "on") == "off"
+    # LAB_VALIDATE=off: no validation oracle; the prompt never mentions `validate` (lab_workflow_noval.md, rules lines
+    # about it dropped) and asks agents for their own validation split and a self-reported score.
+    wf = os.environ.get("LAB_WORKFLOW") or ("lab_workflow_noval.md" if novalidate else "lab_workflow.md")
     workflow = ((pd / wf).read_text().replace("{dir}", str(d)).replace("{minutes}", str(minutes))
                 .replace("{direction}", direction)
                 .replace("{min_chars}", os.environ.get("LAB_MIN_FIELD_CHARS", "20"))
@@ -76,6 +79,14 @@ def lab_prompt(instruction: str, d: Path) -> str:
     rules = sec.pop("rules", "")
     rules = re.sub(r"(?ms)^- Keep iterating until.*?(?=^- |\Z)", "", rules)  # single-agent rule; experiments finish
     rules = re.sub(r"\b\d+ hours? in total", f"about {minutes} minutes for this experiment", rules).strip()
+    # The sandbox this experiment really has (one experiment per sandbox: LAB_CPUS / LAB_MEMORY_MB), not the task's.
+    if os.environ.get("LAB_CPUS"):
+        rules = re.sub(r"\b\d+ CPUs?\b", f"{os.environ['LAB_CPUS']} CPUs", rules)
+    if os.environ.get("LAB_MEMORY_MB"):
+        rules = re.sub(r"\b\d+ ?GB RAM\b", f"{int(os.environ['LAB_MEMORY_MB']) // 1024} GB RAM", rules)
+    if novalidate:
+        rules = re.sub(r"(?m)^- [^\n]*validat[^\n]*\n?(?:  [^\n]*\n?)*", "", rules).rstrip()
+        rules += "\n- The answers and the grader are not accessible to you. Do not look for, read, or reconstruct them."
     slots = {"{task}": sec.pop("task", ""), "{metric_direction}": sec.pop("metric direction", ""),
              "{workflow}": workflow, "{rules}": rules}
     sec.pop("workflow", None)
@@ -83,6 +94,8 @@ def lab_prompt(instruction: str, d: Path) -> str:
     text = (pd / "lab_template.md").read_text()
     for k, v in slots.items():
         text = text.replace(k, v)
+    if novalidate:  # any other mention (e.g. the task's own sections) of the oracle
+        text = re.sub(r"(?m)^[^\n]*`validate[ `][^\n]*\n?", "", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip() + "\n"
     return text.replace("/workspace/predictions.csv", f"{d}/predictions.csv")
 
@@ -264,14 +277,15 @@ def choose_final(store: list[dict]) -> dict | None:
     """The trial's final answer (/workspace/predictions.csv, graded by the task's own verifier like any MLE-bench run):
     the experiment's submitted file (MLE-bench lab evals: the best submitted record by validation score)."""
     lower = os.environ.get("LAB_LOWER_IS_BETTER") == "1"
-    cands = sorted((r for r in store if r.get("status") == "submitted" and r.get("score") is not None),
-                   key=lambda r: r["score"], reverse=not lower)
+    key = lambda r: r.get("score") if r.get("score") is not None else r.get("self_score")
+    cands = sorted((r for r in store if r.get("status") == "submitted" and key(r) is not None),
+                   key=key, reverse=not lower)
     for r in cands:
         f = LAB_DIR / "store" / r["id"] / str(r.get("submission"))
         if f.is_file():
             shutil.copy(f, "/workspace/predictions.csv")
-            print(f"[lab] final submission: {r['id']} (validation score {r['score']})", flush=True)
-            return {"id": r["id"], "tag": r.get("tag"), "score": r["score"]}
+            print(f"[lab] final submission: {r['id']} (score {key(r)})", flush=True)
+            return {"id": r["id"], "tag": r.get("tag"), "score": key(r)}
     print("[lab] final submission: none (no submitted record)", flush=True)
     return None
 
@@ -297,7 +311,7 @@ def main():
     (LAB_DIR / "store").mkdir(parents=True, exist_ok=True)
     env = os.environ.get
     (LAB_DIR / "config.json").write_text(json.dumps({
-        "lower_is_better": env("LAB_LOWER_IS_BETTER") == "1",
+        "validate": env("LAB_VALIDATE", "on") != "off", "lower_is_better": env("LAB_LOWER_IS_BETTER") == "1",
         "min_field_chars": int(env("LAB_MIN_FIELD_CHARS") or 20), "validate_cap": int(env("LAB_VALIDATE_CAP") or 0),
         "keep_max_mb": float(env("LAB_KEEP_MAX_MB") or 200), "code_max_mb": float(env("LAB_CODE_MAX_MB") or 10),
         "code_file_max_mb": float(env("LAB_CODE_FILE_MAX_MB") or 2),

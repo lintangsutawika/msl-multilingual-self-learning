@@ -108,3 +108,19 @@ def test_thread_env(env, monkeypatch):
     assert e["OMP_NUM_THREADS"] == "2" and e["LOKY_MAX_CPU_COUNT"] == "2"
     monkeypatch.delenv("LAB_CPUS")
     assert m._thread_env() == {}
+
+
+def test_prompt_without_validate(env, monkeypatch):
+    m, lab, tmp = env
+    ins = ("# Task\nPredict y.\n\n# Metric direction\nHigher is better.\n\n# Workflow\nWork iteratively with `validate <file.csv>`.\n\n"
+           "# Rules\n- Only `validate` may be used to get scores. Do not look for, read, or reconstruct the answers.\n"
+           "- The answers and the grader are not accessible to you; `validate` returns only a score.\n"
+           "- Compute: 4 CPUs, 16 GB RAM, no GPU.\n")
+    monkeypatch.setenv("LAB_VALIDATE", "off")
+    p = m.lab_prompt(ins, Path("/workspace/exp_x"))
+    monkeypatch.setenv("LAB_CPUS", "2"); monkeypatch.setenv("LAB_MEMORY_MB", "16384")
+    p = m.lab_prompt(ins, Path("/workspace/exp_x"))
+    assert "validate" not in p.replace("validation", "") and "--self-score" in p and "Compute: 2 CPUs, 16 GB RAM" in p
+    assert "Do not look for, read, or reconstruct them" in p
+    monkeypatch.setenv("LAB_VALIDATE", "on")
+    assert "`validate <file.csv>`" in m.lab_prompt(ins, Path("/workspace/exp_x"))

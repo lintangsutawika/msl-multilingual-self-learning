@@ -247,3 +247,53 @@ def test_missing_flag_points_to_help(monkeypatch, tmp_path, capsys):
         m.main(["submit", "sub.csv", "--hypothesis", LONG])
     err = capsys.readouterr().err
     assert "--entry" in err and "experiments submit --help" in err
+
+
+def novalidate(lab):
+    cfg = json.loads((lab / "config.json").read_text()); cfg["validate"] = False
+    (lab / "config.json").write_text(json.dumps(cfg))
+
+
+def test_validate_off(monkeypatch, tmp_path, capsys):
+    m, lab, d = load(monkeypatch, tmp_path)
+    novalidate(lab)
+    write_exp(d)
+    assert m.main(["validate", "sub.csv"]) == 2
+    assert "not available in this lab" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        m.main(submit_args())                                     # --self-score is required
+    assert "--self-score" in capsys.readouterr().err
+    assert m.main(submit_args() + ["--self-score", "abc"]) == 2
+    assert "--self-score is required here" in capsys.readouterr().err
+    (tmp_path / "bin" / "validate").write_text("#!/bin/sh\nexit 99\n")  # the oracle must not be called
+    assert m.main(submit_args() + ["--self-score", "0.81"]) == 0
+    r = json.loads(next((d / ".records").glob("*/record.json")).read_text())
+    assert r["score"] is None and r["signed"] is None and r["self_score"] == 0.81 and r["validated"] is False
+    rd = next((d / ".records").glob("*")); (lab / "store" / rd.name).parent.mkdir(exist_ok=True)
+    import shutil; shutil.move(str(rd), str(lab / "store" / rd.name))
+    capsys.readouterr()
+    m.main(["list"]); out = capsys.readouterr().out
+    assert "self-reported validation score (unverified)" in out and "self-score=0.81" in out
+    m.main(["show", rd.name]); out = capsys.readouterr().out
+    assert "0.81 (self-reported, unverified)" in out
+    with pytest.raises(SystemExit):
+        m.main(["--help"])
+    top = capsys.readouterr().out
+    assert "e.g. experiments validate" not in top and "validate  " not in top
+    with pytest.raises(SystemExit):
+        m.main(["submit", "--help"])
+    h = " ".join(capsys.readouterr().out.split())
+    assert "e.g. --self-score" in h and "no validation service" in h
+
+
+def test_public_view_never_has_test_scores(monkeypatch, tmp_path, capsys):
+    m, lab, d = load(monkeypatch, tmp_path)
+    rd = lab / "archive" / "ex"; rd.mkdir(parents=True)
+    (rd / "record.json").write_text(json.dumps({"id": "ex", "seq": 1, "score": 0.5, "status": "submitted",
+                                                "test_score": 0.987654, "test_valid": True, "t": 3, "trial": "x__1"}))
+    capsys.readouterr()
+    for cmd in (["list"], ["show", "ex"], ["best"], ["tags"]):
+        m.main(cmd)
+    out = capsys.readouterr().out
+    assert "0.987654" not in out and "test_score" not in out and "x__1" not in out
+    assert not {"test_score", "test_valid", "t", "trial"} & set(m.public(json.loads((rd / "record.json").read_text())))

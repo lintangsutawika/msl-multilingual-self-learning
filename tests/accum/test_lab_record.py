@@ -42,3 +42,21 @@ def test_merge_snapshot_stub(tmp_path):
     stub = [json.loads(p.read_text()) for p in arch.glob("s*/record.json")]
     assert len(stub) == 1 and stub[0]["status"] == "no-submission" and stub[0]["t"] == 2 and stub[0]["seq"] == 3
     assert not list(arch.glob(".stub-*"))
+
+
+def test_no_test_score_reaches_the_sandbox(tmp_path):
+    """Merge, snapshot and the install's root copy: test scores live only in private.json (600, never snapshotted)."""
+    import os, subprocess
+    arch = tmp_path / "records" / "task"
+    lab_record.merge(arch, trial_dir(tmp_path, "task__1", "ea", grade=0.913579), "task__1", log=lambda m: None, t=0)
+    assert oct(os.stat(arch / "private.json").st_mode)[-3:] == "600"
+    assert "0.913579" in (arch / "private.json").read_text()
+    snap = tmp_path / "snap"
+    lab_record.snapshot(arch, snap)
+    copy = tmp_path / "sandbox_archive"; copy.mkdir()
+    subprocess.run(["cp", "-a", f"{snap}/.", str(copy)], check=True)          # what the agent install does
+    for root in (snap, copy, arch / "ea"):
+        for f in root.rglob("*"):
+            if f.is_file():
+                text = f.read_text(errors="replace")
+                assert "0.913579" not in text and "test_score" not in text, f

@@ -116,7 +116,7 @@ LAB = os.environ.get("DISPATCH_LAB") == "1"  # one trial = one task's lab round 
 # active task, started at least LAB_TASK_GAP seconds apart per task; a task leaves the active set after LAB_TASK_QUOTA
 # experiments and the next task of the shuffled list takes its place.
 LAB_RECORD = LAB and os.environ.get("DISPATCH_LAB_RECORD", "1") == "1"
-LAB_AE = ("LAB_EXP_MAX_ITER", "LAB_CPUS", "LAB_EXP_MAX_SECONDS", "LAB_DIR_CODE_LEN", "LAB_MIN_FIELD_CHARS",
+LAB_AE = ("LAB_EXP_MAX_ITER", "LAB_CPUS", "LAB_MEMORY_MB", "LAB_VALIDATE", "LAB_EXP_MAX_SECONDS", "LAB_DIR_CODE_LEN", "LAB_MIN_FIELD_CHARS",
           "LAB_VALIDATE_CAP", "LAB_KEEP_MAX_MB", "LAB_CODE_MAX_MB", "LAB_CODE_FILE_MAX_MB", "LAB_SUBMISSION_MAX_MB",
           "LAB_FINAL", "LAB_WORKFLOW")
 

@@ -79,6 +79,24 @@ Status: approved direction (user, 2026-12-12); OpenHands harness. Supersedes lab
   one -> no-submission value.
 - Training segments: unchanged (the experiment's calls, sharing its advantage).
 
+## 3b. Options (user, 2026-12-12)
+- `SPOOL_LAB_REWARD_SPLIT=test|val` (default test): R from the submitted file's TEST-split score, or from its signed
+  VALIDATION score recorded at submit; same option-3 mapping; the spool logs the split per experiment (`test=` /
+  `val=`).
+- `LAB_VALIDATE=on|off` (default on), passed into the sandbox. off: the validation oracle is removed at install
+  (validate, validate.orig, validate-root, the sudo rule, /workspace/validate.py, as the Lite eval does);
+  `experiments validate` says it is unavailable; the prompt is src/rollout/prompts/lab_workflow_noval.md and the
+  task's rules lines about `validate` are dropped (no mention of validate in any of the 113 tasks' prompts); agents
+  build their own validation split and `experiments submit` requires `--self-score X` (stored as `self_score`, shown
+  as "self-reported, unverified"); no validation score is recorded (format/row checks still apply). Copy guard when
+  off: sha256 identity or equal test score. SPOOL_LAB_REWARD_SPLIT=val with LAB_VALIDATE=off is refused (launcher and
+  spool import).
+- Test scores are never visible to agents, in any mode: they exist only in grade.json (written by the verifier after
+  the agent has ended), runs/<run>/records/<task>/private.json (mode 600, never snapshotted) and the trainer's logs.
+  Records, snapshots, the in-sandbox archive copy and list/show/best/tags output carry no test score (unit-tested).
+- The prompt's Compute rule states the experiment's own sandbox (LAB_CPUS / LAB_MEMORY_MB), not the task's 4 CPUs /
+  16 GB.
+
 ## 4. Budget, model, evaluation
 - First accum run: 60-min experiments, 200 calls, 10-min commands, 160 experiments in flight (10 CPU hosts x 16), 9B,
   lr 2e-6, batch 128, 100 steps (scripts/port/run_accum.sh). 12 h / 3000-call / GPU-sandbox experiments are a later

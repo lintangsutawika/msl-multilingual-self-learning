@@ -173,3 +173,31 @@ def test_staleness_and_timeout_from_files(sr, monkeypatch):
     out = sr._lab_accum_eligible(set(), 1)
     assert len(out) == 1 and out[0][1] == pytest.approx(q(.55))
     assert sr._lab_accum_eligible(set(), 5) == []                       # step 5: weights of step 0 too stale
+
+
+def test_reward_split_and_validate_off(sr):
+    g = {"experiments": {"exp": {"score": 0.55, "valid": True}}}
+    on_test = sr.accum_raw(COMP, traj(val=0.45), g, {}, split="test", validate=True)
+    on_val = sr.accum_raw(COMP, traj(val=0.45), g, {}, split="val", validate=True)
+    assert on_test["test"] == 0.55 and on_test["split"] == "test"
+    assert on_val["test"] == 0.45 and on_val["split"] == "val"
+    # off: no signed score; the signature check and the val part of the copy guard drop out
+    t_off = {"store": [{"id": "e1", "tag": "exp", "status": "submitted", "score": None, "signed": None,
+                        "self_score": 0.9, "sha256": "h1"}], "archive": []}
+    assert sr.accum_raw(COMP, t_off, g, {}, split="test", validate=True)["why"] == "unverified signature"
+    off = sr.accum_raw(COMP, t_off, g, {}, split="test", validate=False)
+    assert off["test"] == 0.55 and off["why"] == ""
+    t_off["archive"] = [{"id": "a1", "sha256": "zz", "score": None}]
+    priv = {"a1": {"test_score": 0.55, "test_valid": True}}
+    assert sr.accum_raw(COMP, t_off, g, priv, split="test", validate=False)["why"] == "copy of an earlier record"
+    priv = {"a1": {"test_score": 0.5, "test_valid": True}}
+    assert sr.accum_raw(COMP, t_off, g, priv, split="test", validate=False)["test"] == 0.55
+
+
+def test_val_split_refused_when_validate_off(tmp_path, monkeypatch):
+    monkeypatch.setenv("SPOOL_REWARD", "lab_accum"); monkeypatch.setenv("SPOOL_LAB_REWARD_SPLIT", "val")
+    monkeypatch.setenv("LAB_VALIDATE", "off"); monkeypatch.setenv("SPOOL_DIR", str(tmp_path))
+    sys.modules.pop("src.trainer.spool_rollout", None)
+    with pytest.raises(ValueError, match="LAB_VALIDATE=off"):
+        importlib.import_module("src.trainer.spool_rollout")
+    sys.modules.pop("src.trainer.spool_rollout", None)

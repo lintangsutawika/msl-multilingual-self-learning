@@ -1102,6 +1102,17 @@ LAB_MIN_PEERS = int(os.environ.get("SPOOL_LAB_MIN_PEERS", "2"))
 LAB_PEER_TIMEOUT = float(os.environ.get("SPOOL_LAB_PEER_TIMEOUT", str(3 * 3600)))
 LAB_FALLBACK_N = int(os.environ.get("SPOOL_LAB_FALLBACK_N", "8"))
 EXP_TAG = "exp"
+# SPOOL_LAB_REWARD_SPLIT=test (default): R from the submitted file's TEST-split score; =val: from its signed VALIDATION
+# score recorded at submit (same option-3 mapping). LAB_VALIDATE=off (no validation oracle in the sandbox; records
+# carry no signed score): only the test split is possible, and the signature check / val part of the copy guard drop
+# out (copy guard = sha256 or equal test score).
+REWARD_SPLIT = os.environ.get("SPOOL_LAB_REWARD_SPLIT", "test")
+LAB_VALIDATE = os.environ.get("LAB_VALIDATE", "on") != "off"
+if REWARD == "lab_accum" and REWARD_SPLIT not in ("test", "val"):
+    raise ValueError(f"SPOOL_LAB_REWARD_SPLIT={REWARD_SPLIT!r}: use test or val")
+if REWARD == "lab_accum" and REWARD_SPLIT == "val" and not LAB_VALIDATE:
+    raise ValueError("SPOOL_LAB_REWARD_SPLIT=val needs validation scores, but LAB_VALIDATE=off records none: "
+                     "use SPOOL_LAB_REWARD_SPLIT=test")
 _ACCUM_RAW: dict[str, dict] = {}     # finished trial -> raw facts (never change once finished)
 _ACCUM_FIXED_FILE = Path(os.environ.get("SPOOL_LAB_FIXED", str(SPOOL_STATE.parent / "accum_fixed.json")))
 try:  # trial -> (advantage, case, peers) once its first segment was trained; persisted across trainer restarts
@@ -1127,34 +1138,42 @@ def _verify_signed(comp: str, line: str | None) -> float | None:
     return _to_score(m.group(1)) if hmac.compare_digest(m.group(2), want) else None
 
 
-def accum_raw(comp: str, traj: dict, grade: dict, private: dict) -> dict:
-    """Facts about one finished experiment: test score (None if it earns the no-submission value) and why, plus the
-    test scores of its snapshot's records (frontier). Pure function of its inputs."""
+def accum_raw(comp: str, traj: dict, grade: dict, private: dict, split: str | None = None,
+              validate: bool | None = None) -> dict:
+    """Facts about one finished experiment: its reward score on `split` (None if it earns the no-submission value)
+    and why, plus the scores of its snapshot's records on that split (frontier). Pure function of its inputs."""
+    split = split or REWARD_SPLIT
+    validate = LAB_VALIDATE if validate is None else validate
     tests = grade.get("experiments") or {}
     store = [r for r in traj.get("store") or [] if r.get("status") == "submitted"]
     rec = store[0] if store else None
-    out = {"test": None, "why": "", "snap_tests": []}
+    out = {"test": None, "why": "", "snap_tests": [], "split": split}
     earlier = []
     for r in traj.get("archive") or []:
         p = private.get(r.get("id")) or {}
         x2 = _to_score(p.get("test_score")) if p.get("test_valid") else None
         earlier.append((r.get("sha256"), _to_score(r.get("score")), x2))
-        if x2 is not None:
-            out["snap_tests"].append(x2)
+        v2 = x2 if split == "test" else (_to_score(r.get("score")) if r.get("status") == "submitted" else None)
+        if v2 is not None:
+            out["snap_tests"].append(v2)
     t = tests.get((rec or {}).get("tag") or EXP_TAG) or {}
     if rec is None:
         out["why"] = "no submission"
-    elif _verify_signed(comp, rec.get("signed")) is None:
+    elif validate and _verify_signed(comp, rec.get("signed")) is None:
         out["why"] = "unverified signature"
     elif not t.get("valid") or _to_score(t.get("score")) is None:
         out["why"] = "invalid on test"
     else:
         x, val, sha = _to_score(t["score"]), _to_score(rec.get("score")), rec.get("sha256")
-        if any((sha and h2 == sha) or (val is not None and v2 == val and x2 is not None and x2 == x)
-               for h2, v2, x2 in earlier):
+        if validate:
+            copy = any((sha and h2 == sha) or (val is not None and v2 == val and x2 is not None and x2 == x)
+                       for h2, v2, x2 in earlier)
+        else:
+            copy = any((sha and h2 == sha) or (x2 is not None and x2 == x) for h2, v2, x2 in earlier)
+        if copy:
             out["why"] = "copy of an earlier record"
         else:
-            out["test"] = x
+            out["test"] = x if split == "test" else _verify_signed(comp, rec.get("signed"))
     return out
 
 
@@ -1281,7 +1300,7 @@ def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict],
             n += 1
         e = by_trial[trial]
         line = (f"accum exp {trial} task {e['task']} t={e['t']} R={R[trial]:.3f}"
-                + (f" ({e['why']})" if e["why"] else f" test={e['test']}")
+                + (f" ({e['why']})" if e["why"] else f" {e.get('split', 'test')}={e['test']}")
                 + f" case={case} peers(t)={sorted(by_trial[p]['t'] for p in peers if p in by_trial)} A={a:+.3f}"
                 + f" segments={n}")
         if _LAB_LOGGED.get(trial) is None:

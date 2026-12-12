@@ -27,7 +27,7 @@ SCORE = re.compile(r"score=([-+0-9.eE]+|nan|inf)\b")
 # the trainer verifies with the task's score key. Records without it never count.
 SIGNED = re.compile(r"score=(\S+)\s+sig=([0-9a-f]{16})")
 
-DEFAULTS = {"min_field_chars": 20, "validate_cap": 0, "code_file_max_mb": 2.0, "code_max_mb": 10.0,
+DEFAULTS = {"validate": True, "min_field_chars": 20, "validate_cap": 0, "code_file_max_mb": 2.0, "code_max_mb": 10.0,
             "keep_max_mb": 200.0, "submission_max_mb": 500.0, "lower_is_better": False, "list_limit": 20}
 CODE_EXT = {".py", ".sh", ".ipynb", ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".cfg", ".r"}
 # Order in which code is kept when the per-record cap is reached: programs first, then notes, then configs/outputs.
@@ -44,7 +44,7 @@ LIB_TAGS = {"lightgbm": "lightgbm", "xgboost": "xgboost", "catboost": "catboost"
             "nltk": "nltk", "spacy": "spacy", "gensim": "gensim", "albumentations": "albumentations",
             "librosa": "librosa", "networkx": "networkx", "skimage": "scikit-image", "implicit": "implicit"}
 GPU_HINT = re.compile(r"\bcuda\b|\.to\(['\"]cuda|gpu_hist|task_type\s*=\s*['\"]GPU|device\s*=\s*['\"](gpu|cuda)", re.I)
-PUBLIC = ("id", "seq", "status", "score", "tags", "system_tags", "hypothesis", "summary", "details", "conclusion",
+PUBLIC = ("id", "seq", "status", "score", "self_score", "tags", "system_tags", "hypothesis", "summary", "details", "conclusion",
           "entry", "code", "code_truncated", "kept", "submission")
 
 
@@ -76,10 +76,24 @@ def records() -> list[dict]:
     return out
 
 
+def validate_on() -> bool:
+    return bool(cfg().get("validate", True))
+
+
+def shown(r: dict):
+    """The score a record shows: its signed validation score, or (LAB_VALIDATE=off) the self-reported one. Never a
+    test-split score (those stay host-side)."""
+    return r.get("score") if r.get("score") is not None else r.get("self_score")
+
+
+def score_label() -> str:
+    return "validation score" if validate_on() else "self-reported validation score (unverified)"
+
+
 def ranked(rs):
-    scored = [r for r in rs if r.get("score") is not None]
-    rest = sorted((r for r in rs if r.get("score") is None), key=lambda r: -(r.get("seq") or 0))
-    return sorted(scored, key=lambda r: r["score"], reverse=not lower_is_better()) + rest
+    scored = [r for r in rs if shown(r) is not None]
+    rest = sorted((r for r in rs if shown(r) is None), key=lambda r: -(r.get("seq") or 0))
+    return sorted(scored, key=shown, reverse=not lower_is_better()) + rest
 
 
 def norm_tags(raw) -> list[str]:
@@ -258,6 +272,11 @@ def validations(d: Path) -> list[dict]:
 def cmd_validate(a):
     """Plain validate (also `validate FILE` through the wrapper): feedback only, nothing is recorded."""
     d, c = exp_dir(), cfg()
+    if not c.get("validate", True):
+        print("validate: not available in this lab. Hold out part of the training data (or cross-validate) and score "
+              "your predictions with the task's metric yourself; report it with `experiments submit ... --self-score`.",
+              file=sys.stderr)
+        return 2
     cap = int(c.get("validate_cap") or 0)
     if d is not None and cap > 0 and len(validations(d)) >= cap:
         print(f"validate: this experiment has used its {cap} validations. Submit your best file with "
@@ -294,6 +313,14 @@ def cmd_submit(a):
         return 2
     errs = []
     mn = int(c["min_field_chars"])
+    if not c.get("validate", True):
+        try:
+            a.self_score = float(a.self_score)
+            if a.self_score != a.self_score or a.self_score in (float("inf"), float("-inf")):
+                raise ValueError
+        except (TypeError, ValueError):
+            errs.append("--self-score is required here (there is no validate): give your own validation result for "
+                        "this file as a number on the task's metric, e.g. --self-score 0.8712")
     for k in ("hypothesis", "summary", "details", "conclusion"):
         n = len((getattr(a, k) or "").strip())
         if n < mn:
@@ -338,9 +365,12 @@ def cmd_submit(a):
         print("experiments submit: NOT submitted (nothing recorded; fix and run it again):\n  - " + "\n  - ".join(errs),
               file=sys.stderr)
         return 2
-    out, err, rc, score, signed = grade(sub.resolve())
-    sys.stdout.write(out); sys.stderr.write(err)
-    if score is None or signed is None:
+    if c.get("validate", True):
+        out, err, rc, score, signed = grade(sub.resolve())
+        sys.stdout.write(out); sys.stderr.write(err)
+    else:  # no validation oracle: the record carries the agent's own (unverified) validation result
+        score, signed = None, None
+    if c.get("validate", True) and (score is None or signed is None):
         print(f"experiments submit: NOT submitted: {a.submission} did not validate (see the message above); fix the "
               "file (every row of test.csv, in the format of sample_submission.csv) and submit again.", file=sys.stderr)
         return 1
@@ -360,7 +390,8 @@ def cmd_submit(a):
         kept.append(rel)
     shutil.copy2(sub, rd / sub.name)
     rec = {"id": rid, "status": "submitted", "experiment": os.environ.get("LAB_EXP"), "score": score,
-           "signed": signed, "submission": sub.name, "sha256": sha256(sub),
+           "signed": signed, "validated": bool(c.get("validate", True)),
+           **({"self_score": a.self_score} if not c.get("validate", True) else {}), "submission": sub.name, "sha256": sha256(sub),
            "submission_path": str(sub.resolve().relative_to(d.resolve())),
            "tags": norm_tags(a.tags), "system_tags": system_tags(rd / "code"),
            "hypothesis": a.hypothesis.strip(), "summary": a.summary.strip(), "details": a.details.strip(),
@@ -369,7 +400,9 @@ def cmd_submit(a):
            "submitted_at": round(time.time(), 1)}
     (rd / "record.json").write_text(json.dumps(rec, indent=1))
     (d / ".submitted").write_text(rid + "\n")
-    print(f"Submitted: your experiment is recorded as {rid} (validation score {score}). Your experiment is now "
+    print(f"Submitted: your experiment is recorded as {rid} ("
+          + (f"validation score {score}" if score is not None else f"self-reported validation score {rec.get('self_score')}")
+          + "). Your experiment is now "
           "finished: stop here and do not run further commands.")
     return 0
 
@@ -404,7 +437,8 @@ def _line(r: dict) -> str:
     st = "" if r.get("status") == "submitted" else f" [{r.get('status')}]"
     text = (f"hypothesis: {str(r.get('hypothesis') or '')[:140]} | conclusion: {str(r.get('conclusion') or '')[:140]}"
             if r.get("status") == "submitted" else str(r.get("summary") or "")[:200])
-    return f"{seq:>5}  {r['id']}  score={r.get('score')}{st}  tags: {tags or '-'}  | {text}"
+    lab = "score" if r.get("score") is not None or r.get("self_score") is None else "self-score"
+    return f"{seq:>5}  {r['id']}  {lab}={shown(r)}{st}  tags: {tags or '-'}  | {text}"
 
 
 def cmd_list(a):
@@ -419,7 +453,7 @@ def cmd_list(a):
         head = "most recent first"
     else:
         rs = ranked(rs)
-        head = f"best validation score first ({'lower' if lower_is_better() else 'higher'} is better)"
+        head = f"best {score_label()} first ({'lower' if lower_is_better() else 'higher'} is better)"
     n = len(rs)
     lim = n if a.limit == 0 else (a.limit if a.limit is not None else int(cfg()["list_limit"]))
     print(f"{n} finished experiment(s){' with tag(s) ' + ', '.join(want) if want else ''}, {head}"
@@ -430,7 +464,10 @@ def cmd_list(a):
 
 
 def _show(r: dict):
-    print(json.dumps(public(r), indent=1))
+    p = public(r)
+    if "self_score" in p:
+        p["self_score"] = f"{p['self_score']} (self-reported, unverified)"
+    print(json.dumps(p, indent=1))
     d = Path(r["_dir"])
     print(f"record folder: {d}")
     if r.get("entry"):
@@ -452,7 +489,7 @@ def cmd_show(a):
 
 
 def cmd_best(a):
-    rs = [r for r in ranked(records()) if r.get("score") is not None]
+    rs = [r for r in ranked(records()) if shown(r) is not None]
     if not rs:
         print("No finished experiment with a score yet."); return 0
     _show(rs[0]); return 0
@@ -462,16 +499,26 @@ def cmd_tags(a):
     by: dict[str, list] = {}
     for r in records():
         for t in (r.get("tags") or []) + (r.get("system_tags") or []):
-            by.setdefault(t, []).append(r.get("score"))
+            by.setdefault(t, []).append(shown(r))
     if not by:
         print("No tags recorded yet."); return 0
     low = lower_is_better()
-    print(f"{len(by)} tag(s): experiments, best validation score ({'lower' if low else 'higher'} is better)")
+    print(f"{len(by)} tag(s): experiments, best {score_label()} ({'lower' if low else 'higher'} is better)")
     for t, sc in sorted(by.items(), key=lambda kv: (-len(kv[1]), kv[0])):
         s = [x for x in sc if x is not None]
         best = (min(s) if low else max(s)) if s else None
         print(f"  {t:<28} {len(sc):>4}  best={best}")
     return 0
+
+
+def _hidden(sp):
+    """LAB_VALIDATE=off: `experiments validate` still parses (and says it is unavailable) but is not listed."""
+    def add(name, **kw):
+        kw.pop("help", None)
+        p = sp.add_parser(name, **kw)
+        sp._choices_actions = [a for a in sp._choices_actions if a.dest != name]
+        return p
+    return add
 
 
 class _Parser(argparse.ArgumentParser):
@@ -499,22 +546,45 @@ example:
     --tags gbdt,lightgbm,target-encoding,cv5 --keep features.parquet"""
 
 
+SUBMIT_HELP_NOVAL = """Submit your experiment ONCE: records your experiment in the lab record (with your code, the entry point,
+any --keep files and your own validation result) and ENDS your experiment. A second submit is refused.
+
+There is no validation service in this lab: hold out part of the training data (or cross-validate), score FILE's
+model with the task's metric yourself and report it with --self-score (shown to later experiments as
+"self-reported, unverified"). FILE must predict every row of /workspace/public/test.csv, in the format of
+sample_submission.csv, and be in your own experiment folder. Your experiment is judged only on this file, graded on
+test rows you never see. Every text field needs at least {mn} characters. Any error is reported and nothing is
+recorded: fix it and submit again.
+
+example:
+  experiments submit preds.csv --entry train.py --self-score 0.868 \\
+    --hypothesis "LightGBM on target-encoded categoricals beats the one-hot baseline" \\
+    --summary "5-fold LightGBM with target encoding of the 6 categoricals; averaged fold models" \\
+    --details "20% stratified holdout + 5-fold CV on the rest; lr 0.03, 2000 rounds, num_leaves 63; CV 0.871" \\
+    --conclusion "Target encoding +0.01 over one-hot; deeper trees overfit. Next: add count features" \\
+    --tags gbdt,lightgbm,target-encoding,cv5 --keep features.parquet"""
+
+
 def build_parser():
     c = cfg()
-    mn, keep = int(c["min_field_chars"]), float(c["keep_max_mb"])
-    ap = _Parser(prog="experiments", formatter_class=argparse.RawDescriptionHelpFormatter,
-                 description="The lab record of this task: every finished experiment on it with "
-                             "its idea, write-up, validation score, code and kept files.",
-                 epilog="""commands (run `experiments COMMAND --help` for details):
+    mn, keep, val = int(c["min_field_chars"]), float(c["keep_max_mb"]), bool(c.get("validate", True))
+    lines = """commands (run `experiments COMMAND --help` for details):
   list      one line per finished experiment          e.g. experiments list --sort recent --limit 30 --tag gbdt
   show      one experiment in full + paths of its code e.g. experiments show e3fa9c01d2
   best      the experiment with the best validation score   e.g. experiments best
   tags      every tag: how many experiments, best score       e.g. experiments tags
   validate  a validation score for a file; records nothing    e.g. experiments validate preds.csv  (= validate preds.csv)
-  submit    record your experiment ONCE; ends it              e.g. experiments submit preds.csv --entry train.py ...""")
+  submit    record your experiment ONCE; ends it              e.g. experiments submit preds.csv --entry train.py ..."""
+    if not val:
+        lines = "\n".join(l for l in lines.splitlines() if not l.lstrip().startswith("validate")).replace(
+            "the best validation score", "the best self-reported score")
+    ap = _Parser(prog="experiments", formatter_class=argparse.RawDescriptionHelpFormatter,
+                 description="The lab record of this task: every finished experiment on it with its idea, write-up, "
+                             + ("validation score" if val else "self-reported validation score (unverified)")
+                             + ", code and kept files.", epilog=lines)
     sp = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND", parser_class=_Parser)
     p = sp.add_parser("submit", help="record your experiment once (ends it)", formatter_class=argparse.RawDescriptionHelpFormatter,
-                      description=SUBMIT_HELP.replace("{mn}", str(mn)))
+                      description=(SUBMIT_HELP if val else SUBMIT_HELP_NOVAL).replace("{mn}", str(mn)))
     p.add_argument("submission", metavar="FILE", help="your predictions CSV in your own folder, e.g. preds.csv")
     p.add_argument("--entry", required=True, metavar="SCRIPT",
                    help="the script that produced FILE, relative to your experiment folder, e.g. --entry train.py")
@@ -524,13 +594,16 @@ def build_parser():
                   ("conclusion", "Target encoding +0.01; deeper trees overfit; next: count features")):
         p.add_argument(f"--{k}", required=True, metavar="TEXT",
                        help=f"{FIELD_HINT[k]} (at least {mn} chars), e.g. --{k} \"{ex}\"")
+    p.add_argument("--self-score", dest="self_score", metavar="X", required=not val,
+                   help=("your own validation result for FILE on the task's metric (required: there is no validate); "
+                         "shown as self-reported, unverified, e.g. --self-score 0.8712") if not val else argparse.SUPPRESS)
     p.add_argument("--tags", default="", metavar="A,B",
                    help="comma-separated tags for the approach (lowercased, spaces -> hyphens), e.g. --tags gbdt,nn,pretrained,feature-eng,cv5")
     p.add_argument("--keep", action="append", metavar="PATH",
                    help=f"a file or folder in your experiment folder to keep with the record for later experiments "
                         f"(e.g. cached features); repeatable; at most {keep:g} MB in total, e.g. --keep feats.parquet")
     p.set_defaults(f=cmd_submit)
-    p = sp.add_parser("validate", help="a validation score for FILE; records nothing (same as `validate FILE`)",
+    p = (sp.add_parser if val else _hidden(sp))("validate", help="a validation score for FILE; records nothing (same as `validate FILE`)",
                       description="Score FILE on the validation set (hidden rows of the test set) and print score=...; "
                                   "feedback only, nothing is recorded.\n\nexample:\n  experiments validate preds.csv",
                       formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -557,7 +630,7 @@ def build_parser():
                                   "\n\nexample:\n  experiments show e3fa9c01d2", formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("id", metavar="ID", help="an experiment id from `experiments list`, e.g. e3fa9c01d2")
     p.set_defaults(f=cmd_show)
-    sp.add_parser("best", help="the experiment with the best validation score",
+    sp.add_parser("best", help="the experiment with the best score",
                   description="The finished experiment with the best validation score, in full (like show).\n\n"
                               "example:\n  experiments best", formatter_class=argparse.RawDescriptionHelpFormatter).set_defaults(f=cmd_best)
     sp.add_parser("tags", help="every tag with its number of experiments and best score",

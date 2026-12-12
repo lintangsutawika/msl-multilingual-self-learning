@@ -93,7 +93,7 @@ class LabOpenHandsSDK(CondensingOpenHandsSDK):
         await super().install(environment)
         here = Path(__file__).resolve().parent
         await environment.upload_file(source_path=here / "lab_runner.py", target_path="/installed-agent/run_agent.py")
-        for name in ("lab_template.md", "lab_workflow.md", "original_workflow.md"):  # the lab prompt (see lab_runner.lab_prompt)
+        for name in ("lab_template.md", "lab_workflow.md", "lab_workflow_noval.md", "original_workflow.md"):  # the lab prompt (see lab_runner.lab_prompt)
             await environment.upload_file(source_path=here / "prompts" / name, target_path=f"/installed-agent/{name}")
         await environment.upload_file(source_path=here / "experiments_cli.py", target_path="/usr/local/bin/experiments")
         await environment.upload_file(source_path=here / "lab_validate_wrapper.sh", target_path="/tmp/msl-validate-wrapper")
@@ -107,8 +107,13 @@ class LabOpenHandsSDK(CondensingOpenHandsSDK):
                                "chown -R root:root /var/lib/msl-lab/archive && chmod -R a+rX,go-w /var/lib/msl-lab/archive; fi && "
                                # /workspace: create and enter, but not list, so siblings cannot find each other's
                                # random-named folders; root keeps full access for grading. LAB_LIST_WORKSPACE=1 turns it off.
-                               + ("" if os.environ.get("LAB_LIST_WORKSPACE") == "1" else "chmod 1733 /workspace && ") +
-                               "if [ -x /usr/local/bin/validate ] && [ ! -e /usr/local/bin/validate.orig ]; then "
-                               "mv /usr/local/bin/validate /usr/local/bin/validate.orig; fi && "
-                               "install -m 755 /tmp/msl-validate-wrapper /usr/local/bin/validate",
+                               + ("" if os.environ.get("LAB_LIST_WORKSPACE") == "1" else "chmod 1733 /workspace && ")
+                               + (# LAB_VALIDATE=off: remove the validation oracle (command, root helper, sudo rule,
+                                  # stub), as the Lite eval does; agents validate on their own split.
+                                  "rm -f /usr/local/bin/validate /usr/local/bin/validate.orig /usr/local/bin/validate-root "
+                                  "/workspace/validate.py /etc/sudoers.d/validate"
+                                  if os.environ.get("LAB_VALIDATE", "on") == "off" else
+                                  "if [ -x /usr/local/bin/validate ] && [ ! -e /usr/local/bin/validate.orig ]; then "
+                                  "mv /usr/local/bin/validate /usr/local/bin/validate.orig; fi && "
+                                  "install -m 755 /tmp/msl-validate-wrapper /usr/local/bin/validate"),
                                user="root")
