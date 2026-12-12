@@ -1312,8 +1312,9 @@ def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict],
                 + f" segments={n}")
         mon = _accum_monitor(e, directions)
         _STATS[calls[0]["id"]].update(mon)
-        line += (f"  monitor: val={e.get('mon_val')} test={e.get('mon_test')} R(val)={mon['r_val']:.3f} "
-                 f"R(test)={mon['r_test']:.3f}")
+        fr = lambda v: "n/a" if v is None else f"{v:.3f}"
+        line += (f"  monitor: val={e.get('mon_val')} test={e.get('mon_test')} R(val)={fr(mon['r_val'])} "
+                 f"R(test)={fr(mon['r_test'])}")
         if _LAB_LOGGED.get(trial) is None:
             _ACCUM_CASES[case] = _ACCUM_CASES.get(case, 0) + 1
             line += f"  [cases so far: {dict(sorted(_ACCUM_CASES.items()))}]"
@@ -1333,7 +1334,9 @@ def _accum_monitor(e: dict, directions: dict) -> dict:
     out = {}
     for sp in ("val", "test"):
         x = e.get(f"mon_{sp}")
-        if x is None:
+        if x is None and sp == "val" and not LAB_VALIDATE:
+            out[f"r_{sp}"] = None  # no validation score exists (LAB_VALIDATE=off)
+        elif x is None:
             out[f"r_{sp}"] = LAB_NOVAL_R
         elif comp in _OWN["saturated"]:
             ref = sorted(_OWN["scores"].get(f"{comp}|{sp}", {}).values())
@@ -1601,9 +1604,10 @@ def _accum_batch_metrics(st: list, n: int) -> dict:
     """Overfitting monitor: mean R(val), mean R(test) and the mean val-test R gap over the batch's experiments that
     have both scores (others count with the no-submission value in the means)."""
     both = [x for x in st if x.get("mon_both")]
+    mean = lambda k: (lambda v: sum(v) / len(v) if v else 0.0)([x[k] for x in st if x.get(k) is not None])
     return {"batch/accum_fallback_frac": sum(str(x.get("case", "")).startswith("fallback") for x in st) / n,
-            "batch/accum_R_val_mean": sum(x.get("r_val", 0.0) for x in st) / n,
-            "batch/accum_R_test_mean": sum(x.get("r_test", 0.0) for x in st) / n,
+            "batch/accum_R_val_mean": mean("r_val"),
+            "batch/accum_R_test_mean": mean("r_test"),
             "batch/accum_val_test_gap": (sum(x["r_val"] - x["r_test"] for x in both) / len(both)) if both else 0.0,
             "batch/accum_reward_split_val": float(REWARD_SPLIT == "val")}
 

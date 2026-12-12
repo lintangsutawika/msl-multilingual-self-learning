@@ -321,7 +321,7 @@ def cmd_submit(a):
             if a.self_score != a.self_score or a.self_score in (float("inf"), float("-inf")):
                 raise ValueError
         except (TypeError, ValueError):
-            errs.append("--self-score is required here (there is no validate): give your own validation result for "
+            errs.append("--self-score is required here (this lab has no validation service): give your own validation result for "
                         "this file as a number on the task's metric, e.g. --self-score 0.8712")
     for k in ("hypothesis", "summary", "details", "conclusion"):
         n = len((getattr(a, k) or "").strip())
@@ -597,7 +597,7 @@ def build_parser():
         p.add_argument(f"--{k}", required=True, metavar="TEXT",
                        help=f"{FIELD_HINT[k]} (at least {mn} chars), e.g. --{k} \"{ex}\"")
     p.add_argument("--self-score", dest="self_score", metavar="X", required=not val,
-                   help=("your own validation result for FILE on the task's metric (required: there is no validate); "
+                   help=("your own validation result for FILE on the task's metric (required: this lab has no validation service); "
                          "shown as self-reported, unverified, e.g. --self-score 0.8712") if not val else argparse.SUPPRESS)
     p.add_argument("--tags", default="", metavar="A,B",
                    help="comma-separated tags for the approach (lowercased, spaces -> hyphens), e.g. --tags gbdt,nn,pretrained,feature-eng,cv5")
