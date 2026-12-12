@@ -196,7 +196,11 @@ def test_validate_records_nothing_and_cap(monkeypatch, tmp_path, capsys):
     cfg = json.loads((lab / "config.json").read_text()); cfg["validate_cap"] = 2
     (lab / "config.json").write_text(json.dumps(cfg))
     assert m.main(["validate", "sub.csv"]) == 0
+    capsys.readouterr()
     assert m.main(["validate", "sub.csv"]) == 2
+    err = capsys.readouterr().err
+    assert "at most 2 validations per experiment" in err and "`experiments submit` is still available" in err
+    assert m.main(submit_args()) == 0                                   # submit still works after the cap
 
 
 def test_nosub_record(monkeypatch, tmp_path):

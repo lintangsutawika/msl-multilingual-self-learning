@@ -18,7 +18,7 @@ export ROUNDS_IN_FLIGHT=$LAB_INFLIGHT DISPATCH_LAUNCH_BATCH=${DISPATCH_LAUNCH_BA
 export LAB_CPUS=${LAB_CPUS:-2} LAB_MEMORY_MB=${LAB_MEMORY_MB:-16384}
 export LAB_EXP_MAX_SECONDS=${LAB_EXP_MAX_SECONDS:-3600} LAB_EXP_MAX_ITER=${LAB_EXP_MAX_ITER:-200} TERMINAL_MAX_TIMEOUT=${TERMINAL_MAX_TIMEOUT:-600}
 export AGENT_TIMEOUT_MULTIPLIER=${AGENT_TIMEOUT_MULTIPLIER:-1} TRIAL_MAX_SECONDS=${TRIAL_MAX_SECONDS:-9000} DISPATCH_TRIAL_TIMEOUT=${DISPATCH_TRIAL_TIMEOUT:-10800}
-export LAB_MIN_FIELD_CHARS=${LAB_MIN_FIELD_CHARS:-20} LAB_VALIDATE_CAP=${LAB_VALIDATE_CAP:-0} LAB_DIR_CODE_LEN=${LAB_DIR_CODE_LEN:-16}
+export LAB_MIN_FIELD_CHARS=${LAB_MIN_FIELD_CHARS:-20} LAB_VALIDATE_CAP=${LAB_VALIDATE_CAP:-5} LAB_DIR_CODE_LEN=${LAB_DIR_CODE_LEN:-16}
 export LAB_KEEP_MAX_MB=${LAB_KEEP_MAX_MB:-200} LAB_CODE_MAX_MB=${LAB_CODE_MAX_MB:-10} DISPATCH_LAB_RECORD=${DISPATCH_LAB_RECORD:-1}
 export ROLLOUT_BATCH_SIZE=${ROLLOUT_BATCH_SIZE:-128} GLOBAL_BATCH_SIZE=${GLOBAL_BATCH_SIZE:-128} SPOOL_MAX_STALENESS=${SPOOL_MAX_STALENESS:-6}
 export NUM_ROLLOUT=${NUM_ROLLOUT:-100} SAVE_INTERVAL=${SAVE_INTERVAL:-2} KEEP_HF_EVERY=${KEEP_HF_EVERY:-10} LR=${LR:-2e-6} WALLTIME=${WALLTIME:-72:00:00}
@@ -26,10 +26,12 @@ export SPOOL_REWARD=lab_accum SPOOL_LAB_ADV_CENTER=${SPOOL_LAB_ADV_CENTER:-none}
 export SPOOL_LAB_WINDOW=${SPOOL_LAB_WINDOW:-4} SPOOL_LAB_MIN_PEERS=${SPOOL_LAB_MIN_PEERS:-2} SPOOL_LAB_PEER_TIMEOUT=${SPOOL_LAB_PEER_TIMEOUT:-10800}
 export SPOOL_LAB_FRONTIER_BONUS=${SPOOL_LAB_FRONTIER_BONUS:-0} SPOOL_LAB_NOVAL_R=${SPOOL_LAB_NOVAL_R:--0.1}
 # LAB_VALIDATE=off: no validation oracle in the sandbox (agents validate on their own split, report --self-score);
-# SPOOL_LAB_REWARD_SPLIT=test|val: R from the submitted file's test-split score (default) or its signed validation score.
-export LAB_VALIDATE=${LAB_VALIDATE:-on} SPOOL_LAB_REWARD_SPLIT=${SPOOL_LAB_REWARD_SPLIT:-test}
+# SPOOL_LAB_REWARD_SPLIT=test|val: R from the submitted file's test-split score or its signed validation score (accum1: val).
+# accum1 (user, 2026-12-12): validate on, at most 5 per experiment, reward on the submitted file's VALIDATION score;
+# every submission is still graded on the TEST split host-side and logged (overfitting monitor; never shown to agents).
+export LAB_VALIDATE=${LAB_VALIDATE:-on} SPOOL_LAB_REWARD_SPLIT=${SPOOL_LAB_REWARD_SPLIT:-val}
 if [ "$LAB_VALIDATE" = off ] && [ "$SPOOL_LAB_REWARD_SPLIT" = val ]; then
   echo "run_accum.sh: SPOOL_LAB_REWARD_SPLIT=val needs validation scores, but LAB_VALIDATE=off records none; use test" >&2; exit 2
 fi
-export WANDB_EXP_NAME=${WANDB_EXP_NAME:-9b-accum1-async-lr2e-6-submit-testreward-window4}  # one W&B run across trainer restarts
+export WANDB_EXP_NAME=${WANDB_EXP_NAME:-9b-accum1-async-lr2e-6-valreward-cap5-window4}  # one W&B run across trainer restarts
 exec scripts/port/launch_lab.sh "$@"

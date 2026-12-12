@@ -1157,6 +1157,9 @@ def accum_raw(comp: str, traj: dict, grade: dict, private: dict, split: str | No
         if v2 is not None:
             out["snap_tests"].append(v2)
     t = tests.get((rec or {}).get("tag") or EXP_TAG) or {}
+    # Overfitting monitor (host-side only): the submitted file's validation and test scores, whatever the reward split.
+    out["mon_val"] = _verify_signed(comp, rec.get("signed")) if rec is not None and validate else None
+    out["mon_test"] = _to_score(t.get("score")) if rec is not None and t.get("valid") else None
     if rec is None:
         out["why"] = "no submission"
     elif validate and _verify_signed(comp, rec.get("signed")) is None:
@@ -1253,6 +1256,10 @@ def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict],
     for e in exps:
         if e["test"] is not None:
             _own_add(e["task"], e["trial"], e["test"], _leaderboard(e["task"]), directions[e["task"]] == "lower")
+        for sp in ("val", "test"):  # monitor histories (own-run ranking of saturated tasks, per split)
+            x = e.get(f"mon_{sp}")
+            if x is not None:
+                _OWN["scores"].setdefault(f"{e['task']}|{sp}", {})[e["trial"]] = x
     if exps:
         _own_save()
     R = {}
@@ -1303,6 +1310,10 @@ def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict],
                 + (f" ({e['why']})" if e["why"] else f" {e.get('split', 'test')}={e['test']}")
                 + f" case={case} peers(t)={sorted(by_trial[p]['t'] for p in peers if p in by_trial)} A={a:+.3f}"
                 + f" segments={n}")
+        mon = _accum_monitor(e, directions)
+        _STATS[calls[0]["id"]].update(mon)
+        line += (f"  monitor: val={e.get('mon_val')} test={e.get('mon_test')} R(val)={mon['r_val']:.3f} "
+                 f"R(test)={mon['r_test']:.3f}")
         if _LAB_LOGGED.get(trial) is None:
             _ACCUM_CASES[case] = _ACCUM_CASES.get(case, 0) + 1
             line += f"  [cases so far: {dict(sorted(_ACCUM_CASES.items()))}]"
@@ -1313,6 +1324,24 @@ def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict],
 
 
 _ACCUM_SEG_TRIAL: dict[str, str] = {}
+
+
+def _accum_monitor(e: dict, directions: dict) -> dict:
+    """R(val) and R(test) of an experiment's submitted file (option-3 mapping; saturated tasks ranked against this
+    run's history of that split), for the overfitting monitor. Never shown to agents."""
+    low, board, comp = directions[e["task"]] == "lower", _leaderboard(e["task"]), e["task"]
+    out = {}
+    for sp in ("val", "test"):
+        x = e.get(f"mon_{sp}")
+        if x is None:
+            out[f"r_{sp}"] = LAB_NOVAL_R
+        elif comp in _OWN["saturated"]:
+            ref = sorted(_OWN["scores"].get(f"{comp}|{sp}", {}).values())
+            out[f"r_{sp}"] = _percentile(ref, x, low) if ref else 0.5
+        else:
+            out[f"r_{sp}"] = _percentile(board, x, low) if board else 0.0
+    out["mon_both"] = e.get("mon_val") is not None and e.get("mon_test") is not None
+    return out
 
 
 def accum_fix_consumed(batch) -> None:
@@ -1564,9 +1593,19 @@ def _episode_metrics(batch) -> dict:
         "batch/episode_calls_mean": sum(x["calls"] for x in st) / n,
         "batch/over_budget_frac": sum(EPISODE_BUDGET > 0 and x["calls"] > EPISODE_BUDGET for x in st) / n,
         "batch/nstep_partial_frac": sum(x["partial"] for x in st) / n,
-        **({"batch/accum_fallback_frac": sum(str(x.get("case", "")).startswith("fallback") for x in st) / n}
-           if REWARD == "lab_accum" else {}),
+        **(_accum_batch_metrics(st, n) if REWARD == "lab_accum" else {}),
     }
+
+
+def _accum_batch_metrics(st: list, n: int) -> dict:
+    """Overfitting monitor: mean R(val), mean R(test) and the mean val-test R gap over the batch's experiments that
+    have both scores (others count with the no-submission value in the means)."""
+    both = [x for x in st if x.get("mon_both")]
+    return {"batch/accum_fallback_frac": sum(str(x.get("case", "")).startswith("fallback") for x in st) / n,
+            "batch/accum_R_val_mean": sum(x.get("r_val", 0.0) for x in st) / n,
+            "batch/accum_R_test_mean": sum(x.get("r_test", 0.0) for x in st) / n,
+            "batch/accum_val_test_gap": (sum(x["r_val"] - x["r_test"] for x in both) / len(both)) if both else 0.0,
+            "batch/accum_reward_split_val": float(REWARD_SPLIT == "val")}
 
 
 def _select(ready: list, need: int, max_final: int) -> list | None:

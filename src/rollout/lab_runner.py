@@ -71,6 +71,8 @@ def lab_prompt(instruction: str, d: Path) -> str:
                 .replace("{direction}", direction)
                 .replace("{min_chars}", os.environ.get("LAB_MIN_FIELD_CHARS", "20"))
                 .replace("{keep_mb}", os.environ.get("LAB_KEEP_MAX_MB", "200"))
+                .replace("{validate_cap_note}", (f" You can validate at most {int(os.environ['LAB_VALIDATE_CAP'])} times — "
+                                                 "choose what to check." if int(os.environ.get("LAB_VALIDATE_CAP") or 0) > 0 else ""))
                 .replace("{cmd_minutes}", str(max(1, round(float(os.environ.get("TERMINAL_MAX_TIMEOUT") or 1800) / 60)))).strip())
     # Some tasks nest Workflow / Rules as "##" subsections (e.g. nomad2018): promote them so they are replaced too.
     if not re.search(r"(?m)^# Workflow\b", instruction):

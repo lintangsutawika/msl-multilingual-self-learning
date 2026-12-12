@@ -201,3 +201,24 @@ def test_val_split_refused_when_validate_off(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="LAB_VALIDATE=off"):
         importlib.import_module("src.trainer.spool_rollout")
     sys.modules.pop("src.trainer.spool_rollout", None)
+
+
+def test_overfitting_monitor(sr, capsys):
+    g = {"experiments": {"exp": {"score": 0.35, "valid": True}}}
+    raw = sr.accum_raw(COMP, traj(val=0.75), g, {}, split="val", validate=True)
+    assert raw["test"] == 0.75 and raw["mon_val"] == 0.75 and raw["mon_test"] == 0.35
+    e = {**raw, "task": COMP}
+    mon = sr._accum_monitor(e, {COMP: "higher"})
+    assert mon["r_val"] == pytest.approx(q(.75)) and mon["r_test"] == pytest.approx(q(.35)) and mon["mon_both"]
+    st = [dict(mon, case="peers"), {"r_val": sr.LAB_NOVAL_R, "r_test": sr.LAB_NOVAL_R, "mon_both": False, "case": "fallback"}]
+    met = sr._accum_batch_metrics(st, 2)
+    assert met["batch/accum_val_test_gap"] == pytest.approx(q(.75) - q(.35))
+    assert met["batch/accum_R_val_mean"] == pytest.approx((q(.75) + sr.LAB_NOVAL_R) / 2)
+    assert met["batch/accum_fallback_frac"] == 0.5
+    # end to end: the per-experiment log line carries val, test, R(val), R(test)
+    root = sr._root
+    make_exp(root, f"{COMP}__1", 0, 0.55, val=0.5); make_exp(root, f"{COMP}__2", 1, 0.25, val=0.5)
+    make_exp(root, f"{COMP}__3", 1, 0.65, val=0.6)
+    sr._lab_accum_eligible(set(), 0)
+    log = capsys.readouterr().out
+    assert "monitor: val=0.5 test=0.55 R(val)=" in log and "R(test)=" in log

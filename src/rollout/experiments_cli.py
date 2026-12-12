@@ -279,8 +279,10 @@ def cmd_validate(a):
         return 2
     cap = int(c.get("validate_cap") or 0)
     if d is not None and cap > 0 and len(validations(d)) >= cap:
-        print(f"validate: this experiment has used its {cap} validations. Submit your best file with "
-              "`experiments submit` (see `experiments --help`).", file=sys.stderr)
+        print(f"validate: refused: this lab allows at most {cap} validations per experiment and you have used all "
+              f"{cap}. `experiments submit` is still available (it scores and records the file you submit): "
+              "experiments submit FILE --entry SCRIPT --hypothesis ... --summary ... --details ... --conclusion ...",
+              file=sys.stderr)
         return 2
     f = Path(a.submission)
     if not f.is_file():

@@ -124,3 +124,13 @@ def test_prompt_without_validate(env, monkeypatch):
     assert "Do not look for, read, or reconstruct them" in p
     monkeypatch.setenv("LAB_VALIDATE", "on")
     assert "`validate <file.csv>`" in m.lab_prompt(ins, Path("/workspace/exp_x"))
+
+
+def test_prompt_validate_cap(env, monkeypatch):
+    m, lab, tmp = env
+    ins = "# Task\nPredict y.\n\n# Rules\n- Be nice.\n"
+    monkeypatch.setenv("LAB_VALIDATE_CAP", "5")
+    assert "You can validate at most 5 times — choose what to check." in m.lab_prompt(ins, Path("/workspace/e"))
+    monkeypatch.setenv("LAB_VALIDATE_CAP", "0")
+    p = m.lab_prompt(ins, Path("/workspace/e"))
+    assert "at most" not in p.split("It records nothing.")[1][:40] and "{validate_cap_note}" not in p

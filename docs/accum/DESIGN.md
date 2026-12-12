@@ -97,6 +97,16 @@ Status: approved direction (user, 2026-12-12); OpenHands harness. Supersedes lab
 - The prompt's Compute rule states the experiment's own sandbox (LAB_CPUS / LAB_MEMORY_MB), not the task's 4 CPUs /
   16 GB.
 
+## 3c. accum1 configuration (user, 2026-12-12) and the overfitting monitor
+- accum1 defaults (scripts/port/run_accum.sh): LAB_VALIDATE=on, SPOOL_LAB_REWARD_SPLIT=val, LAB_VALIDATE_CAP=5 (the
+  6th `validate` is refused with a message stating the cap and that `experiments submit` is still available; the
+  prompt says "You can validate at most 5 times — choose what to check.").
+- Every submission is still graded on the TEST split host-side (verifier) and logged, never shown to agents: the
+  spool's per-experiment line carries `monitor: val=… test=… R(val)=… R(test)=…`, and W&B gets batch/accum_R_val_mean,
+  batch/accum_R_test_mean, batch/accum_val_test_gap (mean R(val) − R(test) over experiments with both scores),
+  batch/accum_fallback_frac, batch/accum_reward_split_val. Saturated tasks rank each split against this run's history
+  of that split.
+
 ## 4. Budget, model, evaluation
 - First accum run: 60-min experiments, 200 calls, 10-min commands, 160 experiments in flight (10 CPU hosts x 16), 9B,
   lr 2e-6, batch 128, 100 steps (scripts/port/run_accum.sh). 12 h / 3000-call / GPU-sandbox experiments are a later
