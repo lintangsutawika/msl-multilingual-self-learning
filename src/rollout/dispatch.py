@@ -30,6 +30,7 @@ hundreds of harbor starts at once is CPU-bound on the client node), DISPATCH_TIC
 DISPATCH_STATUS_SECS (a status line every this many seconds, default 300).
 """
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -41,6 +42,11 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # python < 3.11
+    tomllib = None
 
 REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
@@ -134,6 +140,85 @@ HPCSB_ENV = "src.sandbox.hpc_sandbox_env:HpcSandboxEnvironment"
 MSL_IMAGES = "/groups/gai51740/aci18914wh/msl/hpc-sandbox-images"
 
 
+# Mounted-data tasks (MLE-bench split suite, built with --mount-data; scripts/port/make_lab_tasks.py): task.toml
+# [metadata] public_data is bind-mounted read-only at /workspace/public (on the shared /groups, so also on fleet hosts),
+# and `validate` grades on THIS node: one validate_host.py per trial (the validation answers and the score key never
+# enter the sandbox), behind a unix socket (src.sandbox.uds_forward) that the pod reaches as upstream http://val:8080;
+# the pod's /etc/msl-validate/endpoint is copied in with the fleet route (HPCSB_UPLOAD_REWRITTEN). As in
+# scripts/port/oracle_suite.sh. MSL_GRADER_PY / MSL_VALIDATE_HOST: the grader env (the image's MLE-bench revision).
+GRADER_PY = os.environ.get("MSL_GRADER_PY") or str(Path.home() / "msl-mlebench/src/benchmarks/mlebench/prepare/.venv/bin/python")
+VALIDATE_HOST = os.environ.get("MSL_VALIDATE_HOST") or str(Path.home() / "msl-mlebench/src/benchmarks/mlebench/validate_host.py")
+HELPERS: dict[str, list[subprocess.Popen]] = {}  # trial -> its host grader + socket forwarder
+
+
+def task_meta(tdir: Path) -> dict:
+    if tomllib is None:
+        return {}
+    try:
+        return tomllib.loads((tdir / "task.toml").read_text()).get("metadata") or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def mounted_data(tdir: Path) -> str | None:
+    pub = task_meta(tdir).get("public_data")
+    return pub if pub and Path(pub).is_dir() else None
+
+
+def stop_helpers(trial: str) -> None:
+    for h in HELPERS.pop(trial, []):
+        if h.poll() is None:
+            h.terminate()
+            try:
+                h.wait(5)
+            except subprocess.TimeoutExpired:
+                h.kill()
+
+
+def host_grader(task: str, trial: str, tdir: Path, meta: dict, run_dir: Path, sock_dir: Path) -> tuple[str, str]:
+    """Start the trial's validate grader on this node; return (HPCSB_UPSTREAMS entry, HPCSB_UPLOAD_REWRITTEN entry)."""
+    comp = meta.get("competition_id") or task
+    ep = run_dir / ".endpoints" / trial
+    (ep / "host").mkdir(parents=True, exist_ok=True)
+    (ep / "pod").mkdir(parents=True, exist_ok=True)
+    for d in (run_dir / ".endpoints", ep, ep / "host", ep / "pod"):
+        d.chmod(0o700)
+    (ep / "host" / "endpoint").unlink(missing_ok=True)
+    vdir = run_dir / "validate"
+    vdir.mkdir(exist_ok=True)
+    procs = HELPERS.setdefault(trial, [])
+    procs.append(subprocess.Popen(
+        [GRADER_PY, VALIDATE_HOST, "--competition", comp, "--answers", meta["val_answers"],
+         "--key", str(tdir / "environment" / "score_key"), "--endpoint-dir", str(ep / "host"),
+         "--log", str(vdir / f"{trial}.jsonl")],
+        stdout=open(vdir / f"{trial}.server.log", "w"), stderr=subprocess.STDOUT, start_new_session=True))
+    deadline = time.time() + 180
+    while not (ep / "host" / "endpoint").is_file():
+        if procs[0].poll() is not None or time.time() > deadline:
+            raise RuntimeError(f"host grader for {trial} did not start (see {vdir}/{trial}.server.log)")
+        time.sleep(0.5)
+    url, token = (ep / "host" / "endpoint").read_text().split()
+    port = url.rsplit(":", 1)[1].split("/")[0]
+    # short path: the fleet relay appends to it (AF_UNIX 108-byte limit)
+    sock = sock_dir / f"v{hashlib.md5(trial.encode()).hexdigest()[:10]}.sock"
+    sock.unlink(missing_ok=True)
+    procs.append(subprocess.Popen([sys.executable, "-m", "src.sandbox.uds_forward", str(sock), f"127.0.0.1:{port}"],
+                                  cwd=REPO, env={**os.environ, "PYTHONPATH": str(REPO)},
+                                  stdout=open(vdir / f"{trial}.fwd.log", "w"), stderr=subprocess.STDOUT,
+                                  start_new_session=True))
+    deadline = time.time() + 30
+    while not sock.exists():
+        if procs[1].poll() is not None or time.time() > deadline:
+            raise RuntimeError(f"validate socket for {trial} did not come up (see {vdir}/{trial}.fwd.log)")
+        time.sleep(0.2)
+    old = os.umask(0o077)
+    try:
+        (ep / "pod" / "endpoint").write_text(f"http://val:8080/ {token}\n")
+    finally:
+        os.umask(old)
+    return f"val={sock}@8080", f"{ep / 'pod' / 'endpoint'}:/etc/msl-validate/endpoint"
+
+
 def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
     # SAIL: the agent calls the public Modal relay. hpc-sandbox: the pod reaches the local forwarder as the upstream
     # "llm" (HPCSB_UPSTREAMS = llm=<unix socket>@<port>), so AGENT_URL is http://llm:<port>.
@@ -152,18 +237,27 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
         env.setdefault(k, v)
     env["SAIL_API_KEY"] = env.get("SAIL_API_KEY") or env.get("SAIL_KEY", "")
     env["PYTHONPATH"] = f"{REPO}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(REPO)  # -a src.rollout...
-    mounts = []
+    tdir = REPO / a.tasks_dir / task
+    pub = mounted_data(tdir)
+    mlist = []
+    if pub:
+        mlist.append({"type": "bind", "source": pub, "target": "/workspace/public", "read_only": True})
+        meta = task_meta(tdir)
+        if meta.get("val_answers"):
+            up, upl = host_grader(task, trial, tdir, meta, a.run_dir, a.sock_dir)
+            env["HPCSB_UPSTREAMS"] = ";".join(x for x in (env.get("HPCSB_UPSTREAMS"), up) if x)
+            env["HPCSB_UPLOAD_REWRITTEN"] = ";".join(x for x in (env.get("HPCSB_UPLOAD_REWRITTEN"), upl) if x)
     if LAB_RECORD:
         from src.rollout.lab_record import snapshot
         snap = a.run_dir / "record_snapshots" / trial
         n = snapshot(a.run_dir / "records" / task, snap)
-        mounts = ["--mounts", json.dumps([{"type": "bind", "source": str(snap), "target": "/var/lib/msl-lab/.archive-mount",
-                                           "read_only": True}])]
+        mlist.append({"type": "bind", "source": str(snap), "target": "/var/lib/msl-lab/.archive-mount", "read_only": True})
         idx = a.run_dir / "lab_index"
         idx.mkdir(exist_ok=True)
         (idx / f"{trial}.json").write_text(json.dumps({"task": task, "t": n, "started": round(time.time(), 1),
                                                        "snapshot": sorted(p.name for p in snap.iterdir())}))
         log(f"{trial}: record snapshot t={n}")
+    mounts = ["--mounts", json.dumps(mlist)] if mlist else []
     cmd = [
         HARBOR, "run",
         "-p", str(REPO / a.tasks_dir / task),
@@ -180,6 +274,9 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
         "--ae", f"LLM_BASE_URL={base}",
         "--ae", f"LLM_MODEL=litellm_proxy/{a.model}",
         "--ae", f"MAX_ITERATIONS={a.max_iterations}",
+        # DISPATCH_AGENT_ENV=K1,K2: pass these dispatcher env vars to the in-sandbox agent (e.g. LITE_AUTO_CONTINUE)
+        *[x for k in os.environ.get("DISPATCH_AGENT_ENV", "").split(",") if k and k in os.environ
+          for x in ("--ae", f"{k}={os.environ[k]}")],
         *(["--ae", f"CONDENSER_MAX_EVENTS={a.condenser_max_events}"] if a.condenser_max_events else []),
         *(["--ae", f"TERMINAL_MAX_TIMEOUT={a.terminal_max_timeout}"] if a.terminal_max_timeout else []),
         *(["--ae", f"LLM_TIMEOUT={a.llm_timeout}"] if a.llm_timeout else []),
@@ -295,6 +392,7 @@ def main() -> int:
         log(f"sandboxes on fleet {os.environ['HPCSB_FLEET_SPEC']} (local slots: {os.environ.get('HPCSB_LOCAL_SLOTS', '0')})")
     run_dir = Path(a.run_dir)
     a.run_dir = run_dir
+    a.sock_dir = Path(f"/dev/shm/msl-val-{os.getpid()}")
     ep = read_env(run_dir / "endpoint.env")
     if not ep.get("RELAY_URL") or not ep.get("RELAY_SECRET"):
         log(f"no endpoint in {run_dir}/endpoint.env")
@@ -319,8 +417,16 @@ def main() -> int:
     for t in names:
         if (REPO / a.tasks_dir / t / "environment" / "public").is_dir():
             tasks.append(t)
+        elif mounted_data(REPO / a.tasks_dir / t):
+            if not HPCSB:
+                log(f"skip {t}: mounted public data needs SANDBOX=hpcsb")
+                continue
+            tasks.append(t)
         else:
-            log(f"skip {t}: no baked data at {a.tasks_dir}/{t}/environment/public")
+            log(f"skip {t}: no baked data at {a.tasks_dir}/{t}/environment/public and no task.toml public_data")
+    if any(mounted_data(REPO / a.tasks_dir / t) for t in tasks):
+        a.sock_dir.mkdir(parents=True, exist_ok=True)
+        a.sock_dir.chmod(0o700)
     if not tasks:
         log("no runnable tasks")
         return 1
@@ -398,6 +504,8 @@ def main() -> int:
             if LAB_RECORD:  # stopped experiments: merge what came back (or a stub), drop their snapshots
                 for t in running:
                     merge_record(t, a)
+            for t in list(HELPERS):
+                stop_helpers(t)
             log(f"stopped; {len(left)} trial(s) killed after the grace period")
             return 143
         if not exhausted and stop_file.exists():
@@ -431,8 +539,9 @@ def main() -> int:
                 break
             try:
                 running[nxt[1]] = launch(*nxt, ep, a, logs)
-            except Exception as e:  # e.g. the record snapshot failed: a failed trial, not a dead dispatcher
+            except Exception as e:  # e.g. the record snapshot or the host grader failed: a failed trial, not a dead dispatcher
                 log(f"LAUNCH ERROR {nxt[1]}: {type(e).__name__}: {e}")
+                stop_helpers(nxt[1])
                 running[nxt[1]] = subprocess.Popen(["false"])
             started[nxt[1]] = time.time()
             launched += 1
@@ -453,6 +562,7 @@ def main() -> int:
                 del running[trial]
                 if LAB_RECORD:
                     merge_record(trial, a)
+                stop_helpers(trial)
                 n_done += 1
                 if trial in early_stopped:
                     early_stopped.discard(trial)
@@ -471,6 +581,8 @@ def main() -> int:
         t_end = time.time() + tick
         while time.time() < t_end and not stopping["sig"]:
             time.sleep(min(1.0, tick))
+    for t in list(HELPERS):
+        stop_helpers(t)
     log("drained: all running trials finished" if draining else "all trials finished")
     return 0
 

@@ -1,0 +1,397 @@
+diff --git a/src/harnessforge/evals/pods.py b/src/harnessforge/evals/pods.py
+index 7c7d58c..9f4e73a 100644
+--- a/src/harnessforge/evals/pods.py
++++ b/src/harnessforge/evals/pods.py
+@@ -200,7 +200,7 @@ SYSDEPS_EXTRACT = (f"tar -xf {SYSDEPS_MOUNT}/bundle.tar --skip-old-files -C / &&
+ class PodSingularityProvider(SingularityProvider):
+     def __init__(self, *, pod_users: str = "subids", keep_agent_processes: bool = False,
+                  image_map: str | None = None, max_starting: int | None = None, collect_dir: str | None = None,
+-                 sysdeps: str | None = None, **options: Any) -> None:
++                 sysdeps: str | None = None, shm_mb: int | None = None, **options: Any) -> None:
+         if pod_users not in ("subids", "single"):
+             raise ValueError(f"pod_users must be subids or single, not {pod_users!r}")
+         super().__init__(**options)
+@@ -214,10 +214,15 @@ class PodSingularityProvider(SingularityProvider):
+         self.collect_dir = str(collect_dir) if collect_dir else None
+         # a sysdeps bundle replaces harbor's per-trial apt step (see SYSDEPS_EXTRACT)
+         self.sysdeps = str(sysdeps) if sysdeps else None
++        # each pod service's /dev/shm in MB (hpc-sandbox's default is Docker's 64 MB)
++        self.shm_mb = int(shm_mb) if shm_mb else None
++        if options.get("gpu"):  # pod services get --nv as well (harnessforge.sandboxhost.gpu)
++            from harnessforge.sandboxhost import gpu as _gpu
++            _gpu.enable(self)
+         # what a reap rebuilds the provider from
+         self.options = {**self.options, "pod_users": pod_users, "keep_agent_processes": self.keep_agent_processes,
+                         "image_map": image_map, "max_starting": max_starting, "collect_dir": self.collect_dir,
+-                        "sysdeps": self.sysdeps}
++                        "sysdeps": self.sysdeps, "shm_mb": self.shm_mb}
+         # Its sandboxes do not share this host's network: the harness reaches the gateway through the pod's route.
+         self.capabilities = frozenset(self.capabilities - {"host_loopback"})
+ 
+@@ -279,6 +284,7 @@ class PodSingularityProvider(SingularityProvider):
+                 sandbox=self.inner_spec(dataclasses.replace(spec, upstreams={}), labels=labels),
+                 command=None,
+                 run_as="subids" if self.pod_users == "subids" else "root",
++                **({"shm_mb": self.shm_mb} if self.shm_mb else {}),
+             )
+             inner = await pod.start_service(service_spec)
+             sandbox = PodSandbox(self, inner, pod, _PodRoutes({name: pod.routes[name] for name in upstreams}))
+diff --git a/src/harnessforge/sandboxhost/daemon.py b/src/harnessforge/sandboxhost/daemon.py
+index a9ee66b..0f42f6f 100644
+--- a/src/harnessforge/sandboxhost/daemon.py
++++ b/src/harnessforge/sandboxhost/daemon.py
+@@ -81,6 +81,7 @@ class _Entry:
+     last_seen: float
+     inflight: int = 0
+     stopping: asyncio.Task | None = None
++    gpu: dict[str, Any] | None = None     # gpu_pinning: this sandbox's GPU and CPU set
+ 
+ 
+ class SandboxHost:
+@@ -89,7 +90,7 @@ class SandboxHost:
+                  provider_factory: Callable[[dict[str, Any]], Any] | None = None,
+                  status_file: str | os.PathLike | None = None, stop_files: tuple[Path, ...] = (),
+                  advertise: str | None = None, info: dict[str, Any] | None = None,
+-                 drain_files: tuple[Path, ...] = ()) -> None:
++                 drain_files: tuple[Path, ...] = (), gpu_pinning: dict[str, Any] | None = None) -> None:
+         self.token = token
+         self.slots = int(slots)
+         self.name = name
+@@ -113,6 +114,18 @@ class SandboxHost:
+         self._stopping = asyncio.Event()
+         self._relay_seq = 0
+         self.address: tuple[str, int] | None = None
++        # gpu_pinning (harnessforge.sandboxhost.gpu): one GPU + a fixed CPU set per sandbox; slots <= GPUs
++        self.gpus: list[dict[str, Any]] = []
++        self._gpu_taken: set[int] = set()
++        if gpu_pinning is not None:
++            from harnessforge.sandboxhost import gpu as gpumod
++            self.gpus = gpumod.discover(int(gpu_pinning.get("cpus_per_sandbox", 20)), gpu_pinning.get("gpus"))
++            if not self.gpus:
++                raise RuntimeError("gpu_pinning: no GPU on this node")
++            self.slots = min(self.slots, len(self.gpus))
++            for g in self.gpus:
++                logger.info("GPU %d (minor %d, %s, NUMA %d): CPUs %s", g["index"], g["minor"], g["bus"], g["numa"],
++                            ",".join(map(str, g["cpus"])))
+         for sub in ("up", "xfer", "mirrors"):
+             (self.scratch / sub).mkdir(parents=True, exist_ok=True)
+         # relay sockets: <up_root>/<n>-xxxx/<upstream>/gw.sock must fit AF_UNIX's ~104-108 bytes
+@@ -136,6 +149,8 @@ class SandboxHost:
+             with contextlib.suppress(NotImplementedError, RuntimeError):
+                 loop.add_signal_handler(sig, self._stopping.set)
+         tasks = [asyncio.ensure_future(self._status_loop()), asyncio.ensure_future(self._lease_loop())]
++        if self.gpus:
++            tasks.append(asyncio.ensure_future(self._pin_loop()))
+         try:
+             await self._stopping.wait()
+         finally:
+@@ -185,6 +200,7 @@ class SandboxHost:
+                 "free": 0 if self.draining else max(0, self.slots - len(self.entries) - self.starting),
+                 "draining": self.draining, "load": list(load),
+                 "cpus": os.cpu_count(), "stats": dict(self.stats), "pid": os.getpid(),
++                **({"gpus": {str(e.gpu["index"]): sid for sid, e in self.entries.items() if e.gpu}} if self.gpus else {}),
+                 "host": socket.gethostname(), "time": time.time(), **self.info}
+ 
+     def _write_status(self, status: str) -> None:
+@@ -213,6 +229,20 @@ class SandboxHost:
+                 self._write_status("ready")
+             await asyncio.sleep(STATUS_EVERY_S)
+ 
++    async def _pin_loop(self) -> None:
++        from harnessforge.sandboxhost import gpu as gpumod
++        while True:
++            await asyncio.sleep(gpumod.PIN_EVERY_S)
++            want = {}
++            for sid, e in list(self.entries.items()):
++                pid = gpumod.container_pid(e.sandbox) if e.gpu else None
++                if pid:
++                    want[sid] = (pid, e.gpu["cpus"])
++            try:
++                await asyncio.to_thread(gpumod.pin, want)
++            except Exception:  # noqa: BLE001 - pinning is best effort
++                logger.warning("CPU pinning failed", exc_info=True)
++
+     async def _lease_loop(self) -> None:
+         while True:
+             await asyncio.sleep(LEASE_CHECK_S)
+@@ -380,8 +410,22 @@ class SandboxHost:
+             if entry.relay_dir is not None:
+                 shutil.rmtree(entry.relay_dir, ignore_errors=True)
+             self.entries.pop(sid, None)
++            if entry.gpu is not None:
++                self._gpu_taken.discard(entry.gpu["index"])
+             self.stats["stopped"] += 1
+ 
++    async def _hide_gpus(self, sandbox: Any, gpu: dict[str, Any]) -> None:
++        """Leave the sandbox only its own GPU (gpu.HIDE_SCRIPT, as root in it) and pin it to its CPUs."""
++        from harnessforge.sandboxhost import gpu as gpumod
++        r = await sandbox.exec(["/bin/sh", "-c", gpumod.HIDE_SCRIPT, "hide", str(gpu["minor"]), gpu["bus"]],
++                               cwd="/", timeout_s=60)
++        if r.exit_code != 0 or r.timed_out:
++            raise RuntimeError(f"hiding the other GPUs failed (exit {r.exit_code}): {(r.stderr or r.stdout)[-300:]}")
++        logger.info("sandbox on GPU %d: %s", gpu["index"], " | ".join((r.stdout or "").split("\n")[:2]))
++        pid = gpumod.container_pid(sandbox)
++        if pid:
++            await asyncio.to_thread(gpumod.pin, {"_": (pid, gpu["cpus"])})
++
+     async def _upstream_relay(self, sock_path: Path, target: dict[str, Any]) -> asyncio.AbstractServer:
+         """A unix socket here whose connections go to the client's relay, which connects them to its socket."""
+         addr, port, key = str(target["addr"]), int(target["port"]), str(target["key"])
+@@ -419,6 +463,11 @@ class SandboxHost:
+         self.starting += 1
+         relay_dir: Path | None = None
+         relays: list[asyncio.AbstractServer] = []
++        gpu = None
++        if self.gpus:
++            gpu = next(g for g in self.gpus if g["index"] not in self._gpu_taken)  # slots <= GPUs: one is free
++            self._gpu_taken.add(gpu["index"])
++        sandbox = None
+         try:
+             raw = dict(header["spec"])
+             raw["mounts"] = [Mount(**m) for m in raw.get("mounts", [])]
+@@ -439,10 +488,20 @@ class SandboxHost:
+                 upstreams[name] = f"unix://{sock}"
+             raw["upstreams"] = upstreams
+             raw["labels"] = {**(raw.get("labels") or {}), HOST_LABEL: self.name}
++            if gpu is not None:
++                raw["env"] = {**(raw.get("env") or {}), "HF_SANDBOX_GPU_UUID": gpu["uuid"],
++                              "OMP_NUM_THREADS": str(len(gpu["cpus"]))}
+             spec = SandboxSpec(**raw)
+             provider = self._provider(header.get("options") or {})
+             sandbox = await provider.start(spec)
++            if gpu is not None:
++                await self._hide_gpus(sandbox, gpu)
+         except BaseException:
++            if sandbox is not None:
++                with contextlib.suppress(BaseException):
++                    await sandbox.stop()
++            if gpu is not None:
++                self._gpu_taken.discard(gpu["index"])
+             self.stats["start_failed"] += 1
+             for server in relays:
+                 server.close()
+@@ -456,7 +515,7 @@ class SandboxHost:
+             sid = f"{sid}-{uuid.uuid4().hex[:6]}"
+         now = time.time()
+         self.entries[sid] = _Entry(sandbox, dict(spec.labels), relay_dir, relays, str(header.get("client", "?")),
+-                                   now, now)
++                                   now, now, gpu=gpu)
+         self.stats["started"] += 1
+         return {"id": sid, "routes": dict(getattr(sandbox, "routes", {}) or {}),
+                 "host": self.name, "started": now}
+@@ -587,7 +646,8 @@ def serve(state: str | os.PathLike, index: int, *, port: int | None = None) -> i
+         lease_s=float(spec.get("lease_s", 900)), status_file=fd.host_file(index),
+         stop_files=(fd.stop_file, fd.dir / f"STOP.{index}"), advertise=spec.get("advertise"),
+         drain_files=(fd.dir / "DRAIN", fd.dir / f"DRAIN.{index}"),
+-        info={"index": index, "job_id": os.environ.get("PBS_JOBID", "local")})
++        info={"index": index, "job_id": os.environ.get("PBS_JOBID", "local")},
++        gpu_pinning=spec.get("gpu_pinning"))
+ 
+     async def main() -> None:
+         address = await host.start_server("0.0.0.0", int(spec.get("port", 0)) if port is None else port)
+diff --git a/src/harnessforge/sandboxhost/gpu.py b/src/harnessforge/sandboxhost/gpu.py
+new file mode 100644
+index 0000000..d1d8455
+--- /dev/null
++++ b/src/harnessforge/sandboxhost/gpu.py
+@@ -0,0 +1,200 @@
++"""GPU sandboxes for a sandbox host on a GPU node: one GPU (and a fixed NUMA-local CPU set) per sandbox.
++
++Enabled by the fleet spec (nothing changes without it):
++
++    "provider_options": {..., "gpu": "nv", "shm_mb": 65536},
++    "gpu_pinning": {"cpus_per_sandbox": 20}          # optional "gpus": [0, 1, ...] (nvidia-smi indices; default all)
++
++- **--nv for pod services.** hpc-sandbox passes `gpu="nv"` only to plain instances; a pod's service is a
++  `singularity exec` of its own (`SingularityService._runtime_command`), which never gets `--nv`. `enable` swaps
++  the inner provider's service class for `GpuSingularityService`, which adds `--nv`, creates the bind targets of
++  the NVIDIA tools in the (writable) rootfs and sets NVIDIA_VISIBLE_DEVICES for Singularity from the sandbox's
++  `HF_SANDBOX_GPU_UUID` (ABCI's GPU nodes run `use nvidia-container-cli = yes`: with --containall, nvidia-container-cli
++  binds exactly the GPUs NVIDIA_VISIBLE_DEVICES names, its /dev/nvidiaN and /proc/driver/nvidia/gpus entry, and
++  none when it is unset; it needs --writable in a user namespace, which services have).
++- **One GPU per sandbox.** The host owns `slots` = its GPUs. A start takes a free GPU (its UUID goes into the
++  sandbox env); right after the container is up, `HIDE_SCRIPT` runs in it as root to check that its own
++  /dev/nvidiaN is there and to remove any other GPU it can see (the legacy, non-nvccli --nv binds them all: it unmounts
++  and deletes the other /dev/nvidiaN, which a user namespace cannot mknod back, and masks their
++  /proc/driver/nvidia/gpus entries). nvidia-smi and CUDA see exactly one device (index 0); CUDA_VISIBLE_DEVICES is
++  left unset. A sandbox whose check fails is stopped (the start fails, the client retries elsewhere).
++- **CPUs.** Each GPU gets a fixed set of `cpus_per_sandbox` logical CPUs on its own NUMA node (whole cores with
++  their hyperthread siblings). Rootless pods have no cgroups, so the host re-pins every thread in the sandbox's PID
++  namespace to that set every `PIN_EVERY_S` seconds (children inherit it; `nproc`, OpenMP, torch and loky follow
++  the affinity mask; os.cpu_count() still reports the node).
++- **/dev/shm.** `shm_mb` (provider option, harnessforge.evals.pods) sizes the service's /dev/shm (hpc-sandbox's
++  default is Docker's 64 MB, too small for PyTorch DataLoader workers).
++"""
++from __future__ import annotations
++
++import logging
++import os
++import re
++import subprocess
++from pathlib import Path
++from typing import Any
++
++logger = logging.getLogger("harnessforge.sandboxhost.gpu")
++
++PIN_EVERY_S = 5.0
++#: NVIDIA tools Singularity's --nv binds into the container (nvbin in its nvliblist.conf); a --writable rootfs
++#: needs the targets to exist
++NV_TOOLS = ("nvidia-smi", "nvidia-debugdump", "nvidia-persistenced", "nvidia-cuda-mps-control",
++            "nvidia-cuda-mps-server")
++
++HIDE_SCRIPT = r"""
++set -u
++keep_minor="$1"; keep_bus="$2"
++for d in /dev/nvidia[0-9]*; do
++  [ -e "$d" ] || continue
++  n="${d#/dev/nvidia}"
++  [ "$n" = "$keep_minor" ] && continue
++  umount "$d" 2>/dev/null; rm -f "$d" || exit 3
++done
++[ -e "/dev/nvidia$keep_minor" ] || { echo "no /dev/nvidia$keep_minor in the container" >&2; exit 4; }
++P=/proc/driver/nvidia/gpus
++if [ -d "$P/$keep_bus" ] && [ "$(ls "$P" | wc -l)" -gt 1 ]; then
++  mkdir -p /run/hf-gpu/keep && mount --bind "$P/$keep_bus" /run/hf-gpu/keep \
++    && mount -t tmpfs -o mode=555 hf-gpu "$P" && mkdir "$P/$keep_bus" && mount --bind /run/hf-gpu/keep "$P/$keep_bus" \
++    && umount /run/hf-gpu/keep || { echo "could not mask $P" >&2; exit 5; }
++fi
++ls /dev | grep '^nvidia' | tr '\n' ' '; echo; ls "$P"
++"""
++
++
++def _service_class():
++    from hpc_sandbox.singularity import SingularityService, make_mount_point
++
++    class GpuSingularityService(SingularityService):
++        """A pod service started with `singularity exec --nv`."""
++
++        def _prepare_service_rootfs(self) -> None:
++            super()._prepare_service_rootfs()
++            rootfs = self._session.rootfs
++            for tool in NV_TOOLS:
++                if not (rootfs / "usr/bin" / tool).exists():
++                    make_mount_point(rootfs, f"/usr/bin/{tool}", directory=False)
++
++        def _runtime_environment(self) -> dict[str, str]:
++            env = super()._runtime_environment()
++            env["NVIDIA_VISIBLE_DEVICES"] = self.spec.env.get("HF_SANDBOX_GPU_UUID") or "all"
++            env.setdefault("NVIDIA_DRIVER_CAPABILITIES", "compute,utility")
++            return env
++
++        def _runtime_command(self, argv: list[str]) -> list[str]:
++            cmd = super()._runtime_command(argv)
++            i = cmd.index("exec")
++            return [*cmd[:i + 1], "--nv", *cmd[i + 1:]]
++
++    return GpuSingularityService
++
++
++def enable(provider: Any) -> None:
++    """Give a (harnessforge PodSingularityProvider's) inner hpc-sandbox provider GPU pod services."""
++    inner = getattr(provider, "inner", None)
++    if inner is None or type(inner).__name__ != "SingularityProvider":
++        raise ValueError(f"GPU pod services need the singularity runtime, not {type(inner).__name__}")
++    inner.service_type = _service_class()
++
++
++# ---------------------------------------------------------------------------------------------------------- topology
++def _read(path: str | Path) -> str:
++    return Path(path).read_text().strip()
++
++
++def _cpu_list(text: str) -> list[int]:
++    out: list[int] = []
++    for part in filter(None, text.split(",")):
++        a, _, b = part.partition("-")
++        out += list(range(int(a), int(b or a) + 1))
++    return out
++
++
++def discover(cpus_per_sandbox: int = 20, gpus: list[int] | None = None) -> list[dict[str, Any]]:
++    """This node's GPUs (nvidia-smi order) with their device minor, PCI bus id, NUMA node and a CPU set each."""
++    out = subprocess.run(["nvidia-smi", "--query-gpu=index,pci.bus_id,uuid", "--format=csv,noheader"],
++                         capture_output=True, text=True, check=True, timeout=60).stdout
++    allowed = os.sched_getaffinity(0)
++    rows = []
++    for line in out.strip().splitlines():
++        idx, bus, uuid = (x.strip() for x in line.split(","))
++        if gpus is not None and int(idx) not in gpus:
++            continue
++        # nvidia-smi: 00000000:0A:00.0; /proc and /sys: 0000:0a:00.0
++        dom, rest = bus.split(":", 1)
++        pbus = f"{dom[-4:]}:{rest}".lower()
++        info = _read(f"/proc/driver/nvidia/gpus/{pbus}/information")
++        minor = int(re.search(r"Device Minor:\s*(\d+)", info).group(1))
++        try:
++            numa = int(_read(f"/sys/bus/pci/devices/{pbus}/numa_node"))
++        except (OSError, ValueError):
++            numa = -1
++        rows.append({"index": int(idx), "bus": pbus, "minor": minor, "numa": max(numa, 0), "uuid": uuid})
++    # whole cores (thread siblings together), grouped by NUMA node, in CPU order
++    cores: dict[int, list[list[int]]] = {}
++    seen: set[int] = set()
++    for cpu in sorted(allowed):
++        if cpu in seen:
++            continue
++        sib = [c for c in _cpu_list(_read(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"))
++               if c in allowed]
++        seen.update(sib)
++        node = next((int(p.name[4:]) for p in Path(f"/sys/devices/system/cpu/cpu{cpu}").glob("node[0-9]*")), 0)
++        cores.setdefault(node, []).append(sib)
++    nodes = sorted(cores)
++    for g in rows:
++        node = g["numa"] if g["numa"] in cores else nodes[0]
++        cpus: list[int] = []
++        while len(cpus) < cpus_per_sandbox:
++            pool = cores[node] or next((cores[n] for n in nodes if cores[n]), None)
++            if not pool:
++                raise RuntimeError(f"not enough CPUs for {len(rows)} GPU sandboxes x {cpus_per_sandbox}")
++            cpus += pool.pop(0)
++        g["cpus"] = sorted(cpus[:cpus_per_sandbox])
++    return rows
++
++
++# ---------------------------------------------------------------------------------------------------------- pinning
++def container_pid(sandbox: Any) -> int | None:
++    """The PID (host view) of the sandbox's container process: harnessforge PodSandbox -> hpc-sandbox PodService."""
++    inner = getattr(sandbox, "_inner", None)
++    for obj in (inner, sandbox):
++        pid = getattr(obj, "_container", None) or getattr(obj, "_instance_pid", None)
++        if pid:
++            return int(pid)
++    return None
++
++
++def pin(pid_ns_of: dict[str, tuple[int, list[int]]]) -> int:
++    """Set the CPU affinity of every thread in each sandbox's PID namespace. `pid_ns_of`: {sandbox id: (container
++    pid, cpus)}. Returns how many threads were changed."""
++    targets: dict[str, set[int]] = {}
++    for sid, (pid, cpus) in pid_ns_of.items():
++        try:
++            targets[os.readlink(f"/proc/{pid}/ns/pid")] = set(cpus)
++        except OSError:
++            continue
++    if not targets:
++        return 0
++    changed = 0
++    for entry in os.scandir("/proc"):
++        if not entry.name.isdigit():
++            continue
++        try:
++            want = targets.get(os.readlink(f"/proc/{entry.name}/ns/pid"))
++        except OSError:
++            continue
++        if want is None:
++            continue
++        try:
++            tids = os.listdir(f"/proc/{entry.name}/task")
++        except OSError:
++            continue
++        for tid in tids:
++            try:
++                if os.sched_getaffinity(int(tid)) != want:
++                    os.sched_setaffinity(int(tid), want)
++                    changed += 1
++            except OSError:
++                pass
++    return changed

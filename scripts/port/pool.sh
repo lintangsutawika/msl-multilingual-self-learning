@@ -5,6 +5,7 @@
 #   scripts/port/pool.sh status [--json]          # nodes, engines, per-engine weight_version, floor
 #   scripts/port/pool.sh versions                 # {engine: weight_version}, pool version, floor (JSON)
 #   scripts/port/pool.sh load <hf_dir> <version> [--no-drain] [--version-file <run>/weight_version]
+#   scripts/port/pool.sh load-adapter <adapter_dir> <version>   # LoRA pools ("msl": {"lora": true})
 #   scripts/port/pool.sh resync                   # swap engines lagging behind the pool's version
 #   scripts/port/pool.sh endpoint | wait | stop
 #
@@ -21,7 +22,7 @@ fi
 export PATH="/opt/pbs/bin:$PATH"   # batch jobs lack the PBS clients on PATH
 cmd="${1:-}"; shift || true
 case "$cmd" in
-  start|wait|status|versions|load|resync|endpoint|stop) ;;
+  start|wait|status|versions|load|load-adapter|resync|endpoint|stop) ;;
   *) sed -n '2,13p' "$0"; exit 2 ;;
 esac
 exec "$PY" "${REPO_ROOT}/src/pool/msl_pool.py" "$cmd" "$POOL_SPEC" "$@"

@@ -1,0 +1,51 @@
+{
+ "pool_id": "msl-pool-q36-lab3",
+ "state_root": "/groups/gai51740/aci18914wh/msl/pools",
+ "sif": "/home/aci18914wh/mho-model-harness-optimization/miles.sif",
+ "python": "python3",
+ "binds": [
+  "/groups",
+  "/groups/gai51740/aci18914wh/msl/pools/.emptyroot:/root"
+ ],
+ "router_args": {
+  "policy": "cache_aware"
+ },
+ "policy": {
+  "id": "0",
+  "path": "/groups/gai51740/aci18914wh/msl/base/hf/Qwen3.6-35B-A3B",
+  "base_model": "/groups/gai51740/aci18914wh/msl/base/hf/Qwen3.6-35B-A3B"
+ },
+ "spec": {
+  "nodes": 3,
+  "gpus_per_node": 8,
+  "tp": 1,
+  "served_name": "qwen3.6-35B-A3B",
+  "max_context": 262144,
+  "engine_args": {
+   "tool-call-parser": "qwen3_coder",
+   "enable-metrics": true
+  },
+  "launcher": {
+   "kind": "pbs",
+   "queue": "R9920261300",
+   "account": "gai51740",
+   "resource_type": "rt_HF",
+   "walltime": "48:00:00",
+   "name_prefix": "mslp"
+  }
+ },
+ "msl": {
+  "router_api_key": false,
+  "request_defaults": {
+   "temperature": 1.0,
+   "top_p": 0.95,
+   "top_k": 20,
+   "min_p": 0.0,
+   "chat_template_kwargs": {
+    "preserve_thinking": true
+   }
+  }
+ },
+ "_comment": "Qwen3.6-35B-A3B LoRA training run q36-lab3 (lab3 recipe): 3 rt_HF nodes x 8 TP1 engines = 24 engines (~160 sessions). Weight sync = merged HF export + update_weights_from_disk (docs/port/qwen36.md). Model-card thinking-mode sampling WITHOUT presence_penalty: SGLang applies the penalty to the logits before computing the returned logprobs, so penalized calls would record a behavior policy the trainer cannot reproduce.",
+ "startup_timeout": 2400
+}
