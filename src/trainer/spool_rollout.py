@@ -285,7 +285,7 @@ def _grade(trial: str) -> dict | None:
     """The verifier's grade of the trial's final submission, or None while it is not graded.
     Waits for harbor's result.json too (written just after the grade), which says whether the
     agent was stopped by its wall-clock limit (_hit_limit)."""
-    for g in TRIALS_DIR.glob(f"{trial}/*/verifier/grade.json"):
+    for g in (TRIALS_DIR / trial).glob("*/verifier/grade.json"):  # not TRIALS_DIR.glob(f"{trial}/..."): that lists all trials
         if not (g.parent.parent / "result.json").exists():
             return None
         try:
@@ -324,7 +324,7 @@ _INFRA_LOGGED: set[str] = set()
 def _infra_failed(trial: str) -> bool:
     """True if the trial's sandbox was lost (src/sandbox/hpc_sandbox_env.py writes <trial dir>/infra_failure.json, e.g.
     when its sandbox-host job died): an infrastructure failure, never scored or trained on."""
-    if any(TRIALS_DIR.glob(f"{trial}/*/infra_failure.json")) or any(TRIALS_DIR.glob(f"{trial}/infra_failure.json")):
+    if any((TRIALS_DIR / trial).glob("*/infra_failure.json")) or (TRIALS_DIR / trial / "infra_failure.json").exists():
         if trial not in _INFRA_LOGGED:
             _INFRA_LOGGED.add(trial)
             _log(f"skip {trial}: infrastructure failure (sandbox lost)")
@@ -1208,7 +1208,9 @@ def _accum_experiments(directions: dict) -> list[dict]:
         if not _wanted(trial):
             continue
         if trial not in _ACCUM_RAW:
-            res = next(iter(TRIALS_DIR.glob(f"{trial}/*/result.json")), None)
+            # (TRIALS_DIR / trial).glob, not TRIALS_DIR.glob(f"{trial}/..."): Python's glob matched the literal trial name
+            # against every entry of TRIALS_DIR (16k in accum1: ~1e9 regex matches, ~850 s per full pass)
+            res = next(iter((TRIALS_DIR / trial).glob("*/result.json")), None)
             if res is None:
                 continue  # still running
             comp = _competition(trial)
@@ -1224,7 +1226,7 @@ def _accum_experiments(directions: dict) -> list[dict]:
                 reason = "no metric direction"
             traj = grade = None
             if reason is None:
-                for tf in TRIALS_DIR.glob(f"{trial}/*/agent/trajectory.json"):
+                for tf in (TRIALS_DIR / trial).glob("*/agent/trajectory.json"):
                     try:
                         traj = json.loads(tf.read_text())
                     except Exception:
