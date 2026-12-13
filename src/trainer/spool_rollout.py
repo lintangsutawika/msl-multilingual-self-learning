@@ -1097,7 +1097,25 @@ def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float
 FRONTIER_BONUS = float(os.environ.get("SPOOL_LAB_FRONTIER_BONUS", "0") or 0)
 RECORDS_DIR = Path(os.environ.get("SPOOL_RECORDS_DIR", str(SPOOL_DIR.parent / "records")))
 INDEX_DIR = Path(os.environ.get("SPOOL_LAB_INDEX_DIR", str(SPOOL_DIR.parent / "lab_index")))
-LAB_WINDOW = int(os.environ.get("SPOOL_LAB_WINDOW", "4"))
+LAB_WINDOW = int(os.environ.get("SPOOL_LAB_WINDOW") or MAX_STALENESS or 4)  # default: +-SPOOL_MAX_STALENESS records
+# Frontier advantage (accum2): A(e) = (1 - ALPHA) * [R(e) - mean R(peers)] + ALPHA * max(0, R(e) - R_frontier(e)), where
+# R_frontier is computed from e's snapshot (the records e could see; their scores re-mapped with the current mapping):
+#   best  = the best R in the snapshot;  randk = the best of K records sampled from it (seeded by the trial name, so
+#   reproducible across restarts);  topk = the K-th best R (enter the record's top K; fewer than K -> its worst).
+# Empty snapshot, no submission, invalid or copy -> frontier term 0. ALPHA=0 is accum1 exactly.
+LAB_ALPHA = float(os.environ.get("SPOOL_LAB_ALPHA", "0") or 0)
+FRONTIER_REF = os.environ.get("SPOOL_LAB_FRONTIER_REF", "best")
+FRONTIER_K = int(os.environ.get("SPOOL_LAB_FRONTIER_K", "5"))
+# SPOOL_LAB_NORMALIZE=1 (default when ALPHA > 0): put both terms on fixed, comparable ranges so ALPHA is a real share:
+#   peer term / (R_MAX - R_MIN)  -> [-1, 1]   (R in [SPOOL_LAB_NOVAL_R, 1]);
+#   frontier term / (1 - R_frontier) -> [0, 1] (the share of the remaining headroom closed).
+LAB_NORMALIZE = os.environ.get("SPOOL_LAB_NORMALIZE", "1" if LAB_ALPHA > 0 else "0") not in ("0", "", "false")
+if not 0.0 <= LAB_ALPHA <= 1.0:
+    raise ValueError(f"SPOOL_LAB_ALPHA={LAB_ALPHA}: must be in [0, 1]")
+if FRONTIER_REF not in ("best", "randk", "topk"):
+    raise ValueError(f"SPOOL_LAB_FRONTIER_REF={FRONTIER_REF!r}: use best, randk or topk")
+if FRONTIER_K < 1:
+    raise ValueError(f"SPOOL_LAB_FRONTIER_K={FRONTIER_K}: must be >= 1")
 LAB_MIN_PEERS = int(os.environ.get("SPOOL_LAB_MIN_PEERS", "2"))
 LAB_PEER_TIMEOUT = float(os.environ.get("SPOOL_LAB_PEER_TIMEOUT", str(3 * 3600)))
 LAB_FALLBACK_N = int(os.environ.get("SPOOL_LAB_FALLBACK_N", "8"))
@@ -1229,6 +1247,47 @@ def _accum_experiments(directions: dict) -> list[dict]:
     return out
 
 
+def frontier_ref(trial: str, snap: list[float], ref: str = None, k: int = None) -> float | None:
+    """R_frontier for an experiment from its snapshot's rewards (None if the snapshot holds no scored record). Pure."""
+    ref = ref or FRONTIER_REF
+    k = k or FRONTIER_K
+    if not snap:
+        return None
+    if ref == "best":
+        return max(snap)
+    if ref == "randk":
+        import random, zlib
+        rng = random.Random(zlib.crc32(trial.encode()))
+        return max(rng.sample(sorted(snap), min(k, len(snap))))
+    if ref == "topk":
+        s = sorted(snap, reverse=True)
+        return s[min(k, len(s)) - 1]
+    raise ValueError(ref)
+
+
+def frontier_term(r: float, ref_value: float | None, scored: bool, normalize: bool = None) -> float:
+    """max(0, R(e) - R_frontier), or with normalization that gain / (1 - R_frontier) (share of the headroom closed,
+    in [0, 1]); 0 without a scored submission, an empty snapshot or no headroom. Pure."""
+    normalize = LAB_NORMALIZE if normalize is None else normalize
+    if not scored or ref_value is None:
+        return 0.0
+    gain = max(0.0, r - ref_value)
+    if not normalize:
+        return gain
+    head = 1.0 - ref_value
+    return min(1.0, gain / head) if head > 1e-9 else 0.0
+
+
+def combine_advantage(a_peer: float, f: float, alpha: float = None, normalize: bool = None) -> float:
+    """(1 - alpha) * peer + alpha * frontier; with normalization the peer term is divided by the R range so it lies
+    in [-1, 1] like the frontier term's [0, 1]. Pure."""
+    alpha = LAB_ALPHA if alpha is None else alpha
+    normalize = LAB_NORMALIZE if normalize is None else normalize
+    if normalize:
+        a_peer = a_peer / (1.0 - min(0.0, LAB_NOVAL_R))
+    return (1.0 - alpha) * a_peer + alpha * f
+
+
 def accum_advantages(exps: list[dict], now: float, R: dict) -> dict:
     """trial -> (A, case, peer trials) for every experiment trainable at time `now` (R: trial -> reward). Pure."""
     by_task: dict[str, list[dict]] = {}
@@ -1262,7 +1321,7 @@ def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict],
                 _OWN["scores"].setdefault(f"{e['task']}|{sp}", {})[e["trial"]] = x
     if exps:
         _own_save()
-    R = {}
+    R, FR = {}, {}
     for e in exps:
         low, board = directions[e["task"]] == "lower", _leaderboard(e["task"])
         r = _task_reward(e["task"], e["test"], board, low)
@@ -1270,11 +1329,16 @@ def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict],
         if FRONTIER_BONUS and e["test"] is not None and snap and r > max(snap):
             r += FRONTIER_BONUS
         R[e["trial"]] = r
+        rf = frontier_ref(e["trial"], snap)
+        FR[e["trial"]] = (rf, frontier_term(r, rf, e["test"] is not None))
     now = float(os.environ.get("SPOOL_NOW") or time.time())
     adv = accum_advantages(exps, now, R)
     by_trial = {e["trial"]: e for e in exps}
     out: list[tuple[list[dict], float]] = []
     for trial, live in adv.items():
+        if trial not in _ACCUM_FIXED:
+            a_peer, case0, peers0 = live
+            live = (combine_advantage(a_peer, FR[trial][1]), case0, peers0)
         a, case, peers = _ACCUM_FIXED.get(trial, live)
         f = SPOOL_DIR / f"{trial}.jsonl"
         if not f.is_file():
@@ -1288,7 +1352,8 @@ def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict],
         if not recs or any(r.get("capture_gap") for r in recs):
             continue
         calls = sorted(recs, key=lambda r: r.get("ts", 0))
-        _STATS[calls[0]["id"]] = {"reward": R[trial], "calls": len(calls), "partial": False, "case": case}
+        _STATS[calls[0]["id"]] = {"reward": R[trial], "calls": len(calls), "partial": False, "case": case,
+                                  "frontier": FR[trial][1]}
         n = 0
         for seg in _segments(calls):
             if seg[0]["id"] in consumed:
@@ -1309,6 +1374,8 @@ def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict],
         line = (f"accum exp {trial} task {e['task']} t={e['t']} R={R[trial]:.3f}"
                 + (f" ({e['why']})" if e["why"] else f" {e.get('split', 'test')}={e['test']}")
                 + f" case={case} peers(t)={sorted(by_trial[p]['t'] for p in peers if p in by_trial)} A={a:+.3f}"
+                + (f" frontier[{FRONTIER_REF}{'' if FRONTIER_REF == 'best' else FRONTIER_K}]="
+                   + ("none" if FR[trial][0] is None else f"{FR[trial][0]:.3f}") + f" F={FR[trial][1]:.3f} alpha={LAB_ALPHA}" + (" norm" if LAB_NORMALIZE else ""))
                 + f" segments={n}")
         mon = _accum_monitor(e, directions)
         _STATS[calls[0]["id"]].update(mon)
@@ -1609,7 +1676,11 @@ def _accum_batch_metrics(st: list, n: int) -> dict:
             "batch/accum_R_val_mean": mean("r_val"),
             "batch/accum_R_test_mean": mean("r_test"),
             "batch/accum_val_test_gap": (sum(x["r_val"] - x["r_test"] for x in both) / len(both)) if both else 0.0,
-            "batch/accum_reward_split_val": float(REWARD_SPLIT == "val")}
+            "batch/accum_reward_split_val": float(REWARD_SPLIT == "val"),
+            "batch/accum_frontier_fire_frac": sum(float((x.get("frontier") or 0) > 0) for x in st) / n,
+            "batch/accum_frontier_F_mean": sum((x.get("frontier") or 0) for x in st) / n,
+            "batch/accum_alpha": LAB_ALPHA,
+            "batch/accum_normalize": float(LAB_NORMALIZE)}
 
 
 def _select(ready: list, need: int, max_final: int) -> list | None:

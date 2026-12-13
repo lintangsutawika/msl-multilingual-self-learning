@@ -222,3 +222,89 @@ def test_overfitting_monitor(sr, capsys):
     sr._lab_accum_eligible(set(), 0)
     log = capsys.readouterr().out
     assert "monitor: val=0.5 test=0.55 R(val)=" in log and "R(test)=" in log
+
+
+# --- accum2: frontier advantage, window = max staleness -----------------------------------------------------------
+def _reload(monkeypatch, **env):
+    for k, v in env.items():
+        monkeypatch.setenv(k, str(v))
+    sys.modules.pop("src.trainer.spool_rollout", None)
+    return importlib.import_module("src.trainer.spool_rollout")
+
+
+def test_window_defaults_to_max_staleness(sr, monkeypatch):
+    monkeypatch.delenv("SPOOL_LAB_WINDOW", raising=False)
+    assert _reload(monkeypatch, SPOOL_MAX_STALENESS=6).LAB_WINDOW == 6
+    assert _reload(monkeypatch, SPOOL_MAX_STALENESS=6, SPOOL_LAB_WINDOW=3).LAB_WINDOW == 3
+
+
+def test_frontier_refs(sr):
+    snap = [0.1, 0.5, 0.3, 0.9, 0.7]
+    assert sr.frontier_ref("x", snap, "best") == 0.9
+    assert sr.frontier_ref("x", snap, "topk", 3) == 0.5           # 3rd best
+    assert sr.frontier_ref("x", snap[:2], "topk", 5) == 0.1       # fewer than K -> worst
+    r1 = sr.frontier_ref("trial-a", snap, "randk", 3)
+    assert r1 == sr.frontier_ref("trial-a", snap, "randk", 3)     # reproducible across restarts
+    assert r1 in snap and r1 >= sorted(snap)[2]                   # max of 3 of 5 >= 3rd smallest
+    assert sr.frontier_ref("x", snap, "randk", 99) == 0.9         # K >= n -> best
+    assert sr.frontier_ref("x", [], "best") is None
+
+
+def test_frontier_term_and_combination(sr):
+    assert sr.frontier_term(0.8, 0.6, True) == pytest.approx(0.2)
+    assert sr.frontier_term(0.5, 0.6, True) == 0.0                # below the bar
+    assert sr.frontier_term(0.8, None, True) == 0.0               # empty snapshot
+    assert sr.frontier_term(0.8, 0.1, False) == 0.0               # no scored submission / copy
+    assert sr.combine_advantage(0.2, 0.4, 0.0) == 0.2             # alpha 0 = accum1
+    assert sr.combine_advantage(0.2, 0.4, 0.5) == pytest.approx(0.3)
+    assert sr.combine_advantage(-0.3, 0.0, 1.0) == 0.0
+    # a copy of the best record never clears the best bar
+    assert sr.frontier_term(0.6, sr.frontier_ref("c", [0.2, 0.6, 0.6], "best"), True) == 0.0
+
+
+def test_bad_frontier_settings_refused(sr, monkeypatch):
+    for env in ({"SPOOL_LAB_ALPHA": 1.5}, {"SPOOL_LAB_FRONTIER_REF": "mean"}, {"SPOOL_LAB_FRONTIER_K": 0}):
+        with pytest.raises(ValueError):
+            _reload(monkeypatch, **env)
+        for k in env:
+            monkeypatch.delenv(k)
+
+
+def test_frontier_end_to_end(sr, monkeypatch, capsys):
+    root = sr._root
+    make_exp(root, f"{COMP}__1", 0, 0.55)
+    make_exp(root, f"{COMP}__2", 1, 0.25)
+    # __3 started from a snapshot holding one archived record with test score 0.40 and beats it
+    make_exp(root, f"{COMP}__3", 1, 0.85)
+    tf = root / "trials" / f"{COMP}__3" / "x" / "agent" / "trajectory.json"
+    tr = json.loads(tf.read_text()); tr["archive"] = [{"id": "old", "sha256": "hold", "score": 0.4, "status": "submitted"}]
+    tf.write_text(json.dumps(tr))
+    (root / "records" / COMP).mkdir(parents=True, exist_ok=True)
+    (root / "records" / COMP / "private.json").write_text(json.dumps({"old": {"test_score": 0.40, "test_valid": True}}))
+    monkeypatch.setattr(sr, "LAB_ALPHA", 0.5)
+    by = {seg[0]["trial"]: a for seg, a in sr._lab_accum_eligible(set(), 0)}
+    peer3 = q(.85) - (q(.55) + q(.25)) / 2
+    assert by[f"{COMP}__3"] == pytest.approx(0.5 * peer3 + 0.5 * (q(.85) - q(.40)))
+    peer1 = q(.55) - (q(.25) + q(.85)) / 2
+    assert by[f"{COMP}__1"] == pytest.approx(0.5 * peer1)          # empty snapshot: no frontier term
+    log = capsys.readouterr().out
+    assert "frontier[best]=" in log and "alpha=0.5" in log
+
+
+def test_normalized_terms(sr):
+    rng = 1.0 - min(0.0, sr.LAB_NOVAL_R)
+    assert sr.frontier_term(0.9, 0.8, True, normalize=True) == pytest.approx(0.5)   # closed half the headroom
+    assert sr.frontier_term(0.97, 0.95, True, normalize=True) == pytest.approx(0.4)
+    assert sr.frontier_term(1.0, 1.0, True, normalize=True) == 0.0                 # no headroom
+    assert sr.frontier_term(0.5, 0.8, True, normalize=True) == 0.0
+    assert sr.combine_advantage(rng, 0.0, 0.0, normalize=True) == pytest.approx(1.0)  # peer term max -> 1
+    assert sr.combine_advantage(0.2, 0.5, 0.5, normalize=True) == pytest.approx(0.5 * 0.2 / rng + 0.25)
+    assert sr.combine_advantage(0.2, 0.5, 0.5, normalize=False) == pytest.approx(0.35)
+
+
+def test_normalize_default_follows_alpha(sr, monkeypatch):
+    monkeypatch.delenv("SPOOL_LAB_NORMALIZE", raising=False)
+    assert _reload(monkeypatch, SPOOL_LAB_ALPHA=0).LAB_NORMALIZE is False   # accum1 unchanged
+    assert _reload(monkeypatch, SPOOL_LAB_ALPHA=0.5).LAB_NORMALIZE is True
+    assert _reload(monkeypatch, SPOOL_LAB_ALPHA=0.5, SPOOL_LAB_NORMALIZE=0).LAB_NORMALIZE is False
+    monkeypatch.delenv("SPOOL_LAB_ALPHA"); monkeypatch.delenv("SPOOL_LAB_NORMALIZE")
