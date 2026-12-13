@@ -101,12 +101,76 @@ you submit, on test rows you never see") was false in training.
   and `<run> [bestval]`; `--which final|bestval|both`. Never the max of the two.
 
 ## 6. Configuration (scripts/port/run_labsel.sh)
-NAME=labsel1, 9B, lr 2e-6, 100 steps, batch 128, 160 in flight (fleet 10 rt_HC × 16, configs/sandboxhost/
-msl-fleet-labsel1.json), pool 3 rt_HF nodes (configs/pool/msl-pool-labsel1.json), LAB_TASK_QUOTA 8, LAB_TASK_GAP 120,
+NAME=labsel1, 9B, lr 2e-6, 100 steps, batch 128, 160 in flight (mixed pools, §8: 64 in shared-GPU sandboxes on 2 rt_HF
+hosts, configs/sandboxhost/msl-fleet-labsel1-gpu.json; 96 in CPU sandboxes on 6 rt_HC × 16,
+msl-fleet-labsel1-cpu.json; `LAB_MIXED=0`: the old 10 rt_HC × 16, msl-fleet-labsel1.json), pool 3 rt_HF nodes
+(configs/pool/msl-pool-labsel1.json), LAB_TASK_QUOTA 8, LAB_TASK_GAP 120,
 LAB_VALIDATE_CAP 5, reward split val, α 0.5, topk K 5, normalised, window = max staleness 6; selector LAB_SEL_TOP_M 5,
 25 steps, 900 s, SPOOL_SEL_WEIGHT 1, SPOOL_SEL_NONOM_A −0.1. W&B `9b-labsel1-lr2e-6-valreward-cap5-win6-a0.5-topk5-sel5`.
-Smoke: scripts/port/run_labsel_smoke.sh (1 pool node, 1 fleet host, 2 tasks, quota 3, 2 steps).
+Smoke: scripts/port/run_labsel_smoke.sh (1 pool node, 1 fleet host, 2 tasks, quota 3, 2 steps); mixed pools:
+scripts/port/run_labsel_mixed_smoke.sh (1 pool node, 1 GPU host restricted to 2 GPUs × 4, 1 CPU host × 8; 2 GPU + 2 CPU
+tasks, 2 steps).
 
 ## 7. What to measure
 - sel_agree_frac (does the selector just copy the best-val pick?), sel_gain_mean over training, nomination rate.
 - Eval: selector row vs [bestval] row of litescore on the same runs (paired by task/run), plus the accum metrics.
+
+## 8. Mixed GPU/CPU sandboxes (user, 2026-12-13; `LAB_MIXED=1`, the run_labsel.sh default)
+Why: every training experiment ran in a CPU sandbox (2 CPUs, 16 GB, no GPU), while the Lite lab eval gives each run an
+H200 shared by up to 4 experiments (~35 GB GPU memory, 5 CPUs, ~55 GB each). Image/NLP tasks (pretrained CNNs and
+transformers) and large tabular tasks (RAM, GPU GBDT) could not be trained the way the eval lets them be solved.
+
+- **Task list** `LAB_GPU_TASKS` = /groups/.../msl/base/gpu_tasks_dojo.json (copy: configs/labsel/gpu_tasks_dojo.json),
+  {task: one-line reason}; 21 of the 113 training tasks, reviewed from each task's description and public data:
+  images (global-wheat-detection, the-nature-conservancy-fisheries-monitoring, facial-keypoints-detection), NLP where
+  pretrained transformers help (quora-question-pairs, nbme-score-clinical-patient-notes,
+  feedback-prize-english-language-learning, commonlitreadabilityprize, llm-classification-finetuning,
+  wsdm-cup-multilingual-chatbot-arena, kaggle-llm-science-exam, home-depot-product-search-relevance, stumbleupon,
+  word2vec-nlp-tutorial, nlp-getting-started, crowdflower-weather-twitter) and large tabular (avazu-ctr-prediction,
+  acquire-valued-shoppers-challenge, grupo-bimbo-inventory-demand, tabular-playground-series-oct-2021,
+  ashrae-energy-prediction, tabular-playground-series-nov-2021). Reviewed and kept on CPU (reasons in the file's
+  `_comment`): instant-gratification, pubg-finish-placement-prediction (74 MB train subsample), airbnb-recruiting-*,
+  facebook-recruiting-iv-* (one log aggregated to few rows), imaterialist-* (image URLs only), and smaller tabular.
+- **Routing** (dispatcher, `Pools` in src/rollout/dispatch.py): with `HPCSB_FLEET_SPEC_GPU` set, an experiment of a
+  listed task runs on the GPU fleet from the GPU variant tree `DISPATCH_TASKS_DIR_GPU`; everything else, and every
+  selector trial (selectors train nothing), runs on `HPCSB_FLEET_SPEC` from `TASKS` as before. Each trial is its own
+  `harbor run`, so the pool is just that trial's `HPCSB_FLEET_SPEC`, task dir and resource env.
+- **Per-pool caps**: `LAB_INFLIGHT_GPU` (64) / `LAB_INFLIGHT_CPU` (96), under `LAB_INFLIGHT` (160). The scheduler's
+  `pick(..., ok=)` skips the tasks of a full pool, so GPU trials never queue beyond the GPU slots (a CPU task is picked
+  instead); queued selectors wait while the CPU pool is full. Caps apply with the LabScheduler only.
+- **Per-pool sandbox**: GPU trials get `--override-cpus LAB_GPU_CPUS` (5), `--override-memory-mb LAB_GPU_MEMORY_MB`
+  (56320 = 55 GB, the memory watchdog) and `--ae LAB_CPUS=5 LAB_MEMORY_MB=56320 LAB_THREADS=LAB_GPU_THREADS` (5:
+  thread caps of BLAS/OpenMP/torch/loky); CPU trials keep LAB_CPUS 2 / LAB_MEMORY_MB 16384 (thread cap 2).
+- **GPU sharing** (harnessforge copy ~/hf-dev/train/harnessforge-labselgpu, branch labselgpu off litegpu; the Lite
+  eval's GPU host code + `gpu_pinning.sandboxes_per_gpu`): each GPU host gets `cpus_per_sandbox × sandboxes_per_gpu`
+  = 5 × 4 = 20 NUMA-local CPUs per H200 (as the eval's one sandbox per GPU), split into 4 disjoint sets of 5; each
+  (GPU, 5-CPU set) is one slot (`gpu.share_units`), so an 8-GPU host serves 32 one-experiment sandboxes. A new sandbox
+  takes a free unit on the GPU with the fewest sandboxes. The 4 sandboxes of a GPU get the same NVIDIA_VISIBLE_DEVICES
+  UUID; nvidia-container-cli binds that one device into each and the host's hide script removes any other, so each
+  sees one H200 as device 0 (CUDA default compute mode lets processes of different containers share it, as the eval's
+  4 experiments share it inside one sandbox). GPU memory is not capped: the prompt asks for ~1/4 (~35 GB).
+  Host budget per rt_HF (192 logical CPUs, ~1.9-2 TB): 160 CPUs pinned to sandboxes (32 left for the host daemon,
+  relays and pinning), 32 × 55 GB = 1760 GB of watchdog limits, /dev/shm 16 GB each (tmpfs, used on demand).
+  Rejected: one sandbox per GPU holding 4 trials (training trials are one experiment = one sandbox each);
+  CUDA_VISIBLE_DEVICES round-robin in 32 sandboxes that all see 8 GPUs (no isolation; tenants can use any GPU).
+- **Image and prompt** (scripts/port/make_gpu_tasks.py → /groups/.../data/mle-dojo-harbor-tasks-v2-nokaggle-accum-gpu/
+  tasks; hard-link copy of the accum tree, changed files written new): Dockerfile + make_lite_tasks.TORCH_STEP (the
+  Lite eval's CUDA PyTorch stack; one prepared image for all GPU tasks, built with scripts/port/build_lite_image.sh
+  TV=<tree>); the rules line "- Compute: 4 CPUs, 16 GB RAM, no GPU, 2 hours in total." becomes "- Compute: 5 CPUs, 55
+  GB RAM and one NVIDIA H200 GPU (141 GB) shared with up to 3 other experiments running at the same time on the SAME
+  GPU: keep your GPU memory to about 1/4 of it (~35 GB) and your CPU use to n_jobs=5 (num_workers<=5). PyTorch /
+  torchvision / torchaudio with CUDA are installed. 2 hours in total." (lab_prompt then rewrites CPUs / RAM / time
+  from the trial's env as for CPU tasks). Score keys, data and verifier are the same inodes, so the trainer's
+  SPOOL_TASKS_DIR / SCORE_KEYS_DIR stay the CPU tree. run_labsel.sh start refuses to launch without the tree or the
+  prepared image.
+- **Oversampling** (`LabScheduler(gpu_tasks=, gpu_frac=LAB_GPU_TASK_FRAC)`, default 0.4): when the active set is
+  refilled, a GPU-pool task is drawn (from its own reshuffled order) while fewer than round(0.4 × n_active) GPU tasks are
+  active and one is left to rotate in, else a CPU task (and vice versa when one kind runs out). Quota, gap, per-task
+  limits and revisits are unchanged. With 160 in flight / 4 per task = 40 active tasks: 16 GPU tasks × 4 = 64 = the GPU
+  slots. 21 GPU tasks of 104 runnable (~20%) get 40% of visits: each GPU task is visited ~2.7× as often as a CPU task.
+  Logged: at start (share, target) and in every status line (`pools: running gpu x/64 cpu y/96; started gpu a cpu b
+  (gpu share …); active GPU tasks 16/40 (share 0.40, target 16), visits gpu … cpu …`).
+- **Node budget** (run_labsel.sh defaults): rt_HF: 3 pool + 1 trainer + 2 GPU sandbox hosts = 6; rt_HC: 6 CPU sandbox
+  hosts + 1 rollout client = 7 (was 4 rt_HF + 11 rt_HC).
+- Tests: tests/labsel/test_mixed_pools.py (routing, caps, oversampling share, overrides, prompt text, share_units).
+

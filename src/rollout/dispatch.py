@@ -145,6 +145,48 @@ def is_selector(trial: str) -> bool:
     return bool(_re.search(rf"__\d{{10}}{SEL_MARK}\d+$", trial))
 
 
+# Mixed GPU/CPU sandboxes (docs/labsel/DESIGN.md §8). HPCSB_FLEET_SPEC_GPU names a second fleet whose sandboxes share
+# GPUs (LAB_GPU_SHARE experiments per GPU, harnessforge gpu_pinning sandboxes_per_gpu); the tasks in LAB_GPU_TASKS (JSON
+# {task: reason}, base/gpu_tasks_dojo.json) run there, from their variant tree DISPATCH_TASKS_DIR_GPU (CUDA PyTorch
+# image, shared-GPU hardware text: scripts/port/make_gpu_tasks.py), with the GPU sandbox's resources (LAB_GPU_CPUS,
+# LAB_GPU_MEMORY_MB, LAB_GPU_THREADS) instead of LAB_CPUS / LAB_MEMORY_MB. Every other task, and every selector trial,
+# runs on HPCSB_FLEET_SPEC as before. LAB_INFLIGHT_GPU / LAB_INFLIGHT_CPU cap each pool's trials in flight (0 = only
+# the overall LAB_INFLIGHT), so GPU tasks never queue beyond the GPU slots: the scheduler then picks a CPU task.
+class Pools:
+    """Which sandbox pool ("gpu" | "cpu") a trial runs in, its task dir and env overrides, and per-pool caps."""
+
+    def __init__(self, env, tasks_dir, gpu_tasks=()):
+        self.gpu_fleet = env.get("HPCSB_FLEET_SPEC_GPU") or None
+        self.gpu_tasks = set(gpu_tasks) if self.gpu_fleet else set()
+        self.tasks_dir = str(tasks_dir)
+        self.gpu_dir = env.get("DISPATCH_TASKS_DIR_GPU") or self.tasks_dir
+        self.cap = {"gpu": int(env.get("LAB_INFLIGHT_GPU") or 0), "cpu": int(env.get("LAB_INFLIGHT_CPU") or 0)}
+        cpus = env.get("LAB_GPU_CPUS") or "5"
+        self.gpu_env = {"HPCSB_FLEET_SPEC": self.gpu_fleet, "LAB_CPUS": cpus,
+                        "LAB_MEMORY_MB": env.get("LAB_GPU_MEMORY_MB") or "56320",
+                        "LAB_THREADS": env.get("LAB_GPU_THREADS") or cpus}
+
+    @staticmethod
+    def load_tasks(path) -> dict:
+        """LAB_GPU_TASKS file: {task: reason} (keys starting with "_" are comments)."""
+        d = json.loads(Path(path).read_text())
+        return {k: v for k, v in d.items() if not k.startswith("_")}
+
+    def pool(self, task: str, selector: bool = False) -> str:
+        return "gpu" if not selector and task in self.gpu_tasks else "cpu"  # selectors train nothing: CPU
+
+    def task_dir(self, task: str, selector: bool = False) -> Path:
+        return REPO / (self.gpu_dir if self.pool(task, selector) == "gpu" else self.tasks_dir) / task
+
+    def overrides(self, pool: str) -> dict:
+        return dict(self.gpu_env) if pool == "gpu" else {}
+
+    def room(self, pool: str, running_in: dict) -> bool:
+        """running_in: {pool: trials in flight}. False when the pool's own cap is reached."""
+        c = self.cap.get(pool, 0)
+        return not c or running_in.get(pool, 0) < c
+
+
 def sel_candidates(archive: Path) -> int:
     """Submitted, scored experiments in a task's record (the selector needs at least 2)."""
     n = 0
@@ -254,7 +296,11 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path, selector: bool = Fals
     # SAIL: the agent calls the public Modal relay. hpc-sandbox: the pod reaches the local forwarder as the upstream
     # "llm" (HPCSB_UPSTREAMS = llm=<unix socket>@<port>), so AGENT_URL is http://llm:<port>.
     base = f"{(ep['AGENT_URL'] if HPCSB else ep['RELAY_URL']).rstrip('/')}/sessions/{trial}/v1"
-    env = dict(os.environ)
+    pools = getattr(a, "pools", None)
+    pool = pools.pool(task, selector) if pools else "cpu"
+    ov = pools.overrides(pool) if pools else {}  # the GPU pool's fleet and sandbox resources
+    penv = {**os.environ, **ov}
+    env = dict(penv)
     if HPCSB:
         env["HPCSB_UPSTREAMS"] = ep["HPCSB_UPSTREAMS"]
         env.setdefault("HPCSB_PREPARED_DIR", f"{MSL_IMAGES}/prepared")   # scripts/hpcsb/build_prepared.py
@@ -268,7 +314,7 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path, selector: bool = Fals
         env.setdefault(k, v)
     env["SAIL_API_KEY"] = env.get("SAIL_API_KEY") or env.get("SAIL_KEY", "")
     env["PYTHONPATH"] = f"{REPO}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(REPO)  # -a src.rollout...
-    tdir = REPO / a.tasks_dir / task
+    tdir = pools.task_dir(task, selector) if pools else REPO / a.tasks_dir / task
     pub = mounted_data(tdir)
     mlist = []
     if pub:
@@ -291,15 +337,15 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path, selector: bool = Fals
     mounts = ["--mounts", json.dumps(mlist)] if mlist else []
     cmd = [
         HARBOR, "run",
-        "-p", str(REPO / a.tasks_dir / task),
+        "-p", str(tdir),
         "-a", ("src.rollout.openhands_agent:LabOpenHandsSDK" if LAB else a.agent), "-m", f"litellm_proxy/{a.model}",
-        *([x for k in LAB_AE if os.environ.get(k) for x in ("--ae", f"{k}={os.environ[k]}")] if LAB else []),
+        *([x for k in LAB_AE if penv.get(k) for x in ("--ae", f"{k}={penv[k]}")] if LAB else []),
         # One experiment per sandbox: LAB_MEMORY_MB (memory watchdog) and LAB_CPUS (reported CPU count; hpc-sandbox
         # applies no CPU limit, the runner caps thread pools to it instead).
         *(["--ae", "LAB_MODE=selector"] if selector else []),
         *(["--ae", f"LAB_LOWER_IS_BETTER={int(lab_lower(task))}",
-           "--override-memory-mb", str(int(os.environ.get("LAB_MEMORY_MB", "16384")))] if LAB else []),
-        *(["--override-cpus", os.environ["LAB_CPUS"]] if LAB and os.environ.get("LAB_CPUS") else []),
+           "--override-memory-mb", str(int(penv.get("LAB_MEMORY_MB", "16384")))] if LAB else []),
+        *(["--override-cpus", penv["LAB_CPUS"]] if LAB and penv.get("LAB_CPUS") else []),
         "-e", HPCSB_ENV if HPCSB else "sail.harbor:SailboxEnvironment",
         "-n", "1",
         "--ae", f"LLM_API_KEY={ep['RELAY_SECRET']}",
@@ -322,7 +368,7 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path, selector: bool = Fals
         "-o", str(a.jobs_dir), "-y",
     ]
     out = open(logs / f"{trial}.log", "w")
-    log(f"start {trial} (task {task}) -> {base}")
+    log(f"start {trial} (task {task}{', pool ' + pool if pools and pools.gpu_tasks else ''}) -> {base}")
     return subprocess.Popen(["timeout", str(a.trial_timeout), *cmd], cwd=REPO, env=env,
                             stdout=out, stderr=subprocess.STDOUT)
 
@@ -407,12 +453,18 @@ class LabScheduler:
     this visit; the next task of the (reshuffled each pass) task list takes its place, so every task is visited and
     revisits continue its archive."""
 
-    def __init__(self, tasks, inflight, per_task, quota, gap, rng=random):
+    def __init__(self, tasks, inflight, per_task, quota, gap, rng=random, gpu_tasks=(), gpu_frac=None):
         self.tasks, self.per_task, self.quota, self.gap, self.rng = list(tasks), per_task, quota, gap, rng
         self.n_active = max(1, min(len(self.tasks), -(-inflight // max(1, per_task))))
         self.order: list[str] = []
         self.active: dict[str, dict] = {}
         self.retired: list[tuple[str, list[str]]] = []  # (task, trial ids of its finished visit), for selectors
+        # Oversampling (mixed pools): GPU-pool tasks hold gpu_frac of the active set (LAB_GPU_TASK_FRAC) while any is
+        # left to rotate in, instead of their natural share; each kind is drawn from its own reshuffled order.
+        self.gpu_tasks = {t for t in gpu_tasks if t in set(self.tasks)} if gpu_frac is not None else set()
+        self.gpu_target = round(gpu_frac * self.n_active) if self.gpu_tasks else 0
+        self.orders: dict[bool, list[str]] = {True: [], False: []}
+        self.visits = {True: 0, False: 0}  # visits started per kind (gpu: True)
 
     def note(self, task: str, trial: str) -> None:
         """Record the trial just started for task (pick's answer) as part of its current visit."""
@@ -432,17 +484,40 @@ class LabScheduler:
                 return t
         return None
 
-    def pick(self, inflight_by_task: dict, now: float):
+    def _next_of(self, gpu: bool):
+        kind = [t for t in self.tasks if (t in self.gpu_tasks) == gpu]
+        for _ in range(2 * len(kind) + 1):
+            if not self.orders[gpu]:
+                self.orders[gpu] = self.rng.sample(kind, len(kind))
+                if not kind:
+                    return None
+            t = self.orders[gpu].pop(0)
+            if t not in self.active:
+                return t
+        return None
+
+    def share(self) -> tuple[int, int]:
+        """(GPU-pool tasks in the active set, active tasks)."""
+        return sum(t in self.gpu_tasks for t in self.active), len(self.active)
+
+    def pick(self, inflight_by_task: dict, now: float, ok=None):
+        """The task of the next experiment, or None. ok(task) -> False excludes a task for now (its pool is full)."""
         for t in [t for t, v in self.active.items() if v["started"] >= self.quota]:
             self.retired.append((t, list(self.active[t].get("trials") or [])))
             del self.active[t]
         while len(self.active) < self.n_active:
-            t = self._next_task()
+            if self.gpu_tasks:
+                want = self.share()[0] < self.gpu_target
+                t = self._next_of(want)
+                t = t if t is not None else self._next_of(not want)
+            else:
+                t = self._next_task()
             if t is None:
                 break
             self.active[t] = {"started": 0, "last": float("-inf")}
+            self.visits[t in self.gpu_tasks] += 1
         cands = [t for t, v in self.active.items()
-                 if inflight_by_task.get(t, 0) < self.per_task and now - v["last"] >= self.gap]
+                 if inflight_by_task.get(t, 0) < self.per_task and now - v["last"] >= self.gap and (ok is None or ok(t))]
         if not cands:
             return None
         t = min(cands, key=lambda x: (inflight_by_task.get(x, 0), self.active[x]["last"]))
@@ -516,17 +591,30 @@ def main() -> int:
     # comparable to their Kaggle leaderboard, so leaderboard percentiles saturate).
     _excl = {x for x in os.environ.get("DISPATCH_EXCLUDE", "").split(",") if x}
     names = [t for t in names if t not in _excl]
+    gpu_tasks = Pools.load_tasks(os.environ["LAB_GPU_TASKS"]) if os.environ.get("LAB_GPU_TASKS") else {}
+    pools = a.pools = Pools(os.environ, a.tasks_dir, gpu_tasks)
+    if pools.gpu_fleet:
+        for t in sorted(pools.gpu_tasks & set(names)):
+            if not (pools.task_dir(t) / "task.toml").is_file():
+                log(f"WARNING {t}: listed in LAB_GPU_TASKS but not in {pools.gpu_dir}; it runs on the CPU pool")
+                pools.gpu_tasks.discard(t)
+        log(f"pools: gpu fleet {pools.gpu_fleet} (tasks {pools.gpu_dir}, {pools.gpu_env['LAB_CPUS']} CPUs, "
+            f"{int(pools.gpu_env['LAB_MEMORY_MB']) // 1024} GB, {pools.gpu_env['LAB_THREADS']} threads; cap "
+            f"{pools.cap['gpu'] or '-'}) for {len(pools.gpu_tasks & set(names))} task(s); cpu fleet "
+            f"{os.environ.get('HPCSB_FLEET_SPEC')} (cap {pools.cap['cpu'] or '-'}) for the rest and all selectors")
+    elif gpu_tasks:
+        log("LAB_GPU_TASKS set but no HPCSB_FLEET_SPEC_GPU: every task runs on the CPU pool")
     for t in names:
-        if (REPO / a.tasks_dir / t / "environment" / "public").is_dir():
+        if (pools.task_dir(t) / "environment" / "public").is_dir():
             tasks.append(t)
-        elif mounted_data(REPO / a.tasks_dir / t):
+        elif mounted_data(pools.task_dir(t)):
             if not HPCSB:
                 log(f"skip {t}: mounted public data needs SANDBOX=hpcsb")
                 continue
             tasks.append(t)
         else:
             log(f"skip {t}: no baked data at {a.tasks_dir}/{t}/environment/public and no task.toml public_data")
-    if any(mounted_data(REPO / a.tasks_dir / t) for t in tasks):
+    if any(mounted_data(pools.task_dir(t)) for t in tasks):
         a.sock_dir.mkdir(parents=True, exist_ok=True)
         a.sock_dir.chmod(0o700)
     if not tasks:
@@ -557,8 +645,13 @@ def main() -> int:
     if LAB_SCHED:
         per = int(os.environ.get("LAB_PER_TASK", "4"))
         exp_s = float(os.environ.get("LAB_EXP_MAX_SECONDS", "3600"))
+        frac = float(os.environ.get("LAB_GPU_TASK_FRAC", "0.4"))
         sched = LabScheduler(tasks, a.max_concurrent, per, int(os.environ.get("LAB_TASK_QUOTA", str(2 * per))),
-                             float(os.environ.get("LAB_TASK_GAP", str(exp_s / max(1, per)))))
+                             float(os.environ.get("LAB_TASK_GAP", str(exp_s / max(1, per)))),
+                             gpu_tasks=pools.gpu_tasks, gpu_frac=frac if pools.gpu_tasks and frac > 0 else None)
+        if sched.gpu_tasks:
+            log(f"lab: GPU-pool tasks: {len(sched.gpu_tasks)} of {len(tasks)} ({len(sched.gpu_tasks) / len(tasks):.0%}); "
+                f"target {sched.gpu_target} of {sched.n_active} active tasks (LAB_GPU_TASK_FRAC {frac:g})")
         log(f"lab: {a.max_concurrent} experiments in flight, {sched.n_active} active tasks x {per}, quota "
             f"{sched.quota} per visit, {sched.gap:.0f}s between starts of a task"
             + (f"; a selector per visit (top {os.environ.get('LAB_SEL_TOP_M') or 5}, "
@@ -566,6 +659,15 @@ def main() -> int:
 
     selq = SelectorQueue()  # tasks whose visit ended -> one selector trial once the visit's experiments finished
     n_sel = [0]
+
+    pool_of: dict[str, str] = {}  # trial -> its pool
+    n_pool = {"gpu": 0, "cpu": 0}  # trials started per pool
+
+    def running_in() -> dict:
+        out = {"gpu": 0, "cpu": 0}
+        for t in running:
+            out[pool_of.get(t, "cpu")] += 1
+        return out
 
     def inflight_by_task() -> dict:
         out: dict = {}
@@ -624,6 +726,14 @@ def main() -> int:
             last_status = time.time()
             log(f"status: running {len(running)}/{a.max_concurrent}, started {n_started}, done {n_done}"
                 f"{', draining' if draining else ''}{', paused' if paused else ''}{', held' if time.time() < hold_until else ''}")
+            if pools.gpu_tasks:
+                ri = running_in()
+                g, n = sched.share() if sched is not None else (0, 0)
+                tot = n_pool["gpu"] + n_pool["cpu"]
+                log(f"pools: running gpu {ri['gpu']}/{pools.cap['gpu'] or '-'} cpu {ri['cpu']}/{pools.cap['cpu'] or '-'}; "
+                    f"started gpu {n_pool['gpu']} cpu {n_pool['cpu']} (gpu share {n_pool['gpu'] / max(1, tot):.2f})"
+                    + (f"; active GPU tasks {g}/{n} (share {g / max(1, n):.2f}, target {sched.gpu_target}), visits gpu "
+                       f"{sched.visits[True]} cpu {sched.visits[False]}" if sched is not None else ""))
         if not exhausted and len(running) < a.max_concurrent:
             up = relay_ok(ep)
             if up == paused:
@@ -642,7 +752,7 @@ def main() -> int:
                     for tk, trs in ret:
                         log(f"selector for {tk}: waiting for its visit's {len(trs)} experiment(s) to finish")
                     selq.add(ret)
-                tk = selq.ready(running) if LAB_SEL else None
+                tk = selq.ready(running) if LAB_SEL and pools.room("cpu", running_in()) else None
                 if tk is not None:  # the visit's experiments are all merged: its selector goes first
                     nc = sel_candidates(a.run_dir / "records" / tk)
                     if nc < 2:
@@ -651,7 +761,8 @@ def main() -> int:
                     n_sel[0] += 1
                     nxt, sel = (tk, f"{tk}__{datetime.now().strftime('%m%d%H%M%S')}{SEL_MARK}{n_sel[0]}"), True
                 else:
-                    tk = sched.pick(inflight_by_task(), time.time())
+                    ri = running_in()
+                    tk = sched.pick(inflight_by_task(), time.time(), ok=lambda t: pools.room(pools.pool(t), ri))
                     if tk is None:
                         break
                     n_lab[0] += 1
@@ -662,6 +773,8 @@ def main() -> int:
             if nxt is None:
                 exhausted = True
                 break
+            pool_of[nxt[1]] = pools.pool(nxt[0], sel)
+            n_pool[pool_of[nxt[1]]] += 1
             try:
                 running[nxt[1]] = launch(*nxt, ep, a, logs, selector=sel)
             except Exception as e:  # e.g. the record snapshot or the host grader failed: a failed trial, not a dead dispatcher
@@ -685,6 +798,7 @@ def main() -> int:
                 log(f"done {trial} exit={p.returncode} after {secs:.0f}s" + (" INFRA FAILURE (sandbox lost; excluded)"
                                                                             if infra else ""))
                 del running[trial]
+                pool_of.pop(trial, None)
                 if LAB_RECORD and is_selector(trial):
                     merge_selection(trial, a)
                 elif LAB_RECORD:

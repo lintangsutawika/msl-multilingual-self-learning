@@ -57,9 +57,21 @@ if [ -n "${HPCSB_FLEET_SPEC:-}" ]; then
 import json, sys
 s = json.load(open(sys.argv[1]))
 print(s.get("hosts", 0), s.get("slots_per_host", 96), (s.get("provider_options") or {}).get("max_starting", 16))' "$HPCSB_FLEET_SPEC")
+  MAX_STARTING_GIVEN="${HPCSB_MAX_STARTING:-}"
   export HPCSB_MAX_STARTING="${HPCSB_MAX_STARTING:-$(( FLEET_HOSTS * FLEET_STARTING + HPCSB_LOCAL_SLOTS ))}"
   CAPACITY=$(( FLEET_HOSTS * FLEET_SLOTS + HPCSB_LOCAL_SLOTS ))
   log "fleet ${HPCSB_FLEET_SPEC}: ${FLEET_HOSTS} hosts x ${FLEET_SLOTS} slots + ${HPCSB_LOCAL_SLOTS} local = ${CAPACITY} sandboxes; max starting ${HPCSB_MAX_STARTING}"
+  # Mixed pools (docs/labsel/DESIGN.md §8): the GPU fleet's slots and start caps count too (one start gate per node).
+  if [ -n "${HPCSB_FLEET_SPEC_GPU:-}" ]; then
+    [ -f "$HPCSB_FLEET_SPEC_GPU" ] || { log "HPCSB_FLEET_SPEC_GPU $HPCSB_FLEET_SPEC_GPU not found"; exit 1; }
+    read -r G_HOSTS G_SLOTS G_STARTING < <(python3 -c '
+import json, sys
+s = json.load(open(sys.argv[1]))
+print(s.get("hosts", 0), s.get("slots_per_host", 8), (s.get("provider_options") or {}).get("max_starting", 16))' "$HPCSB_FLEET_SPEC_GPU")
+    [ -z "$MAX_STARTING_GIVEN" ] && export HPCSB_MAX_STARTING=$(( HPCSB_MAX_STARTING + G_HOSTS * G_STARTING ))
+    CAPACITY=$(( CAPACITY + G_HOSTS * G_SLOTS ))
+    log "GPU fleet ${HPCSB_FLEET_SPEC_GPU}: ${G_HOSTS} hosts x ${G_SLOTS} slots (${LAB_INFLIGHT_GPU:-?} GPU-task trials in flight); total ${CAPACITY} sandboxes; max starting ${HPCSB_MAX_STARTING}"
+  fi
 else
   export HPCSB_MAX_STARTING="${HPCSB_MAX_STARTING:-8}"
   CAPACITY="$(nproc)"

@@ -12,11 +12,28 @@
 # window = +-SPOOL_LAB_WINDOW record indices (default: SPOOL_MAX_STALENESS) (>= SPOOL_LAB_MIN_PEERS, else after SPOOL_LAB_PEER_TIMEOUT the task's running mean);
 # accum2: A = (1-SPOOL_LAB_ALPHA)*peer/1.1 + SPOOL_LAB_ALPHA*headroom-closed vs R_frontier (SPOOL_LAB_FRONTIER_REF best|randk|topk, K);
 # every experiment is trained. Budget per experiment: 60 min, 200 calls, 600 s commands, 2 CPUs / 16 GB.
-# 3 inference nodes + 1 trainer node + 10 CPU hosts x 16 sandboxes. Full FT of Qwen3.5-9B, lr 2e-6, batch 128,
-# 100 steps, staleness 6.
+# Mixed GPU/CPU sandboxes (LAB_MIXED=1, default; docs/labsel/DESIGN.md §8): the GPU/memory-bound tasks of LAB_GPU_TASKS
+# (base/gpu_tasks_dojo.json, 21 of 113) run in shared-GPU sandboxes (4 experiments per H200, 5 CPUs / 55 GB each, CUDA
+# PyTorch image, prompt states the shared GPU) on 2 rt_HF hosts x 32 = 64 (LAB_INFLIGHT_GPU); the rest and every selector
+# in CPU sandboxes (2 CPUs / 16 GB) on 6 rt_HC hosts x 16 = 96 (LAB_INFLIGHT_CPU). GPU tasks are oversampled to
+# LAB_GPU_TASK_FRAC (0.4) of the active tasks. Nodes: 3 inference + 1 trainer + 2 GPU sandbox hosts = 6 rt_HF; 6 CPU
+# sandbox hosts + 1 client = 7 rt_HC. LAB_MIXED=0: the old single CPU fleet (10 rt_HC x 16).
+# Full FT of Qwen3.5-9B, lr 2e-6, batch 128, 100 steps, staleness 6.
 #   scripts/port/run_labsel.sh start | status | stop [--drain] [--services] | restart-trainer
 cd "$(dirname "$0")/../.." || exit 1
-export NAME=${NAME:-labsel1} POOL_SPEC=${POOL_SPEC:-$PWD/configs/pool/msl-pool-labsel1.json} HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-$PWD/configs/sandboxhost/msl-fleet-labsel1.json}
+export LAB_MIXED=${LAB_MIXED:-1}
+if [ "$LAB_MIXED" = 1 ]; then
+  export HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-$PWD/configs/sandboxhost/msl-fleet-labsel1-cpu.json}
+  export HPCSB_FLEET_SPEC_GPU=${HPCSB_FLEET_SPEC_GPU:-$PWD/configs/sandboxhost/msl-fleet-labsel1-gpu.json}
+  export LAB_GPU_TASKS=${LAB_GPU_TASKS:-/groups/gai51740/aci18914wh/msl/base/gpu_tasks_dojo.json}
+  # GPU-pool variant of TASKS (scripts/port/make_gpu_tasks.py; prepared image: scripts/port/build_lite_image.sh TV=<it>)
+  export DISPATCH_TASKS_DIR_GPU=${DISPATCH_TASKS_DIR_GPU:-/groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-gpu/tasks}
+  export LAB_GPU_TASK_FRAC=${LAB_GPU_TASK_FRAC:-0.4} LAB_GPU_CPUS=${LAB_GPU_CPUS:-5} LAB_GPU_MEMORY_MB=${LAB_GPU_MEMORY_MB:-56320} LAB_GPU_THREADS=${LAB_GPU_THREADS:-5}
+  export LAB_INFLIGHT_GPU=${LAB_INFLIGHT_GPU:-64} LAB_INFLIGHT_CPU=${LAB_INFLIGHT_CPU:-96}
+else
+  export HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-$PWD/configs/sandboxhost/msl-fleet-labsel1.json}
+fi
+export NAME=${NAME:-labsel1} POOL_SPEC=${POOL_SPEC:-$PWD/configs/pool/msl-pool-labsel1.json}
 # Task copies whose verifier also grades the experiment's submission on the test split (scripts/port/make_accum_tasks.py).
 export TASKS=${TASKS:-/groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum/tasks}
 export SATURATED=${SATURATED:-/groups/gai51740/aci18914wh/msl/base/saturated_tasks_dojo_accum.json}
@@ -43,5 +60,32 @@ export SPOOL_LAB_SELECTOR=${SPOOL_LAB_SELECTOR:-$LAB_SELECTOR} SPOOL_SEL_WEIGHT=
 if [ "$LAB_VALIDATE" = off ] && [ "$SPOOL_LAB_REWARD_SPLIT" = val ]; then
   echo "run_accum.sh: SPOOL_LAB_REWARD_SPLIT=val needs validation scores, but LAB_VALIDATE=off records none; use test" >&2; exit 2
 fi
-export WANDB_EXP_NAME=${WANDB_EXP_NAME:-9b-${NAME}-lr${LR:-2e-6}-valreward-cap5-win${SPOOL_LAB_WINDOW:-$SPOOL_MAX_STALENESS}-a${SPOOL_LAB_ALPHA}-${SPOOL_LAB_FRONTIER_REF}${SPOOL_LAB_FRONTIER_K}-sel${LAB_SEL_TOP_M}}  # one W&B run across trainer restarts
+export WANDB_EXP_NAME=${WANDB_EXP_NAME:-9b-${NAME}-lr${LR:-2e-6}-valreward-cap5-win${SPOOL_LAB_WINDOW:-$SPOOL_MAX_STALENESS}-a${SPOOL_LAB_ALPHA}-${SPOOL_LAB_FRONTIER_REF}${SPOOL_LAB_FRONTIER_K}-sel${LAB_SEL_TOP_M}$([ "$LAB_MIXED" = 1 ] && echo "-gpu${LAB_GPU_TASK_FRAC}")}  # one W&B run across trainer restarts
+if [ "$LAB_MIXED" = 1 ] && [ "${1:-}" = start ]; then
+  # The GPU pool needs its variant tree and its prepared (CUDA PyTorch) image; without the image every trial would
+  # replay the pip install of torch in its sandbox.
+  [ -f "$LAB_GPU_TASKS" ] || { echo "run_labsel.sh: LAB_GPU_TASKS $LAB_GPU_TASKS not found" >&2; exit 2; }
+  python3 - "$LAB_GPU_TASKS" "$DISPATCH_TASKS_DIR_GPU" <<'PY' || { echo "run_labsel.sh: build it: python3 scripts/port/make_gpu_tasks.py --dst $DISPATCH_TASKS_DIR_GPU (in a job), then qsub -P gai51740 -q R9920261300 -v RTYPE=rt_HC,TV=$DISPATCH_TASKS_DIR_GPU -l select=1 -l walltime=02:00:00 scripts/port/build_lite_image.sh" >&2; exit 2; }
+import json, sys
+from pathlib import Path
+want = [k for k in json.load(open(sys.argv[1])) if not k.startswith("_")]
+miss = [t for t in want if not (Path(sys.argv[2]) / t / "task.toml").is_file()]
+if miss:
+    sys.exit(f"GPU tasks missing in {sys.argv[2]}: {miss}")
+PY
+  MAIN_CHECKOUT="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
+  VPY=${MSL_VENV:-$([ -x .venv/bin/python ] && echo "$PWD/.venv" || echo "$MAIN_CHECKOUT/.venv")}/bin/python
+  "$VPY" - "$DISPATCH_TASKS_DIR_GPU" <<'PY' || { echo "run_labsel.sh: build the GPU prepared image: qsub -P gai51740 -q R9920261300 -v RTYPE=rt_HC,TV=$DISPATCH_TASKS_DIR_GPU -l select=1 -l walltime=02:00:00 scripts/port/build_lite_image.sh" >&2; exit 2; }
+import sys
+from pathlib import Path
+sys.path.insert(0, ".")
+from src.sandbox.hpc_sandbox_env import DockerfileInfo, prepared_signature
+tv = Path(sys.argv[1]); prep = Path("/groups/gai51740/aci18914wh/msl/hpc-sandbox-images/prepared")
+sigs = {prepared_signature(DockerfileInfo(d / "environment/Dockerfile").steps, DockerfileInfo(d / "environment/Dockerfile").image)[0]
+        for d in tv.iterdir() if (d / "environment/Dockerfile").is_file()}
+missing = [s for s in sigs if not (prep / f"{s}.sif").is_file()]
+print(f"GPU pool prepared image(s) {sorted(sigs)}: {'MISSING ' + str(missing) if missing else 'ok'}")
+sys.exit(1 if missing else 0)
+PY
+fi
 exec scripts/port/launch_lab.sh "$@"

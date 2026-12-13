@@ -14,6 +14,9 @@
 #
 # Required:  POOL_SPEC=<pool.json> (port/pool)   Optional: HPCSB_FLEET_SPEC=<fleet.json> (port/sandbox; unset = the
 # client node's own pods, i.e. at most ~ its 32 cores of sandboxes)
+# Optional:  HPCSB_FLEET_SPEC_GPU=<fleet.json>: a second, shared-GPU fleet (mixed pools, docs/labsel/DESIGN.md §8); it is
+# started, waited for (FLEET_MIN_HOSTS_GPU, default 1), shown and stopped with the CPU fleet. The dispatcher routes the
+# LAB_GPU_TASKS there.
 #
 # Sizing (lab mode; R = DISPATCH_MAX_CONCURRENT rounds in flight, K/M = LAB_K/LAB_M):
 #   - Sandboxes: one lab round = ONE sandbox running K (then M) experiments in parallel, each training its own models.
@@ -48,11 +51,26 @@ log() { echo "[launch_lab $(date +%H:%M:%S)] $*"; }
 # --- service controllers (other workstreams' interfaces) ----------------------------------------------------------
 # Fleet: the harnessforge sandboxhost controller named by the fleet spec ("python", "harnessforge_src").
 # TODO(port/sandbox): confirm this is the controller port/sandbox's HPCSB_FLEET_SPEC expects.
+# fleet_ctl CMD ... acts on HPCSB_FLEET_SPEC; FLEET_SPEC=<spec> fleet_ctl ... on another fleet (the GPU one).
 fleet_ctl() {
-  local py src
-  py="$(python3 -c 'import json,os,sys; print(os.path.expanduser(json.load(open(sys.argv[1]))["python"]))' "$HPCSB_FLEET_SPEC")"
-  src="$(python3 -c 'import json,os,sys; print(os.path.expanduser(json.load(open(sys.argv[1]))["harnessforge_src"]))' "$HPCSB_FLEET_SPEC")"
-  PYTHONPATH="$src" "$py" -m harnessforge.sandboxhost "$1" --spec "$HPCSB_FLEET_SPEC" "${@:2}"
+  local py src spec="${FLEET_SPEC:-$HPCSB_FLEET_SPEC}"
+  py="$(python3 -c 'import json,os,sys; print(os.path.expanduser(json.load(open(sys.argv[1]))["python"]))' "$spec")"
+  src="$(python3 -c 'import json,os,sys; print(os.path.expanduser(json.load(open(sys.argv[1]))["harnessforge_src"]))' "$spec")"
+  PYTHONPATH="$src" "$py" -m harnessforge.sandboxhost "$1" --spec "$spec" "${@:2}"
+}
+# wait_fleet <spec> <min ready hosts>: until that many hosts of the fleet are ready (FLEET_WAIT seconds at most).
+wait_fleet() {
+  local waited=0
+  until FLEET_SPEC="$1" fleet_ctl status --json 2>/dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+hosts = d.get("hosts", d) if isinstance(d, dict) else d
+ready = [h for h in (hosts.values() if isinstance(hosts, dict) else hosts) if isinstance(h, dict) and h.get("status") == "ready"]
+sys.exit(0 if len(ready) >= int(sys.argv[1]) else 1)' "$2"; do
+    [ "$waited" -ge "${FLEET_WAIT:-1800}" ] && { log "fewer than $2 hosts of fleet $1 ready after ${waited}s"; return 1; }
+    sleep 30; waited=$((waited + 30))
+  done
+  log "fleet $1: >= $2 hosts ready"
 }
 # Pool: scripts/port/pool.sh {start|status|stop|load} with POOL_SPEC in the environment.
 # (pool.sh reads POOL_SPEC from the environment; readiness is `pool.sh wait`.)
@@ -95,6 +113,10 @@ start() {
   else
     log "no HPCSB_FLEET_SPEC: sandboxes run on the client node only"
   fi
+  if [ -n "${HPCSB_FLEET_SPEC_GPU:-}" ]; then
+    log "GPU fleet: start ${HPCSB_FLEET_SPEC_GPU}"
+    FLEET_SPEC="$HPCSB_FLEET_SPEC_GPU" fleet_ctl start --no-wait
+  fi
   # A resumed run must serve the trainer's latest weights, not the base as v0 (pool.sh start --from-latest).
   local from=()
   [ -s "$S/trainer-$NAME/LATEST" ] && from=(--from-latest "$S/trainer-$NAME/LATEST")
@@ -106,17 +128,10 @@ start() {
     || { log "pool not serving after ${POOL_WAIT:-2400}s; see: POOL_SPEC=$POOL_SPEC scripts/port/pool.sh status"; exit 1; }
   log "pool serving"
   if [ -n "${HPCSB_FLEET_SPEC:-}" ]; then
-    waited=0
-    until fleet_ctl status --json 2>/dev/null | python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-hosts = d.get("hosts", d) if isinstance(d, dict) else d
-ready = [h for h in (hosts.values() if isinstance(hosts, dict) else hosts) if isinstance(h, dict) and h.get("status") == "ready"]
-sys.exit(0 if len(ready) >= int(sys.argv[1]) else 1)' "${FLEET_MIN_HOSTS:-1}"; do
-      [ "$waited" -ge "${FLEET_WAIT:-1800}" ] && { log "fewer than ${FLEET_MIN_HOSTS:-1} fleet hosts ready after ${waited}s"; exit 1; }
-      sleep 30; waited=$((waited + 30))
-    done
-    log "fleet: >= ${FLEET_MIN_HOSTS:-1} hosts ready"
+    wait_fleet "$HPCSB_FLEET_SPEC" "${FLEET_MIN_HOSTS:-1}" || exit 1
+  fi
+  if [ -n "${HPCSB_FLEET_SPEC_GPU:-}" ]; then
+    wait_fleet "$HPCSB_FLEET_SPEC_GPU" "${FLEET_MIN_HOSTS_GPU:-1}" || exit 1
   fi
   mkdir -p "${S}/${ROLLOUT_RUN}" "${S}/${TRAINER_RUN}" logs
   # 2. Trainer (unchanged scripts/trainer.sh): reads the client's spool, publishes LATEST.
@@ -129,6 +144,7 @@ sys.exit(0 if len(ready) >= int(sys.argv[1]) else 1)' "${FLEET_MIN_HOSTS:-1}"; d
     DISPATCH_TRIAL_TIMEOUT="${DISPATCH_TRIAL_TIMEOUT:-21600}" DISPATCH_ROUNDS=0 DISPATCH_MAX_CONCURRENT="${ROUNDS_IN_FLIGHT:-8}" DISPATCH_LAUNCH_BATCH="${DISPATCH_LAUNCH_BATCH:-16}" \
     CONDENSER_MAX_EVENTS=120 MAX_GEN_TOKENS=16384 TERMINAL_MAX_TIMEOUT="${TERMINAL_MAX_TIMEOUT:-600}" LATEST_FILE="${S}/${TRAINER_RUN}/LATEST" \
     POOL_SPEC="$POOL_SPEC" ${HPCSB_FLEET_SPEC:+HPCSB_FLEET_SPEC="$HPCSB_FLEET_SPEC"} ${HPCSB_LOCAL_SLOTS:+HPCSB_LOCAL_SLOTS="$HPCSB_LOCAL_SLOTS"} \
+    ${HPCSB_FLEET_SPEC_GPU:+HPCSB_FLEET_SPEC_GPU="$HPCSB_FLEET_SPEC_GPU"} \
     ${SEED:+SEED="$SEED"} \
     qsub -N "$ROLLOUT_RUN" -j oe -o logs/ -P "$PROJECT" -q "$QUEUE" -V -v RTYPE=rt_HC -l select=1 -l walltime="$WALLTIME" scripts/port/rollout_client.sh)
   log "client ${CLIENT_JOB}"
@@ -138,12 +154,13 @@ CLIENT_JOB=${CLIENT_JOB%%.*}
 TRAINER_JOB=${TRAINER_JOB%%.*}
 POOL_SPEC=${POOL_SPEC}
 HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-}
+HPCSB_FLEET_SPEC_GPU=${HPCSB_FLEET_SPEC_GPU:-}
 STARTED=$(date -Is)
 EOS
   # Auto-stop (default on, AUTO_STOP=0 to keep the services): when the trainer job ends, stop the client, the pool
   # and the fleet, so 3 GPU nodes and the CPU hosts do not idle after training (lab run 1 idled ~10 h).
   if [ "${AUTO_STOP:-1}" = 1 ]; then
-    (setsid nohup env NAME="$NAME" POOL_SPEC="$POOL_SPEC" HPCSB_FLEET_SPEC="${HPCSB_FLEET_SPEC:-}" bash "$0" _autostop        >> "${S}/${ROLLOUT_RUN}/autostop.log" 2>&1 < /dev/null &)
+    (setsid nohup env NAME="$NAME" POOL_SPEC="$POOL_SPEC" HPCSB_FLEET_SPEC="${HPCSB_FLEET_SPEC:-}" HPCSB_FLEET_SPEC_GPU="${HPCSB_FLEET_SPEC_GPU:-}" bash "$0" _autostop        >> "${S}/${ROLLOUT_RUN}/autostop.log" 2>&1 < /dev/null &)
     log "auto-stop: services stop when trainer ${TRAINER_JOB} ends (log ${S}/${ROLLOUT_RUN}/autostop.log)"
   fi
   echo "${CLIENT_JOB%%.*} ${TRAINER_JOB%%.*}"
@@ -168,6 +185,7 @@ status() {
   [ -d "$R/records" ] && echo "-- task records (accum): $(ls "$R/records" | wc -l) tasks, $(ls -d "$R"/records/*/e*/ 2>/dev/null | wc -l) records, $(du -sh "$R/records" 2>/dev/null | cut -f1)"
   echo "-- pool:"; POOL_SPEC="$POOL_SPEC" pool_ctl status 2>&1 | tail -5 || true
   if [ -n "${HPCSB_FLEET_SPEC:-}" ]; then echo "-- fleet:"; fleet_ctl status 2>&1 | tail -8 || true; fi
+  if [ -n "${HPCSB_FLEET_SPEC_GPU:-}" ]; then echo "-- GPU fleet:"; FLEET_SPEC="$HPCSB_FLEET_SPEC_GPU" fleet_ctl status 2>&1 | tail -8 || true; fi
 }
 
 stop() {
@@ -185,8 +203,9 @@ stop() {
   if [ "$services" = 1 ]; then
     pool_ctl stop || true
     [ -n "${HPCSB_FLEET_SPEC:-}" ] && { fleet_ctl stop || true; }
+    [ -n "${HPCSB_FLEET_SPEC_GPU:-}" ] && { FLEET_SPEC="$HPCSB_FLEET_SPEC_GPU" fleet_ctl stop || true; }
   else
-    log "pool${HPCSB_FLEET_SPEC:+ and fleet} left running (shared services); add --services to stop them"
+    log "pool${HPCSB_FLEET_SPEC:+ and fleet}${HPCSB_FLEET_SPEC_GPU:+ and GPU fleet} left running (shared services); add --services to stop them"
   fi
 }
 
@@ -202,7 +221,7 @@ case "${1:-}" in
              submit_trainer
              sed -i "s/^TRAINER_JOB=.*/TRAINER_JOB=${TRAINER_JOB%%.*}/" "$STATE"
              if [ "${AUTO_STOP:-1}" = 1 ]; then
-               (setsid nohup env NAME="$NAME" POOL_SPEC="$POOL_SPEC" HPCSB_FLEET_SPEC="${HPCSB_FLEET_SPEC:-}" bash "$0" _autostop >> "${S}/${ROLLOUT_RUN}/autostop.log" 2>&1 < /dev/null &)
+               (setsid nohup env NAME="$NAME" POOL_SPEC="$POOL_SPEC" HPCSB_FLEET_SPEC="${HPCSB_FLEET_SPEC:-}" HPCSB_FLEET_SPEC_GPU="${HPCSB_FLEET_SPEC_GPU:-}" bash "$0" _autostop >> "${S}/${ROLLOUT_RUN}/autostop.log" 2>&1 < /dev/null &)
                log "auto-stop re-armed for trainer ${TRAINER_JOB}"
              fi ;;
   _autostop) load_state

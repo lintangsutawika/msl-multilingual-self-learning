@@ -1,0 +1,28 @@
+{
+ "_comment": "labsel mixed-pool smoke (scripts/port/run_labsel_mixed_smoke.sh): CPU pool, 1 rt_HC host x 8.",
+ "fleet_id": "sbh-msl-labsel-mixed-smoke-cpu",
+ "state_root": "~/hf-dev/sandboxhosts/state",
+ "hosts": 1,
+ "slots_per_host": 8,
+ "lease_s": 900,
+ "python": "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python",
+ "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-dppo/src",
+ "provider_options": {
+  "image_cache": "/groups/gai51740/aci18914wh/msl/hpc-sandbox-images/cache",
+  "max_starting": 8,
+  "fakeroot": true,
+  "allow_network_none": true
+ },
+ "launcher": {
+  "kind": "pbs",
+  "queue": "R9920261300",
+  "account": "gai51740",
+  "resource_type": "rt_HC",
+  "walltime": "06:00:00",
+  "name_prefix": "mslsbh",
+  "extra_args": [
+   "-W",
+   "umask=022"
+  ]
+ }
+}
