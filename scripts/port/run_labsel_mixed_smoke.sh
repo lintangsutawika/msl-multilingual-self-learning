@@ -3,9 +3,11 @@
 # §8): 1 pool node, 1 GPU sandbox host restricted to 2 GPUs x 4 sandboxes (so GPU trials share GPUs), 1 CPU host x 8;
 # 2 GPU tasks + 2 CPU tasks, 16 experiments in flight (8 per pool), LAB_TASK_QUOTA=3, 10-min experiments and selectors,
 # batch 16, 2 training steps. rt_HF nodes: pool + GPU host + trainer = 3. AUTO_STOP=0 by default: stop with
-#   NAME=labsel-mixed-smoke1 scripts/port/run_labsel_mixed_smoke.sh stop --services
+#   NAME=lsmix-smoke1 scripts/port/run_labsel_mixed_smoke.sh stop --services
+# Keep NAME short (<= 13 chars, as labsel-smoke1): the trainer's TMPDIR is runs/trainer-$NAME/tmp-<job>, and a longer
+# one makes save_model's multiprocessing socket path exceed AF_UNIX's 108 bytes (labsel-mixed-smoke1 failed so).
 cd "$(dirname "$0")/../.." || exit 1
-export NAME=${NAME:-labsel-mixed-smoke1} POOL_SPEC=${POOL_SPEC:-$PWD/configs/pool/msl-pool-labsel-mixed-smoke.json}
+export NAME=${NAME:-lsmix-smoke1} POOL_SPEC=${POOL_SPEC:-$PWD/configs/pool/msl-pool-labsel-mixed-smoke.json}
 export LAB_MIXED=1 HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-$PWD/configs/sandboxhost/msl-fleet-labsel-mixed-smoke-cpu.json}
 export HPCSB_FLEET_SPEC_GPU=${HPCSB_FLEET_SPEC_GPU:-$PWD/configs/sandboxhost/msl-fleet-labsel-mixed-smoke-gpu.json}
 export DISPATCH_TASKS=${DISPATCH_TASKS:-nlp-getting-started,facial-keypoints-detection,playground-series-s3e12,titanic}
