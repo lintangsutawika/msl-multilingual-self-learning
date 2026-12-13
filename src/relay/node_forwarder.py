@@ -540,8 +540,68 @@ def _apply_request_defaults(req: dict) -> None:
             req[k] = v
 
 
+# Anthropic Messages API (Claude Code; src/relay/anthropic_shim.py): POST [/sessions/<trial>]/v1/messages becomes one
+# non-streaming /v1/chat/completions through handle() below (request defaults, token cap, budget notes, capture, engine
+# choice all unchanged), and the completion goes back as an Anthropic message (JSON, or the SSE events of a streamed
+# message when the client asked for a stream). /v1/messages/count_tokens is answered here (a rough estimate).
+_MESSAGES_RE = re.compile(r"^(/sessions/[^/]+)?/v1/messages(/count_tokens)?/?$")
+
+
+async def _anthropic_messages(frame: dict, client: httpx.AsyncClient, m: "re.Match") -> dict:
+    try:  # run as a script (python src/relay/node_forwarder.py): the shim is a sibling module
+        import anthropic_shim as shim
+    except ImportError:
+        from src.relay import anthropic_shim as shim
+
+    def err(status: int, message: str) -> dict:
+        return {"id": frame["id"], "status": status, "body": json.dumps(shim.anthropic_error(status, message)),
+                "content_type": "application/json"}
+
+    try:
+        body = json.loads(frame["body"] or "{}")
+    except ValueError as e:
+        return err(400, f"invalid JSON: {e}")
+    if m.group(2):
+        return {"id": frame["id"], "status": 200, "body": json.dumps({"input_tokens": shim.count_tokens(body)}),
+                "content_type": "application/json"}
+    try:
+        req = shim.anthropic_to_openai(body)
+    except Exception as e:  # noqa: BLE001 - a malformed request: tell the client, do not crash
+        return err(400, f"cannot translate request: {type(e).__name__}: {e}")
+    sub = {"id": frame["id"], "method": "POST", "path": f"{m.group(1) or ''}/v1/chat/completions", "query": "",
+           "body": json.dumps(req)}
+    r = await handle(None, None, sub, client)
+    if r["status"] != 200:
+        text = r["body"] or ""
+        if r["status"] == 400 and ("context length" in text or "maximum context" in text or "too long" in text):
+            # Claude Code compacts its history on this message
+            return err(400, f"prompt is too long: {text[:300]}")
+        return err(r["status"] if r["status"] in (400, 401, 404, 413, 429) else 500 if r["status"] < 500 else r["status"],
+                   f"upstream {r['status']}: {text[:500]}")
+    try:
+        msg = shim.openai_to_anthropic(json.loads(r["body"]), model=body.get("model"))
+    except Exception as e:  # noqa: BLE001
+        return err(500, f"cannot translate response: {type(e).__name__}: {e}")
+    if body.get("stream"):
+        return {"id": frame["id"], "status": 200, "body": shim.anthropic_sse(msg), "content_type": "text/event-stream"}
+    return {"id": frame["id"], "status": 200, "body": json.dumps(msg, ensure_ascii=False),
+            "content_type": "application/json"}
+
+
 async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncClient) -> None:
     """Proxy one relayed request to the local vLLM and return the response frame."""
+    _am = _MESSAGES_RE.match(frame.get("path") or "") if frame.get("method") == "POST" else None
+    if _am:
+        resp = await _anthropic_messages(frame, client, _am)
+        if ws is None:
+            return resp
+        payload = await asyncio.to_thread(json.dumps, resp)
+        try:
+            async with send_lock:
+                await ws.send(payload)
+        except Exception as e:
+            log(f"dropping response {frame['id']}: ws send failed ({e})")
+        return None
     try:
         path = frame["path"]
         trial = "_untagged"
@@ -700,7 +760,9 @@ async def serve_local(client: httpx.AsyncClient) -> None:
         if request.path == "/health":
             up = await _upstream_ok(client)
             return web.json_response({"ok": True, "bridge_connected": up, "upstream_ok": up, "mode": "local"})
-        if RELAY_SECRET and request.headers.get("authorization", "") != f"Bearer {RELAY_SECRET}":
+        # Bearer (OpenAI clients) or x-api-key (Anthropic clients: Claude Code's ANTHROPIC_API_KEY)
+        if RELAY_SECRET and request.headers.get("authorization", "") != f"Bearer {RELAY_SECRET}" \
+                and not hmac.compare_digest(request.headers.get("x-api-key", ""), RELAY_SECRET):
             return web.json_response({"error": {"message": "unauthorized"}}, status=401)
         seq += 1
         frame = {"id": seq, "method": request.method, "path": request.path, "query": request.query_string,

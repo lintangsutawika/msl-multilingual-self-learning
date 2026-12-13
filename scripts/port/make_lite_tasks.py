@@ -1,7 +1,8 @@
 """MLE-bench Lite task variant for MLExpert-style single-agent evals (scripts/port/eval_lite.sh).
 
     python3 scripts/port/make_lite_tasks.py [--validate off|on] [--agent-hours 12] [--max-steps 3000]
-        [--cmd-minutes 30] [--cpus 20] [--memory-gb 220] [--gpu-stack torch|none] [--dst DIR] [--force]
+        [--cmd-minutes 30] [--cpus 20] [--memory-gb 220] [--gpu-stack torch|none] [--rules default|own-work]
+        [--dst DIR] [--force]
 
 Source: the low tier (MLE-bench Lite; 20 of its 22 competitions) of the fixed lab task tree
 /groups/.../msl/data/mlebench-tasks-lab (tiers.json), which stays untouched. Each task is hard-link copied
@@ -20,6 +21,10 @@ source is modified:
     torchvision + torchaudio), so the prepared image (scripts/hpcsb/build_prepared.py --tasks-dir <dst>) has them.
     The validate binary stays in the image; the eval agent (src.rollout.openhands_agent:LiteOpenHandsSDK) removes it
     when LITE_VALIDATE=0.
+
+  * --rules own-work (variant name suffix -ownwork; scripts/port/eval_lite_cc.sh): the Rules bullet on the hidden
+    answers (--validate off: "The test labels are hidden ..."; on: "**Never read or use the hidden answers** ...")
+    becomes OWN_WORK_RULE: no outside solutions / predictions / labels, no hand-labelling.
 
 Grading is unchanged (tests/test.sh): /workspace/predictions.csv on MLE-bench's private test answers -> score,
 medal, above_median, valid_submission in verifier/grade.json.
@@ -74,6 +79,24 @@ LAB_RESOURCES = """# Resources
 - At most {steps} agent steps (tool calls) per experiment.
 """
 
+NOVAL_HIDDEN_RULE = ("- The test labels are hidden and not in this environment; do not try to obtain them. "
+                     "Use only `/workspace/public/`.\n")
+OWN_WORK_RULE = ("- Do not look up or use other people's solutions, predictions or labels for this competition (e.g. from "
+                 "the internet), and do not hand-label data; use only `/workspace/public/` (installing packages is "
+                 "fine).\n")
+
+
+def own_work_rules(text: str) -> str:
+    """Replace the hidden-answers Rules bullet (one line in --validate off, multi-line in --validate on)."""
+    if text.count(NOVAL_HIDDEN_RULE) == 1:
+        return text.replace(NOVAL_HIDDEN_RULE, OWN_WORK_RULE)
+    out, n = re.subn(r"^- \*\*Never read or use the hidden answers\*\*.*?(?=^- |^#|\Z)", OWN_WORK_RULE, text,
+                     count=1, flags=re.M | re.S)
+    if n != 1:
+        raise ValueError("instruction.md: no hidden-answers rule to replace")
+    return out
+
+
 VAL_WORKFLOW_NOTE = """
 {resources}"""
 
@@ -92,12 +115,14 @@ def render_instruction(text: str, a) -> str:
                                    torch=(", and PyTorch / torchvision / torchaudio with CUDA (they use the GPU)"
                                           if a.gpu_stack == "torch" else ""))
     if a.validate == "off":
-        return text[:i + 1] + NOVAL_WORKFLOW.format(resources=res)
+        out = text[:i + 1] + NOVAL_WORKFLOW.format(resources=res)
+        return own_work_rules(out) if a.rules == "own-work" else out
     tail = text[i + 1:]
     tail = tail.replace("`pip install --user <package>` (you run as the unprivileged user `agent`; CPU-only environment, "
                         "no GPU in the default setup)", "`pip install <package>`")
     j = tail.find("\n# Rules")
-    return text[:i + 1] + tail[:j + 1] + VAL_WORKFLOW_NOTE.format(resources=res) + tail[j:]
+    out = text[:i + 1] + tail[:j + 1] + VAL_WORKFLOW_NOTE.format(resources=res) + tail[j:]
+    return own_work_rules(out) if a.rules == "own-work" else out
 
 
 def render_toml(text: str, a, task: str) -> str:
@@ -149,6 +174,8 @@ def main() -> int:
     ap.add_argument("--storage-gb", type=int, default=500)
     ap.add_argument("--gpu-stack", choices=("torch", "none"), default="torch")
     ap.add_argument("--tier", default="low")
+    ap.add_argument("--rules", choices=("default", "own-work"), default="default",
+                    help="own-work: the hidden-answers rule becomes OWN_WORK_RULE (no outside solutions/labels)")
     ap.add_argument("--lab", action="store_true", help="lab-format variant (scripts/port/eval_lite_lab.sh): validate on; "
                     "Resources section for parallel experiments sharing the GPU; --max-steps = per experiment")
     ap.add_argument("--force", action="store_true", help="rebuild an existing variant")
@@ -158,11 +185,12 @@ def main() -> int:
     src = Path(a.src)
     name = (("lab-" if a.lab else "") + f"{'noval' if a.validate == 'off' else 'val'}-{a.agent_hours:g}h{'-torch' if a.gpu_stack == 'torch' else ''}"
             + (f"-{a.max_steps}steps" if a.max_steps != (375 if a.lab else 3000) else "") + (f"-cmd{a.cmd_minutes}m" if a.cmd_minutes != 30 else "")
-            + (f"-{a.cpus}cpu-{a.memory_gb}gb" if (a.cpus, a.memory_gb) != (20, 220) else ""))
+            + (f"-{a.cpus}cpu-{a.memory_gb}gb" if (a.cpus, a.memory_gb) != (20, 220) else "")
+            + ("-ownwork" if a.rules == "own-work" else ""))
     dst = Path(a.dst or src.parent / "mlebench-tasks-lite" / name)
     tiers = json.load(open(src / "tiers.json"))
     tasks = sorted(t for t, tier in tiers.items() if tier == a.tier)
-    params = {k: v for k, v in vars(a).items() if k not in ("force", "dst")}
+    params = {k: v for k, v in vars(a).items() if k not in ("force", "dst") and not (k == "rules" and v == "default")}
     if (dst / "variant.json").is_file() and not a.force:
         old = json.load(open(dst / "variant.json"))
         if old.get("params") == params and all((dst / t / "task.toml").is_file() for t in tasks):

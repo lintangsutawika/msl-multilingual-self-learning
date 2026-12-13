@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""A stand-in for `claude -p --output-format stream-json` (tests/cc/test_cc_runner.py).
+
+FAKE_STATE: a JSON file {"calls": [...]} that records each invocation's argv and stdin prompt. Each invocation makes
+min(FAKE_TURNS_PER_RUN, --max-turns) model calls (one tool_use each, plus a thinking block), then ends with a result
+event (subtype success, or error_max_turns when it hit --max-turns). FAKE_SLEEP: seconds per model call."""
+import json, os, sys, time, uuid
+
+argv = sys.argv[1:]
+if argv == ["--version"]:
+    print("2.1.332 (Claude Code)")
+    sys.exit(0)
+prompt = sys.stdin.read()
+state_f = os.environ["FAKE_STATE"]
+state = json.load(open(state_f)) if os.path.exists(state_f) else {"calls": []}
+state["calls"].append({"argv": argv, "prompt": prompt, "env": {k: os.environ.get(k) for k in (
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELEMETRY", "DISABLE_AUTOUPDATER", "HTTPS_PROXY",
+    "BASH_MAX_TIMEOUT_MS", "CLAUDE_CONFIG_DIR")}})
+json.dump(state, open(state_f, "w"))
+max_turns = int(argv[argv.index("--max-turns") + 1])
+sid = argv[argv.index("--resume") + 1] if "--resume" in argv else argv[argv.index("--session-id") + 1]
+n = min(int(os.environ.get("FAKE_TURNS_PER_RUN", "3")), max_turns)
+print(json.dumps({"type": "system", "subtype": "init", "session_id": sid}), flush=True)
+for i in range(n):
+    mid = "msg_" + uuid.uuid4().hex
+    print(json.dumps({"type": "assistant", "session_id": sid, "parent_tool_use_id": None,
+                      "message": {"id": mid, "content": [{"type": "thinking", "thinking": "hm"}]}}), flush=True)
+    print(json.dumps({"type": "assistant", "session_id": sid, "parent_tool_use_id": None,
+                      "message": {"id": mid, "content": [{"type": "tool_use", "id": f"t{i}", "name": "Bash",
+                                                          "input": {"command": "ls"}}]}}), flush=True)
+    print(json.dumps({"type": "user", "session_id": sid, "message": {"content": [
+        {"type": "tool_result", "tool_use_id": f"t{i}", "content": "ok"}]}}), flush=True)
+    time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
+print(json.dumps({"type": "result", "subtype": "error_max_turns" if n >= max_turns else "success",
+                  "num_turns": n, "session_id": sid}), flush=True)
