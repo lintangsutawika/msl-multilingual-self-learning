@@ -11,6 +11,11 @@ No valid submission = no medal (MLExpert). A task with no trial for run k counts
 Per run k: each column = mean over tasks (in %). Reported: mean +- SEM over the runs (SEM = sd(run means)/sqrt(R)),
 as MLExpert's "mean +- SEM over 3 runs". Denominator: the tasks in spec/tasks.txt (20; MLE-bench Lite has 22 -- two
 Kaggle competitions could not be downloaded); --of 22 also prints the 22-task view (missing tasks = no medal).
+
+labsel evals (scripts/port/eval_lite_accum.sh with LAB_SELECTOR=1): the final answer is the selector's nominee, and
+grade.json also holds "bestval" (the best-validation pick graded the same way). Such a run gets TWO rows: "<run>" (the
+selector's final answer) and "<run> [bestval]" (a trial without "bestval" counts as no valid submission in that row).
+They are separate arms, never combined (no max). --which final|bestval|both (default both) picks the rows.
 """
 import argparse, csv, glob, json, math, os, re, statistics as st
 
@@ -38,7 +43,7 @@ def num(x):
     return v if math.isfinite(v) else None
 
 
-def trial_metrics(t, tdir):
+def trial_metrics(t, tdir, which="final"):
     g = glob.glob(tdir + "*/verifier/grade.json")
     d = {}
     if g:
@@ -46,6 +51,8 @@ def trial_metrics(t, tdir):
             d = json.load(open(g[0]))
         except ValueError:
             pass
+    if which == "bestval":  # the best-validation pick of a labsel run (grade.json "bestval"; null = none)
+        d = d.get("bestval") or {}
     s = num(d.get("score"))
     valid = bool(d.get("valid_submission")) and s is not None
     medal = d.get("medal") if valid else "none"
@@ -71,7 +78,18 @@ def trial_metrics(t, tdir):
                 infra=bool(glob.glob(tdir + "*/infra_failure.json")), agent_h=secs / 3600 if secs else None)
 
 
-def load(run):
+def has_bestval(run):
+    rd = (run if run.startswith("/") else RUNS + run).rstrip("/")
+    for g in glob.glob(rd + "/trials/*__*/*/verifier/grade.json"):
+        try:
+            if "bestval" in json.load(open(g)):
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+def load(run, which="final"):
     rd = (run if run.startswith("/") else RUNS + run).rstrip("/")
     per = {}
     for td in sorted(glob.glob(rd + "/trials/*__*/")):
@@ -80,7 +98,7 @@ def load(run):
         m = re.search(r"r(\d+)(d\d+)?$", rest)
         if not m:
             continue
-        per.setdefault(t, {})[int(m.group(1))] = trial_metrics(t, td)
+        per.setdefault(t, {})[int(m.group(1))] = trial_metrics(t, td, which)
     tasks = open(rd + "/spec/tasks.txt").read().split() if os.path.isfile(rd + "/spec/tasks.txt") else sorted(per)
     nruns = 0
     if os.path.isfile(rd + "/spec/runs"):
@@ -112,17 +130,28 @@ def main():
     ap.add_argument("runs", nargs="+")
     ap.add_argument("--tasks", action="store_true", help="also print every trial")
     ap.add_argument("--of", type=int, default=0, help="also report with this many tasks in the denominator (22 = Lite)")
+    ap.add_argument("--which", choices=("final", "bestval", "both"), default="both",
+                    help="labsel runs: the selector's final answer, the best-validation pick (grade.json bestval), or "
+                         "both as separate rows (default)")
     a = ap.parse_args()
     print(f"{'run':28} {'tasks':>5} {'runs':>4} {'graded':>6}  " + "  ".join(f"{HEAD[c]:>13}" for c in COLS))
+    arms = []
     for run in a.runs:
-        rd, tasks, per, nruns = load(run)
+        hb = has_bestval(run)
+        if a.which in ("final", "both") or not hb:
+            arms.append((run, "final"))
+        if hb and a.which in ("bestval", "both"):
+            arms.append((run, "bestval"))
+    for run, which in arms:
+        rd, tasks, per, nruns = load(run, which)
+        arm = " [bestval]" if which == "bestval" else ""
         graded = sum(r["graded"] for t in per for r in per[t].values())
         views = [(len(tasks), "")] + ([(a.of, f" (/{a.of})")] if a.of and a.of != len(tasks) else [])
         for denom, tag in views:
             out, runs = summary(tasks, per, nruns, denom)
             cells = [f"{out[c][0]:6.3f}±{out[c][1]:5.3f}" if c == "rank" else f"{out[c][0]:5.1f}±{out[c][1]:4.1f}%"
                      for c in COLS]
-            print(f"{(os.path.basename(rd) + tag)[:28]:28} {len(tasks):5d} {nruns:4d} {graded:6d}  "
+            print(f"{os.path.basename(rd)[:max(8, 28 - len(arm + tag))] + arm + tag:28} {len(tasks):5d} {nruns:4d} {graded:6d}  "
                   + "  ".join(f"{x:>13}" for x in cells))
         for k, r in enumerate(runs if a.tasks else []):
             print(f"    run {k}: " + "  ".join(f"{HEAD[c]} {r[c]:.3f}" if c == "rank" else f"{HEAD[c]} {r[c]:.1f}%"

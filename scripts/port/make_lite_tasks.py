@@ -23,6 +23,13 @@ source is modified:
 
 Grading is unchanged (tests/test.sh): /workspace/predictions.csv on MLE-bench's private test answers -> score,
 medal, above_median, valid_submission in verifier/grade.json.
+
+--accum --selector (labsel evals, docs/labsel/DESIGN.md; variant name suffix "-sel"): the lab's final answer
+/workspace/predictions.csv is the selector's nominee, and the best-validation pick is written to
+/workspace/predictions_bestval.csv. tests/test.sh -> tests/test_final.sh (the original verifier, unchanged); the new
+tests/test.sh grades the best-validation pick first with the same verifier (the file swapped in as predictions.csv for
+that run, then put back), then the final answer, and adds the first grade to grade.json as "bestval" (same fields:
+score, valid_submission, medal, above_median, ...). Without predictions_bestval.csv, "bestval" is null.
 """
 import argparse, json, os, re, shutil, subprocess, sys
 from pathlib import Path
@@ -146,6 +153,44 @@ def render_toml(text: str, a, task: str) -> str:
     return text
 
 
+# labsel (--selector): grade predictions_bestval.csv too (grade.json "bestval"); the original verifier is test_final.sh.
+SEL_TEST_SH = r"""#!/usr/bin/env bash
+# labsel verifier (scripts/port/make_lite_tasks.py --accum --selector): grade the best-validation pick
+# (/workspace/predictions_bestval.csv) with the task's own verifier (tests/test_final.sh), then the final answer
+# (/workspace/predictions.csv, the selector's nominee); the first grade goes into grade.json as "bestval".
+set -uo pipefail
+export PATH=/usr/local/bin:$PATH  # the image's Python, as test_final.sh
+OUT=/logs/verifier
+mkdir -p "$OUT"
+SAVE=$(mktemp -d)
+SAME=0  # the selector nominated the best-validation pick (or none): grade once, copy the grade
+[ -f /workspace/predictions_bestval.csv ] && [ -f /workspace/predictions.csv ] && \
+  cmp -s /workspace/predictions_bestval.csv /workspace/predictions.csv && SAME=1
+if [ -f /workspace/predictions_bestval.csv ] && [ "$SAME" = 0 ]; then
+  [ -f /workspace/predictions.csv ] && mv /workspace/predictions.csv "$SAVE/final.csv"
+  cp /workspace/predictions_bestval.csv /workspace/predictions.csv
+  bash /tests/test_final.sh > "$SAVE/bestval.log" 2>&1 || true
+  [ -f "$OUT/grade.json" ] && cp "$OUT/grade.json" "$SAVE/bestval_grade.json"
+  [ -f "$OUT/predictions.csv.gz" ] && mv "$OUT/predictions.csv.gz" "$OUT/predictions_bestval.csv.gz"
+  rm -f /workspace/predictions.csv "$OUT/grade.json" "$OUT/reward.txt" "$OUT/status.txt"
+  [ -f "$SAVE/final.csv" ] && mv "$SAVE/final.csv" /workspace/predictions.csv
+fi
+bash /tests/test_final.sh
+rc=$?
+[ "$SAME" = 1 ] && [ -f "$OUT/grade.json" ] && cp "$OUT/grade.json" "$SAVE/bestval_grade.json"
+python3 - "$OUT/grade.json" "$SAVE/bestval_grade.json" <<'PY'
+import json, os, sys
+g = json.load(open(sys.argv[1])) if os.path.isfile(sys.argv[1]) else {}
+b = json.load(open(sys.argv[2])) if os.path.isfile(sys.argv[2]) else None
+g["bestval"] = b
+json.dump(g, open(sys.argv[1], "w"), indent=1)
+print("bestval: score=%s medal=%s" % ((b or {}).get("score"), (b or {}).get("medal")))
+PY
+rm -rf "$SAVE"
+exit $rc
+"""
+
+
 def put(path: Path, text: str) -> None:
     path.unlink(missing_ok=True)  # a hard link to the source: never write through it
     path.write_text(text)
@@ -169,20 +214,25 @@ def main() -> int:
     ap.add_argument("--accum", action="store_true", help="accum-format lab variant (scripts/port/eval_lite_accum.sh): "
                     "like --lab, with a Resources section for --parallel concurrent experiments of a continuous lab")
     ap.add_argument("--parallel", type=int, default=4)
+    ap.add_argument("--selector", action="store_true", help="labsel (with --accum): also grade "
+                    "/workspace/predictions_bestval.csv into grade.json \"bestval\" (variant suffix -sel)")
     ap.add_argument("--force", action="store_true", help="rebuild an existing variant")
     a = ap.parse_args()
     if a.accum:
         a.lab = True
     if a.lab:
         a.validate = "on"
+    if a.selector and not a.accum:
+        sys.exit("--selector needs --accum")
     src = Path(a.src)
     name = (("accum-" if a.accum else "lab-" if a.lab else "") + f"{'noval' if a.validate == 'off' else 'val'}-{a.agent_hours:g}h{'-torch' if a.gpu_stack == 'torch' else ''}"
             + (f"-{a.max_steps}steps" if a.max_steps != (375 if a.lab else 3000) else "") + (f"-cmd{a.cmd_minutes}m" if a.cmd_minutes != 30 else "")
-            + (f"-{a.cpus}cpu-{a.memory_gb}gb" if (a.cpus, a.memory_gb) != (20, 220) else ""))
+            + (f"-{a.cpus}cpu-{a.memory_gb}gb" if (a.cpus, a.memory_gb) != (20, 220) else "")
+            + ("-sel" if a.selector else ""))
     dst = Path(a.dst or src.parent / "mlebench-tasks-lite" / name)
     tiers = json.load(open(src / "tiers.json"))
     tasks = sorted(t for t, tier in tiers.items() if tier == a.tier)
-    params = {k: v for k, v in vars(a).items() if k not in ("force", "dst")}
+    params = {k: v for k, v in vars(a).items() if k not in ("force", "dst") and not (k == "selector" and not v)}
     if (dst / "variant.json").is_file() and not a.force:
         old = json.load(open(dst / "variant.json"))
         if old.get("params") == params and all((dst / t / "task.toml").is_file() for t in tasks):
@@ -201,6 +251,14 @@ def main() -> int:
         put(d / "instruction.md", render_instruction((s / "instruction.md").read_text(), a))
         if a.validate == "off" and (d / "tests" / "private_val").exists():
             shutil.rmtree(d / "tests" / "private_val")
+        if a.selector:
+            ts = d / "tests" / "test.sh"
+            if 'SUBMISSION="/workspace/predictions.csv"' not in ts.read_text():
+                raise ValueError(f"{t}/tests/test.sh does not grade /workspace/predictions.csv")
+            (d / "tests" / "test_final.sh").unlink(missing_ok=True)
+            os.link(ts, d / "tests" / "test_final.sh")  # the original verifier, unchanged (same inode as the source)
+            put(ts, SEL_TEST_SH)
+            ts.chmod(0o755)
         if a.gpu_stack == "torch":
             df = (s / "environment" / "Dockerfile").read_text()
             anchor = "\nWORKDIR /workspace\n"

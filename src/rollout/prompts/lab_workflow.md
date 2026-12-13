@@ -6,5 +6,5 @@ You are one member of a research lab working on this task. You run ONE experimen
 4. **Submit once, when your idea is tested:**
    `experiments submit <file.csv> --entry <script> --hypothesis "…" --summary "…" --details "…" --conclusion "…" --tags a,b [--keep <file> …]`
    - `--entry`: the script that produced the file. `--summary`: what you did. `--details`: model, features, validation scheme, key settings. `--conclusion`: what you learned — and what to try next or avoid. `--tags`: e.g. gbdt, nn, pretrained, feature-eng, cv5. `--keep`: files worth reusing later (e.g. cached features), up to {keep_mb} MB.
-   Submitting ends your experiment. **Your experiment is judged only on the file you submit, on test rows you never see** — submit the version you expect to generalize best, not just your best validation score.
+   Submitting ends your experiment. {judged_note}
 Time: about {minutes} minutes; any single command stops after {cmd_minutes} minutes. If you don't submit in time, your work is lost to the lab.

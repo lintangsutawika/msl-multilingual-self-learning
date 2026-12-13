@@ -57,6 +57,16 @@ def _sections(instruction: str) -> dict[str, str]:
     return out
 
 
+# What an experiment is judged on (lab_workflow.md {judged_note}). Training (SPOOL_LAB_REWARD_SPLIT=val): the reward is
+# the validation score of the submitted file. Eval (LAB_CONTINUOUS=1): the lab's final answer is one of the submitted
+# files (the selector's nominee, or the best by validation score), graded on held-out test rows.
+JUDGED_NOTE = {
+    "train": "**Your experiment is judged on the validation score of the file you submit** (the score `validate` reports).",
+    "eval": "**The lab's final answer is chosen from the submitted experiments and graded on held-out test rows no one "
+            "sees** — submit the version you expect to generalize best.",
+}
+
+
 def lab_prompt(instruction: str, d: Path, seconds: float | None = None) -> str:
     """One experiment's prompt: lab_template.md filled from the task's instruction sections and lab_workflow.md.
     Identical for every experiment (only the record's contents differ), except the time when `seconds` is given."""
@@ -71,6 +81,7 @@ def lab_prompt(instruction: str, d: Path, seconds: float | None = None) -> str:
                 .replace("{direction}", direction)
                 .replace("{min_chars}", os.environ.get("LAB_MIN_FIELD_CHARS", "20"))
                 .replace("{keep_mb}", os.environ.get("LAB_KEEP_MAX_MB", "200"))
+                .replace("{judged_note}", JUDGED_NOTE["eval" if os.environ.get("LAB_CONTINUOUS") == "1" else "train"])
                 .replace("{validate_cap_note}", (f" You can validate at most {int(os.environ['LAB_VALIDATE_CAP'])} times — "
                                                  "choose what to check." if int(os.environ.get("LAB_VALIDATE_CAP") or 0) > 0 else ""))
                 .replace("{cmd_minutes}", str(max(1, round(float(os.environ.get("TERMINAL_MAX_TIMEOUT") or 1800) / 60)))).strip())
@@ -123,7 +134,7 @@ def _thread_env() -> dict:
                            "RAYON_NUM_THREADS", "TORCH_NUM_THREADS")}
 
 
-def make_agent(model, api_key, base_url, exp=None):
+def make_agent(model, api_key, base_url, exp=None, sel_dir=None):
     kw = {"model": model, "api_key": api_key, "base_url": base_url, "timeout": float(os.environ.get("LLM_TIMEOUT", "60"))}
     if os.environ.get("LLM_TEMPERATURE"):
         kw["temperature"] = float(os.environ["LLM_TEMPERATURE"])
@@ -134,6 +145,9 @@ def make_agent(model, api_key, base_url, exp=None):
     # same sandbox do not share scratch files (/tmp, ~/.cache). HOME stays shared: packages may live under it.
     env = {"LAB_EXP": exp, "LAB_STAGE": f"/workspace/{exp}/.records", "TMPDIR": f"/workspace/{exp}/.tmp", "XDG_CACHE_HOME": f"/workspace/{exp}/.cache",
            "MPLCONFIGDIR": f"/workspace/{exp}/.cache/matplotlib", **_thread_env()} if exp else None
+    if sel_dir:  # the selector: `experiments candidates / nominate` (LAB_SEL_DIR), no experiment of its own
+        env = {"LAB_SEL_DIR": str(sel_dir), "TMPDIR": f"{sel_dir}/.tmp", "XDG_CACHE_HOME": f"{sel_dir}/.cache",
+               "MPLCONFIGDIR": f"{sel_dir}/.cache/matplotlib", **_thread_env()}
     term = Tool(name=TerminalTool.name, params={"env": env}) if env else Tool(name=TerminalTool.name)
     agent_kwargs = {"llm": llm, "tools": [term, Tool(name=FileEditorTool.name),
                                           Tool(name=TaskTrackerTool.name)],
@@ -308,21 +322,146 @@ def _read_records(root: Path) -> list[dict]:
     return out
 
 
-def choose_final(store: list[dict]) -> dict | None:
-    """The trial's final answer (/workspace/predictions.csv, graded by the task's own verifier like any MLE-bench run):
-    the experiment's submitted file (MLE-bench lab evals: the best submitted record by validation score)."""
+def _final_cands(store: list[dict]) -> list[dict]:
     lower = os.environ.get("LAB_LOWER_IS_BETTER") == "1"
     key = lambda r: r.get("score") if r.get("score") is not None else r.get("self_score")
-    cands = sorted((r for r in store if r.get("status") == "submitted" and key(r) is not None),
-                   key=key, reverse=not lower)
-    for r in cands:
-        f = LAB_DIR / "store" / r["id"] / str(r.get("submission"))
-        if f.is_file():
-            shutil.copy(f, "/workspace/predictions.csv")
-            print(f"[lab] final submission: {r['id']} (score {key(r)})", flush=True)
-            return {"id": r["id"], "tag": r.get("tag"), "score": key(r)}
-    print("[lab] final submission: none (no submitted record)", flush=True)
-    return None
+    subs = sorted((r for r in store if r.get("status") == "submitted" and key(r) is not None), key=lambda r: r.get("seq") or 0)
+    return sorted(subs, key=key, reverse=not lower)
+
+
+def choose_final(store: list[dict], nominee: str | None = None, dest: str = "/workspace/predictions.csv",
+                 bestval_dest: str | None = None, bestval_id: str | None = None) -> dict | None:
+    """The trial's final answer (dest, /workspace/predictions.csv, graded by the task's own verifier like any MLE-bench
+    run): the selector's nominee if given (LAB_SELECTOR=1), else the best submitted record by validation score.
+    bestval_dest (/workspace/predictions_bestval.csv): also write the best-validation pick there (graded as "bestval")."""
+    key = lambda r: r.get("score") if r.get("score") is not None else r.get("self_score")
+    cands = _final_cands(store)
+    files = [(r, LAB_DIR / "store" / r["id"] / str(r.get("submission"))) for r in cands]
+    files = [(r, f) for r, f in files if f.is_file()]
+    if not files:
+        print("[lab] final submission: none (no submitted record)", flush=True)
+        return None
+    best, bf = next(((r, f) for r, f in files if r["id"] == bestval_id), files[0])  # the selector's best-val pick
+    if bestval_dest:
+        shutil.copy(bf, bestval_dest)
+        print(f"[lab] best-validation pick: {best['id']} (score {key(best)}) -> {bestval_dest}", flush=True)
+    pick, pf, how = best, bf, "best validation score"
+    if nominee is not None:
+        hit = [(r, f) for r, f in files if r["id"] == nominee]
+        if hit:
+            (pick, pf), how = hit[0], "selector's nominee"
+        else:
+            how = f"best validation score (nominee {nominee} has no submission file)"
+    shutil.copy(pf, dest)
+    print(f"[lab] final submission: {pick['id']} (score {key(pick)}; {how})", flush=True)
+    return {"id": pick["id"], "tag": pick.get("tag"), "score": key(pick), "how": how,
+            "bestval": {"id": best["id"], "tag": best.get("tag"), "score": key(best)}}
+
+
+# --- the selector (docs/labsel/DESIGN.md) ---------------------------------------------------------------------------
+# A short separate episode that reads the task's record and nominates ONE of the top LAB_SEL_TOP_M submitted
+# experiments by validation score (`experiments candidates` / `experiments nominate ID --reason`) as the lab's final
+# answer, judged on held-out test rows. Training: one selector trial per task visit (LAB_MODE=selector, dispatched by
+# src/rollout/dispatch.py when the task leaves the active set); its reward is computed by the trainer
+# (SPOOL_LAB_SELECTOR=1). Eval (LAB_CONTINUOUS=1, LAB_SELECTOR=1): one selector at the end of the run, over the run's own
+# record, with LAB_SEL_MAX_SECONDS / LAB_SEL_MAX_ITER reserved from the run's budgets.
+def sel_limits() -> tuple[int, float]:
+    return int(os.environ.get("LAB_SEL_MAX_ITER") or 25), float(os.environ.get("LAB_SEL_MAX_SECONDS") or 900)
+
+
+def selector_prompt(instruction: str, n: int, seconds: float | None = None, steps: int | None = None) -> str:
+    """The selector's prompt: lab_selector.md filled with the task's own sections (not its Workflow / Rules)."""
+    pd = _prompt_dir()
+    it, secs = sel_limits()
+    if not re.search(r"(?m)^# Workflow\b", instruction):
+        instruction = re.sub(r"(?m)^## (Workflow|Rules)\b", r"# \1", instruction)
+    sec = _sections(instruction)
+    for k in ("rules", "workflow", "resources", "resources and limits"):
+        sec.pop(k, None)
+    task, md = sec.pop("task", ""), sec.pop("metric direction", "")
+    slots = {"{task}": task, "{metric_direction}": md, "{other}": "\n\n".join(sec.values()), "{n}": str(n),
+             "{top_m}": os.environ.get("LAB_SEL_TOP_M") or "5",
+             "{direction}": "lower" if os.environ.get("LAB_LOWER_IS_BETTER") == "1" else "higher",
+             "{minutes}": str(max(1, round(float(seconds if seconds is not None else secs) / 60))),
+             "{steps}": str(steps if steps is not None else it)}
+    text = (pd / "lab_selector.md").read_text()
+    for k, v in slots.items():
+        text = text.replace(k, v)
+    return re.sub(r"\n{3,}", "\n\n", text).strip() + "\n"
+
+
+def run_selector(instruction, model, api_key, base_url, logs_dir, max_iter=None, max_seconds=None, d=None) -> dict:
+    """One selector conversation over the record (archive + store). Returns the selection: candidates (id, score, seq;
+    best first), best_val, nominee (None if it did not nominate), reason, calls, seconds, ended_by; skipped (and no
+    conversation) with fewer than 2 candidates. Also written to <logs>/selection.json."""
+    cli = _cli()
+    cands = cli.candidates()
+    sel = {"selector": True, "candidates": [{"id": r["id"], "score": cli.shown(r), "seq": r.get("seq")} for r in cands],
+           "best_val": cands[0]["id"] if cands else None, "nominee": None, "reason": None, "calls": 0, "seconds": 0,
+           "ended_by": None, "skipped": None, "status": "ok"}
+    logs_dir = Path(logs_dir)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    it0, secs0 = sel_limits()
+    max_iter, max_seconds = int(max_iter or it0), float(max_seconds or secs0)
+    if len(cands) < 2:
+        sel["skipped"] = f"{len(cands)} candidate(s): nothing to choose"
+        print(f"[lab] selector skipped: {sel['skipped']}", flush=True)
+    else:
+        d = Path(d or f"/workspace/sel_{_code()}")
+        for sub in (".tmp", ".cache/matplotlib"):
+            (d / sub).mkdir(parents=True, exist_ok=True)
+        log = logs_dir / "selector"
+        log.mkdir(parents=True, exist_ok=True)
+        t0 = time.time()
+        print(f"[lab] selector: {len(cands)} candidates {[c['id'] for c in sel['candidates']]}; {max_iter} steps, "
+              f"{max_seconds / 60:.0f} min", flush=True)
+        try:
+            conv = Conversation(agent=make_agent(model, api_key, base_url, sel_dir=d), workspace=str(d),
+                                max_iteration_per_run=max_iter)
+            why = {}
+
+            def stop(reason):
+                why.setdefault("r", reason)
+                conv.pause()
+            timer = threading.Timer(max_seconds, stop, args=("time",))
+            timer.daemon = True
+            timer.start()
+            done = threading.Event()
+
+            def watch():  # the nomination ends the selection
+                while not done.wait(2.0):
+                    if (d / ".nominated").exists():
+                        stop("nominate")
+                        return
+            threading.Thread(target=watch, daemon=True).start()
+            conv.send_message(selector_prompt(instruction, len(cands), max_seconds, max_iter))
+            conv.run()
+            done.set()
+            timer.cancel()
+            sel["ended_by"] = why.get("r", "agent")
+            sel["calls"] = _count_calls(conv)
+            with open(log / "events.jsonl", "w") as fh:
+                for ev in conv.state.events:
+                    try:
+                        fh.write(json.dumps({"type": type(ev).__name__, "text": str(ev)[:20000]}) + "\n")
+                    except Exception:
+                        pass
+        except Exception as e:
+            sel["status"] = f"error: {type(e).__name__}: {e}"[:500]
+        sel["seconds"] = round(time.time() - t0)
+        try:
+            nom = json.loads((d / ".nominated").read_text())
+        except Exception:
+            nom = None
+        if nom and nom.get("id") in {c["id"] for c in sel["candidates"]}:
+            sel["nominee"], sel["reason"], sel["ended_by"] = nom["id"], nom.get("reason"), "nominate"
+        print(f"[lab] selector done in {sel['seconds']}s ({sel['status']}; nominee {sel['nominee']}, best-val "
+              f"{sel['best_val']}, ended by {sel['ended_by']})", flush=True)
+    try:
+        (logs_dir / "selection.json").write_text(json.dumps(sel, indent=1))
+    except OSError as e:
+        print(f"[lab] cannot write selection.json: {e}", flush=True)
+    return sel
 
 
 EXP_TAG = "exp"  # the experiment's name in logs/submissions (one experiment per trial)
@@ -341,9 +480,12 @@ def plan_next(now: float, t_end: float, running: int, used_steps: int, reserved_
 
 
 def continuous_cfg() -> dict:
+    """The continuous run's budgets for experiments. LAB_SELECTOR=1: the final selector's LAB_SEL_MAX_SECONDS and
+    LAB_SEL_MAX_ITER are reserved from LAB_TOTAL_SECONDS / LAB_TOTAL_STEPS (the run's totals stay as configured)."""
     env = os.environ.get
-    return {"parallel": int(env("LAB_PARALLEL") or 4), "total_seconds": float(env("LAB_TOTAL_SECONDS") or 41400),
-            "total_steps": int(env("LAB_TOTAL_STEPS") or 3000), "exp_seconds": float(env("LAB_EXP_MAX_SECONDS") or 3600),
+    sel_it, sel_s = sel_limits() if env("LAB_SELECTOR") == "1" else (0, 0.0)
+    return {"parallel": int(env("LAB_PARALLEL") or 4), "total_seconds": float(env("LAB_TOTAL_SECONDS") or 41400) - sel_s,
+            "total_steps": int(env("LAB_TOTAL_STEPS") or 3000) - sel_it, "exp_seconds": float(env("LAB_EXP_MAX_SECONDS") or 3600),
             "exp_iter": int(env("LAB_EXP_MAX_ITER") or 200), "min_start_seconds": float(env("LAB_MIN_START_SECONDS") or 900),
             "min_start_steps": int(env("LAB_MIN_START_STEPS") or 20), "stagger": float(env("LAB_START_STAGGER") or 0)}
 
@@ -413,10 +555,20 @@ def main():
         "min_field_chars": int(env("LAB_MIN_FIELD_CHARS") or 20), "validate_cap": int(env("LAB_VALIDATE_CAP") or 0),
         "keep_max_mb": float(env("LAB_KEEP_MAX_MB") or 200), "code_max_mb": float(env("LAB_CODE_MAX_MB") or 10),
         "code_file_max_mb": float(env("LAB_CODE_FILE_MAX_MB") or 2),
-        "submission_max_mb": float(env("LAB_SUBMISSION_MAX_MB") or 500)}))
+        "submission_max_mb": float(env("LAB_SUBMISSION_MAX_MB") or 500), "sel_top_m": int(env("LAB_SEL_TOP_M") or 5),
+        "continuous": env("LAB_CONTINUOUS") == "1"}))
     archive = _read_records(LAB_DIR / "archive")  # the task's finished experiments (snapshot taken at trial start)
     results: dict = {}
     continuous = env("LAB_CONTINUOUS") == "1"
+    selection = None
+    if env("LAB_MODE") == "selector":  # training: a selector trial over the task's record (no experiment)
+        print(f"[lab] trial {trial}: selector; the record holds {len(archive)} finished experiment(s)", flush=True)
+        selection = run_selector(a.instruction, model, api_key, base_url, logs_dir)
+        Path(a.trajectory_path).write_text(json.dumps({
+            "lab": True, "accum": True, "selector": True, "trial": trial, "selection": selection, "store": [],
+            "archive": [{k: r.get(k) for k in ("id", "seq", "status", "score", "signed", "sha256")} for r in archive]},
+            indent=1))
+        return
     if continuous:
         print(f"[lab] trial {trial}: continuous lab {continuous_cfg()}; the record holds {len(archive)} finished "
               f"experiment(s)", flush=True)
@@ -429,12 +581,19 @@ def main():
         run_experiment(EXP_TAG, d, lab_prompt(a.instruction, d), model, api_key, base_url, trial, logs_dir, results)
         publish(d, EXP_TAG, trial, logs_dir)  # safety net: anything still staged
     store = _read_records(LAB_DIR / "store")
-    final = choose_final(store) if env("LAB_FINAL", "best") == "best" else None
+    final = None
+    if env("LAB_FINAL", "best") == "best":
+        if continuous and env("LAB_SELECTOR") == "1":  # eval: the selector nominates the final answer
+            selection = run_selector(a.instruction, model, api_key, base_url, logs_dir)
+            final = choose_final(store, nominee=selection.get("nominee"), bestval_id=selection.get("best_val"),
+                                 bestval_dest=str(Path("/workspace/predictions.csv").with_name("predictions_bestval.csv")))
+        else:
+            final = choose_final(store)
     keep = ("id", "seq", "status", "score", "signed", "sha256")
     Path(a.trajectory_path).write_text(json.dumps({
         "lab": True, "accum": True, "async": not continuous, "continuous": continuous, "trial": trial,
         "experiments": results, "store": store,
-        "archive": [{k: r.get(k) for k in keep} for r in archive], "final": final}, indent=1))
+        "archive": [{k: r.get(k) for k in keep} for r in archive], "final": final, "selection": selection}, indent=1))
     print(f"[lab] done: {len(store)} record(s) ({sum(r.get('status') == 'submitted' for r in store)} submitted)",
           flush=True)
 

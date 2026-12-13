@@ -126,9 +126,36 @@ LAB_AE = ("LAB_EXP_MAX_ITER", "LAB_CPUS", "LAB_MEMORY_MB", "LAB_VALIDATE", "LAB_
           "LAB_VALIDATE_CAP", "LAB_KEEP_MAX_MB", "LAB_CODE_MAX_MB", "LAB_CODE_FILE_MAX_MB", "LAB_SUBMISSION_MAX_MB",
           "LAB_FINAL", "LAB_WORKFLOW", "LAB_CONTINUOUS", "LAB_PARALLEL", "LAB_TOTAL_SECONDS", "LAB_TOTAL_STEPS",
           "LAB_MIN_START_SECONDS", "LAB_MIN_START_STEPS", "LAB_THREADS", "LAB_START_STAGGER",
-          "LAB_NUDGES", "LAB_NUDGE_MIN_SECONDS", "LAB_NUDGE_MIN_STEPS")
+          "LAB_NUDGES", "LAB_NUDGE_MIN_SECONDS", "LAB_NUDGE_MIN_STEPS",
+          "LAB_SELECTOR", "LAB_SEL_MAX_ITER", "LAB_SEL_MAX_SECONDS", "LAB_SEL_TOP_M")
 # DISPATCH_LAB_SCHED=0: plain task x rounds order (evals: one trial per task run) instead of the LabScheduler.
 LAB_SCHED = LAB and os.environ.get("DISPATCH_LAB_SCHED", "1") == "1"
+# LAB_SELECTOR=1 with the record and the scheduler (training, docs/labsel/DESIGN.md): when a task leaves the active set
+# after its quota of experiments in a visit, and once that visit's experiments have all finished (so the record holds
+# them), ONE selector trial runs on a snapshot of the task's record (LAB_MODE=selector in the sandbox; trial id
+# <task>__<time>sel<n>; runs/<run>/sel_index/<trial>.json instead of lab_index). It nominates one of the top
+# LAB_SEL_TOP_M submitted experiments; merge_selection stores the result host-side in runs/<run>/selections/<trial>.json
+# (not an experiment record). Skipped when the record holds fewer than 2 submitted, scored experiments.
+LAB_SEL = LAB_RECORD and LAB_SCHED and os.environ.get("LAB_SELECTOR") == "1"
+SEL_MARK = "sel"
+
+
+def is_selector(trial: str) -> bool:
+    import re as _re
+    return bool(_re.search(rf"__\d{{10}}{SEL_MARK}\d+$", trial))
+
+
+def sel_candidates(archive: Path) -> int:
+    """Submitted, scored experiments in a task's record (the selector needs at least 2)."""
+    n = 0
+    for f in archive.glob("*/record.json"):
+        try:
+            r = json.loads(f.read_text())
+        except Exception:
+            continue
+        if r.get("status") == "submitted" and (r.get("score") is not None or r.get("self_score") is not None):
+            n += 1
+    return n
 
 
 def lab_lower(task: str) -> bool:
@@ -223,7 +250,7 @@ def host_grader(task: str, trial: str, tdir: Path, meta: dict, run_dir: Path, so
     return f"val={sock}@8080", f"{ep / 'pod' / 'endpoint'}:/etc/msl-validate/endpoint"
 
 
-def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
+def launch(task: str, trial: str, ep: dict, a, logs: Path, selector: bool = False) -> subprocess.Popen:
     # SAIL: the agent calls the public Modal relay. hpc-sandbox: the pod reaches the local forwarder as the upstream
     # "llm" (HPCSB_UPSTREAMS = llm=<unix socket>@<port>), so AGENT_URL is http://llm:<port>.
     base = f"{(ep['AGENT_URL'] if HPCSB else ep['RELAY_URL']).rstrip('/')}/sessions/{trial}/v1"
@@ -256,11 +283,11 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
         snap = a.run_dir / "record_snapshots" / trial
         n = snapshot(a.run_dir / "records" / task, snap)
         mlist.append({"type": "bind", "source": str(snap), "target": "/var/lib/msl-lab/.archive-mount", "read_only": True})
-        idx = a.run_dir / "lab_index"
+        idx = a.run_dir / ("sel_index" if selector else "lab_index")  # selectors are not experiments (spool)
         idx.mkdir(exist_ok=True)
         (idx / f"{trial}.json").write_text(json.dumps({"task": task, "t": n, "started": round(time.time(), 1),
                                                        "snapshot": sorted(p.name for p in snap.iterdir())}))
-        log(f"{trial}: record snapshot t={n}")
+        log(f"{trial}: record snapshot t={n}" + (" (selector)" if selector else ""))
     mounts = ["--mounts", json.dumps(mlist)] if mlist else []
     cmd = [
         HARBOR, "run",
@@ -269,6 +296,7 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
         *([x for k in LAB_AE if os.environ.get(k) for x in ("--ae", f"{k}={os.environ[k]}")] if LAB else []),
         # One experiment per sandbox: LAB_MEMORY_MB (memory watchdog) and LAB_CPUS (reported CPU count; hpc-sandbox
         # applies no CPU limit, the runner caps thread pools to it instead).
+        *(["--ae", "LAB_MODE=selector"] if selector else []),
         *(["--ae", f"LAB_LOWER_IS_BETTER={int(lab_lower(task))}",
            "--override-memory-mb", str(int(os.environ.get("LAB_MEMORY_MB", "16384")))] if LAB else []),
         *(["--override-cpus", os.environ["LAB_CPUS"]] if LAB and os.environ.get("LAB_CPUS") else []),
@@ -317,6 +345,61 @@ def merge_record(trial: str, a) -> None:
     shutil.rmtree(a.run_dir / "record_snapshots" / trial, ignore_errors=True)
 
 
+class SelectorQueue:
+    """Tasks whose visit ended (LabScheduler.retired), each waiting for that visit's experiments to finish; then ONE
+    selector trial is due for it. Pure bookkeeping (no I/O)."""
+
+    def __init__(self):
+        self.wait: list[tuple[str, set]] = []
+
+    def add(self, retired) -> None:
+        for task, trials in retired:
+            self.wait.append((task, set(trials)))
+
+    def ready(self, running) -> str | None:
+        """Pop and return the first waiting task none of whose visit's trials is still running, else None."""
+        run = set(running)
+        for i, (task, trials) in enumerate(self.wait):
+            if not trials & run:
+                self.wait.pop(i)
+                return task
+        return None
+
+
+def merge_selection(trial: str, a) -> dict | None:
+    """Store a finished selector trial's selection (its <trial dir>/*/agent/selection.json) host-side in
+    runs/<run>/selections/<trial>.json with the task and the snapshot's record index t; drop its snapshot. Never an
+    experiment record (no stub either)."""
+    task = trial.split("__")[0]
+    out = None
+    try:
+        idx = json.loads((a.run_dir / "sel_index" / f"{trial}.json").read_text())
+    except Exception:
+        idx = {}
+    sel = None
+    for f in sorted(a.jobs_dir.glob(f"{trial}/*/agent/selection.json")):
+        try:
+            sel = json.loads(f.read_text())
+        except Exception as e:
+            log(f"selection {trial}: unreadable {f}: {e}")
+    if sel is not None:
+        try:
+            out = {**sel, "trial": trial, "task": task, "t": idx.get("t"), "merged_at": round(time.time(), 1)}
+            d = a.run_dir / "selections"
+            d.mkdir(exist_ok=True)
+            tmp = d / f".{trial}.tmp"
+            tmp.write_text(json.dumps(out, indent=1))
+            os.replace(tmp, d / f"{trial}.json")
+            log(f"selection {trial}: nominee {sel.get('nominee')} best-val {sel.get('best_val')} of "
+                f"{[c.get('id') for c in sel.get('candidates') or []]}" + (f" (skipped: {sel['skipped']})" if sel.get("skipped") else ""))
+        except Exception as e:
+            log(f"selection {trial}: store FAILED: {type(e).__name__}: {e}")
+    else:
+        log(f"selection {trial}: no selection.json came back")
+    shutil.rmtree(a.run_dir / "record_snapshots" / trial, ignore_errors=True)
+    return out
+
+
 class LabScheduler:
     """Which task the next experiment runs on. Keeps ceil(inflight / per_task) tasks active, each with up to per_task
     experiments in flight, started at least `gap` seconds apart (staggered: the experiments of a task never start
@@ -329,6 +412,16 @@ class LabScheduler:
         self.n_active = max(1, min(len(self.tasks), -(-inflight // max(1, per_task))))
         self.order: list[str] = []
         self.active: dict[str, dict] = {}
+        self.retired: list[tuple[str, list[str]]] = []  # (task, trial ids of its finished visit), for selectors
+
+    def note(self, task: str, trial: str) -> None:
+        """Record the trial just started for task (pick's answer) as part of its current visit."""
+        if task in self.active:
+            self.active[task].setdefault("trials", []).append(trial)
+
+    def pop_retired(self) -> list[tuple[str, list[str]]]:
+        out, self.retired = self.retired, []
+        return out
 
     def _next_task(self):
         for _ in range(2 * len(self.tasks) + 1):
@@ -341,6 +434,7 @@ class LabScheduler:
 
     def pick(self, inflight_by_task: dict, now: float):
         for t in [t for t, v in self.active.items() if v["started"] >= self.quota]:
+            self.retired.append((t, list(self.active[t].get("trials") or [])))
             del self.active[t]
         while len(self.active) < self.n_active:
             t = self._next_task()
@@ -466,11 +560,18 @@ def main() -> int:
         sched = LabScheduler(tasks, a.max_concurrent, per, int(os.environ.get("LAB_TASK_QUOTA", str(2 * per))),
                              float(os.environ.get("LAB_TASK_GAP", str(exp_s / max(1, per)))))
         log(f"lab: {a.max_concurrent} experiments in flight, {sched.n_active} active tasks x {per}, quota "
-            f"{sched.quota} per visit, {sched.gap:.0f}s between starts of a task")
+            f"{sched.quota} per visit, {sched.gap:.0f}s between starts of a task"
+            + (f"; a selector per visit (top {os.environ.get('LAB_SEL_TOP_M') or 5}, "
+               f"{os.environ.get('LAB_SEL_MAX_ITER') or 25} steps, {os.environ.get('LAB_SEL_MAX_SECONDS') or 900}s)" if LAB_SEL else ""))
+
+    selq = SelectorQueue()  # tasks whose visit ended -> one selector trial once the visit's experiments finished
+    n_sel = [0]
 
     def inflight_by_task() -> dict:
         out: dict = {}
         for t in running:
+            if is_selector(t):
+                continue  # a selector is not one of the task's experiments
             k = t.split("__")[0]
             out[k] = out.get(k, 0) + 1
         return out
@@ -511,7 +612,7 @@ def main() -> int:
                 running[t].kill()
             if LAB_RECORD:  # stopped experiments: merge what came back (or a stub), drop their snapshots
                 for t in running:
-                    merge_record(t, a)
+                    merge_selection(t, a) if is_selector(t) else merge_record(t, a)
             for t in list(HELPERS):
                 stop_helpers(t)
             log(f"stopped; {len(left)} trial(s) killed after the grace period")
@@ -534,19 +635,35 @@ def main() -> int:
         while not paused and not held and not exhausted and len(running) < a.max_concurrent:
             if batch and launched >= batch:
                 break
+            sel = False
             if sched is not None:
-                tk = sched.pick(inflight_by_task(), time.time())
-                if tk is None:
-                    break
-                n_lab[0] += 1
-                nxt = (tk, f"{tk}__{datetime.now().strftime('%m%d%H%M%S')}x{n_lab[0]}")
+                if LAB_SEL:
+                    ret = sched.pop_retired()
+                    for tk, trs in ret:
+                        log(f"selector for {tk}: waiting for its visit's {len(trs)} experiment(s) to finish")
+                    selq.add(ret)
+                tk = selq.ready(running) if LAB_SEL else None
+                if tk is not None:  # the visit's experiments are all merged: its selector goes first
+                    nc = sel_candidates(a.run_dir / "records" / tk)
+                    if nc < 2:
+                        log(f"selector for {tk}: skipped ({nc} submitted experiment(s) in its record; needs 2)")
+                        continue
+                    n_sel[0] += 1
+                    nxt, sel = (tk, f"{tk}__{datetime.now().strftime('%m%d%H%M%S')}{SEL_MARK}{n_sel[0]}"), True
+                else:
+                    tk = sched.pick(inflight_by_task(), time.time())
+                    if tk is None:
+                        break
+                    n_lab[0] += 1
+                    nxt = (tk, f"{tk}__{datetime.now().strftime('%m%d%H%M%S')}x{n_lab[0]}")
+                    sched.note(tk, nxt[1])
             else:
                 nxt = next(pending, None)
             if nxt is None:
                 exhausted = True
                 break
             try:
-                running[nxt[1]] = launch(*nxt, ep, a, logs)
+                running[nxt[1]] = launch(*nxt, ep, a, logs, selector=sel)
             except Exception as e:  # e.g. the record snapshot or the host grader failed: a failed trial, not a dead dispatcher
                 log(f"LAUNCH ERROR {nxt[1]}: {type(e).__name__}: {e}")
                 stop_helpers(nxt[1])
@@ -568,7 +685,9 @@ def main() -> int:
                 log(f"done {trial} exit={p.returncode} after {secs:.0f}s" + (" INFRA FAILURE (sandbox lost; excluded)"
                                                                             if infra else ""))
                 del running[trial]
-                if LAB_RECORD:
+                if LAB_RECORD and is_selector(trial):
+                    merge_selection(trial, a)
+                elif LAB_RECORD:
                     merge_record(trial, a)
                 stop_helpers(trial)
                 n_done += 1

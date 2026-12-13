@@ -15,8 +15,12 @@
 # Knobs (defaults, = accum training unless noted): LAB_PARALLEL=4, LAB_EXP_MAX_SECONDS=3600, LAB_EXP_MAX_ITER=200,
 # LAB_TOTAL_SECONDS=41400 (11.5 h of experiments + final selection within 12 h), LAB_TOTAL_STEPS=3000,
 # LAB_VALIDATE_CAP=5, LAB_MIN_FIELD_CHARS=20, CMD_MINUTES=30 (eval: GPU training; training uses 10),
+# LAB_SELECTOR=1 (labsel, docs/labsel/DESIGN.md: at the end of the run a selector nominates the final answer among the
+# top LAB_SEL_TOP_M=5 submitted records, with LAB_SEL_MAX_SECONDS=900 / LAB_SEL_MAX_ITER=25 reserved from the run's
+# budgets; the best-validation pick is graded too, grade.json "bestval"; 0 = the old best-by-validation final),
 # IN_FLIGHT (default all), HOSTS = ceil(IN_FLIGHT / 8); EVAL_TASKS, POOL_TEMPLATE, FLEET_TEMPLATE, EVAL_WALLTIME, LLM_TIMEOUT.
-# Score: python3 ~/wbq/lab/litescore.py <eval name>
+# Score: python3 ~/wbq/lab/litescore.py <eval name>   (LAB_SELECTOR=1: one row for the selector's final answer, one for
+# the best-validation pick, "[bestval]")
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 [ $# -ge 3 ] || { sed -n '2,20p' "$0"; exit 2; }
@@ -31,7 +35,9 @@ RUN_DIR=/groups/gai51740/aci18914wh/msl/runs/$NAME
 
 PAR=${LAB_PARALLEL:-4}; EXP_S=${LAB_EXP_MAX_SECONDS:-3600}; ITER=${LAB_EXP_MAX_ITER:-200}; CMDMIN=${CMD_MINUTES:-30}
 TOTAL_S=${LAB_TOTAL_SECONDS:-41400}; STEPS=${LAB_TOTAL_STEPS:-3000}; VCAP=${LAB_VALIDATE_CAP:-5}
-TV=$(python3 scripts/port/make_lite_tasks.py --accum --parallel "$PAR" --max-steps "$ITER" --cmd-minutes "$CMDMIN" --gpu-stack "${GPU_STACK:-torch}")
+SEL=${LAB_SELECTOR:-1}; SEL_S=${LAB_SEL_MAX_SECONDS:-900}; SEL_IT=${LAB_SEL_MAX_ITER:-25}; SEL_M=${LAB_SEL_TOP_M:-5}
+TV=$(python3 scripts/port/make_lite_tasks.py --accum --parallel "$PAR" --max-steps "$ITER" --cmd-minutes "$CMDMIN" --gpu-stack "${GPU_STACK:-torch}" \
+     $([ "$SEL" = 1 ] && echo --selector))
 TASKS=$(python3 - "$TV/variant.json" "${EVAL_TASKS:-}" <<'PY'
 import json, sys
 ts = json.load(open(sys.argv[1]))["tasks"]; only = [t for t in sys.argv[2].split(",") if t]
@@ -94,14 +100,14 @@ LLM_TO=${LLM_TIMEOUT:-$(python3 -c 'import json,sys; print((json.load(open(sys.a
 cat > "$SPEC/protocol.txt" <<EOT
 eval $NAME (accum lab format): $CKPT_LOG as v$VER; tasks $TV ($NT tasks) x $RUNS runs; validate ON (cap $VCAP), record starts empty
 continuous lab: up to $PAR experiments at once sharing the sandbox (1 GPU), ${EXP_S}s / $ITER steps per experiment, ${TOTAL_S}s and
-  $STEPS steps per run; final = best submitted record by validation score; harbor agent timeout ${AGENT_S}s (x$MULT), trial kill ${TRIAL_TO}s
+  $STEPS steps per run; final = $([ "$SEL" = 1 ] && echo "the selector's nominee among the top $SEL_M submitted records (${SEL_S}s / $SEL_IT steps reserved from the run's budgets; fallback and grade.json bestval = best by validation score)" || echo "best submitted record by validation score"); harbor agent timeout ${AGENT_S}s (x$MULT), trial kill ${TRIAL_TO}s
   terminal cap $(( CMDMIN * 60 ))s, llm timeout ${LLM_TO}s (0 = 60), condenser 120, 16-char dirs, $(( 20 / PAR )) threads per experiment, ${LAB_NUDGES:-2} not-submitted nudges per experiment
 sandboxes: fleet $SPEC/fleet.json ($HOSTS rt_HF hosts x $SLOTS, 1 GPU + 20 CPUs + 220 GB each), $INFLIGHT in flight; walltime $WALL
 EOT
 cat "$SPEC/protocol.txt"
 
 env SANDBOX=hpcsb DISPATCH_LAB=1 DISPATCH_LAB_RECORD=0 DISPATCH_LAB_SCHED=0 LAB_FINAL=best \
-  LAB_CONTINUOUS=1 LAB_NUDGES="${LAB_NUDGES:-2}" LAB_PARALLEL="$PAR" LAB_TOTAL_SECONDS="$TOTAL_S" LAB_TOTAL_STEPS="$STEPS" LAB_THREADS=$(( 20 / PAR )) \
+  LAB_CONTINUOUS=1 LAB_SELECTOR="$SEL" LAB_SEL_MAX_SECONDS="$SEL_S" LAB_SEL_MAX_ITER="$SEL_IT" LAB_SEL_TOP_M="$SEL_M" LAB_NUDGES="${LAB_NUDGES:-2}" LAB_PARALLEL="$PAR" LAB_TOTAL_SECONDS="$TOTAL_S" LAB_TOTAL_STEPS="$STEPS" LAB_THREADS=$(( 20 / PAR )) \
   LAB_EXP_MAX_ITER="$ITER" LAB_EXP_MAX_SECONDS="$EXP_S" LAB_MEMORY_MB=225280 LAB_VALIDATE=on LAB_VALIDATE_CAP="$VCAP" \
   LAB_MIN_FIELD_CHARS="${LAB_MIN_FIELD_CHARS:-20}" LAB_DIR_CODE_LEN="${LAB_DIR_CODE_LEN:-16}" \
   LAB_DIRECTIONS="$TV/metric_directions.json" RUN_NAME="$NAME" DISPATCH_STOP_AFTER_VALIDATES=0 \

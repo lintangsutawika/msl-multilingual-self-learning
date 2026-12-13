@@ -187,7 +187,7 @@ class LabOpenHandsSDK(CondensingOpenHandsSDK):
         await super().install(environment)
         here = Path(__file__).resolve().parent
         await environment.upload_file(source_path=here / "lab_runner.py", target_path="/installed-agent/run_agent.py")
-        for name in ("lab_template.md", "lab_workflow.md", "lab_workflow_noval.md", "original_workflow.md"):  # the lab prompt (see lab_runner.lab_prompt)
+        for name in ("lab_template.md", "lab_workflow.md", "lab_workflow_noval.md", "original_workflow.md", "lab_selector.md"):  # the lab prompt (see lab_runner.lab_prompt)
             await environment.upload_file(source_path=here / "prompts" / name, target_path=f"/installed-agent/{name}")
         await environment.upload_file(source_path=here / "experiments_cli.py", target_path="/usr/local/bin/experiments")
         await environment.upload_file(source_path=here / "lab_validate_wrapper.sh", target_path="/tmp/msl-validate-wrapper")

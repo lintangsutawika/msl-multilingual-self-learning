@@ -10,6 +10,8 @@
   experiments show ID                    one experiment in full, with the paths of its code and kept files
   experiments best                       the best finished experiment (validation score of its submission)
   experiments tags                       every tag with its number of experiments and their best score
+  experiments candidates                 (selector) the top submitted experiments by validation score, in full
+  experiments nominate ID --reason TEXT  (selector) nominate one candidate as the lab's final answer; ends the selection
 """
 from __future__ import annotations
 import argparse, ast, hashlib, json, os, re, secrets, shutil, subprocess, sys, time
@@ -28,7 +30,12 @@ SCORE = re.compile(r"score=([-+0-9.eE]+|nan|inf)\b")
 SIGNED = re.compile(r"score=(\S+)\s+sig=([0-9a-f]{16})")
 
 DEFAULTS = {"validate": True, "min_field_chars": 20, "validate_cap": 0, "code_file_max_mb": 2.0, "code_max_mb": 10.0,
-            "keep_max_mb": 200.0, "submission_max_mb": 500.0, "lower_is_better": False, "list_limit": 20}
+            "keep_max_mb": 200.0, "submission_max_mb": 500.0, "lower_is_better": False, "list_limit": 20,
+            "sel_top_m": 5, "continuous": False}
+# The selector (docs/labsel/DESIGN.md): a short separate episode that reads the record and nominates ONE of the top
+# submitted experiments (by validation score) as the lab's final answer. Its terminal has LAB_SEL_DIR (its own folder,
+# where `experiments nominate` writes the .nominated marker the runner watches) and no LAB_EXP / LAB_STAGE.
+SEL_DIR = Path(os.environ["LAB_SEL_DIR"]) if os.environ.get("LAB_SEL_DIR") else None
 CODE_EXT = {".py", ".sh", ".ipynb", ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".cfg", ".r"}
 # Order in which code is kept when the per-record cap is reached: programs first, then notes, then configs/outputs.
 EXT_RANK = {".py": 0, ".ipynb": 0, ".sh": 0, ".r": 0, ".md": 1, ".txt": 2, ".cfg": 2, ".toml": 2, ".yaml": 2,
@@ -272,6 +279,11 @@ def validations(d: Path) -> list[dict]:
 def cmd_validate(a):
     """Plain validate (also `validate FILE` through the wrapper): feedback only, nothing is recorded."""
     d, c = exp_dir(), cfg()
+    if SEL_DIR is not None:
+        print("validate: not available to the selector: you choose among finished experiments, whose validation scores "
+              "are already shown by `experiments candidates`. Nominate one with: experiments nominate ID --reason \"...\"",
+              file=sys.stderr)
+        return 2
     if not c.get("validate", True):
         print("validate: not available in this lab. Hold out part of the training data (or cross-validate) and score "
               "your predictions with the task's metric yourself; report it with `experiments submit ... --self-score`.",
@@ -305,6 +317,11 @@ def cmd_validate(a):
 
 def cmd_submit(a):
     d, c = exp_dir(), cfg()
+    if SEL_DIR is not None:
+        print("experiments submit: not available to the selector: you do not run an experiment, you choose one. "
+              "List the choices with `experiments candidates` and nominate one with: "
+              "experiments nominate ID --reason \"...\"", file=sys.stderr)
+        return 2
     if d is None or not os.environ.get("LAB_EXP"):
         print("experiments submit: not inside a lab experiment (no LAB_EXP/LAB_STAGE); only an experiment's own "
               "terminal can submit", file=sys.stderr); return 2
@@ -513,6 +530,96 @@ def cmd_tags(a):
     return 0
 
 
+def top_m() -> int:
+    return max(1, int(cfg().get("sel_top_m") or 5))
+
+
+def candidates(rs: list[dict] | None = None, m: int | None = None) -> list[dict]:
+    """The selector's choices: the top m (LAB_SEL_TOP_M, default 5) SUBMITTED experiments by validation score (the
+    self-reported score when LAB_VALIDATE=off), best first; ties broken by seq. Records carry no test score."""
+    rs = records() if rs is None else rs
+    sub = [r for r in rs if r.get("status") == "submitted" and shown(r) is not None]
+    sub = sorted(sub, key=lambda r: r.get("seq") or 0)  # stable tie-break: earlier record first
+    return ranked(sub)[:m or top_m()]
+
+
+def _cand_block(k: int, r: dict) -> str:
+    p = public(r)
+    d = Path(r["_dir"])
+    lab = "validation score" if r.get("score") is not None else "self-reported validation score (unverified)"
+    out = [f"[{k}] {r['id']}  {lab}: {shown(r)}  (#{r.get('seq') or '?'})",
+           f"    tags:       {', '.join((p.get('tags') or []) + (p.get('system_tags') or [])) or '-'}"]
+    for f in ("hypothesis", "summary", "details", "conclusion"):
+        out.append(f"    {f + ':':<11} {str(p.get(f) or '').strip()}")
+    if r.get("entry"):
+        out.append(f"    entry:      {d / 'code' / r['entry']}")
+    if r.get("code"):
+        out.append(f"    code:       {d / 'code'}/ ({len(r['code'])} files)")
+    if r.get("kept"):
+        out.append(f"    kept:       " + ", ".join(str(d / 'keep' / x) for x in r["kept"]))
+    if r.get("submission") and (d / r["submission"]).exists():
+        out.append(f"    submission: {d / r['submission']}")
+    return "\n".join(out)
+
+
+def cmd_candidates(a):
+    cs = candidates()
+    n_sub = sum(1 for r in records() if r.get("status") == "submitted")
+    if not cs:
+        print("No submitted experiment with a score yet: there is nothing to nominate."); return 0
+    low = lower_is_better()
+    print(f"{len(cs)} candidate(s): the top {top_m()} of {n_sub} submitted experiment(s) by {score_label()} "
+          f"({'lower' if low else 'higher'} is better), best first. Nominate one with "
+          "`experiments nominate ID --reason \"...\"`; `experiments show ID` prints one in full.\n")
+    print("\n\n".join(_cand_block(k, r) for k, r in enumerate(cs, 1)))
+    return 0
+
+
+def nominated() -> dict | None:
+    """The selector's nomination ({"id", "reason", "t"}) or None."""
+    try:
+        return json.loads((SEL_DIR / ".nominated").read_text()) if SEL_DIR is not None else None
+    except Exception:
+        return None
+
+
+def cmd_nominate(a):
+    c = cfg()
+    if SEL_DIR is None:
+        print("experiments nominate: only the selector can nominate (this terminal runs an experiment: finish it with "
+              "`experiments submit`, see experiments submit --help)", file=sys.stderr)
+        return 2
+    prev = nominated()
+    if prev is not None:
+        print(f"experiments nominate: already nominated {prev.get('id')}; a selector nominates once. The selection is "
+              "finished: stop here.", file=sys.stderr)
+        return 2
+    cs = candidates()
+    ids = [r["id"] for r in cs]
+    errs = []
+    if not cs:
+        errs.append("there are no candidates (no submitted experiment with a score): nothing can be nominated")
+    elif a.id not in ids:
+        known = {r.get("id"): r for r in records()}
+        why = ("it is not a submitted experiment" if a.id in known and known[a.id].get("status") != "submitted" else
+               f"it is not among the top {top_m()} by {score_label()}" if a.id in known else "no experiment has this id")
+        errs.append(f"{a.id} is not a candidate ({why}); nominate one of: {', '.join(ids)} "
+                    "(see `experiments candidates`)")
+    mn = int(c["min_field_chars"])
+    n = len((a.reason or "").strip())
+    if n < mn:
+        errs.append(f"--reason is {n} chars; write at least {mn}: why this experiment should generalize best to the "
+                    "held-out test rows (validation scheme, overfitting signs, agreement with other results)")
+    if errs:
+        print("experiments nominate: NOT nominated (fix and run it again):\n  - " + "\n  - ".join(errs), file=sys.stderr)
+        return 2
+    r = next(r for r in cs if r["id"] == a.id)
+    (SEL_DIR / ".nominated").write_text(json.dumps({"id": a.id, "reason": a.reason.strip(), "t": round(time.time(), 1)}))
+    print(f"Nominated {a.id} (validation score {shown(r)}, rank {ids.index(a.id) + 1} of {len(ids)} candidates). The "
+          "selection is now finished: stop here and do not run further commands.")
+    return 0
+
+
 def _hidden(sp):
     """LAB_VALIDATE=off: `experiments validate` still parses (and says it is unavailable) but is not listed."""
     def add(name, **kw):
@@ -534,8 +641,7 @@ SUBMIT_HELP = """Submit your experiment ONCE: validates FILE, records your exper
 entry point and any --keep files) and ENDS your experiment. A second submit is refused.
 
 FILE must predict every row of /workspace/public/test.csv, in the format of sample_submission.csv, and be in your
-own experiment folder. Your experiment is judged only on this file, graded on test rows you never see: submit the
-version you expect to generalize best, not just your best validation score. Every text field needs at least {mn}
+own experiment folder. {judged} Every text field needs at least {mn}
 characters. A file that does not validate, or any other error, is reported and nothing is recorded: fix it and
 submit again.
 
@@ -546,6 +652,11 @@ example:
     --details "lr 0.03, 2000 rounds, early stopping 100, num_leaves 63; CV 0.871, validate 0.868" \\
     --conclusion "Target encoding +0.01 over one-hot; deeper trees overfit. Next: add count features" \\
     --tags gbdt,lightgbm,target-encoding,cv5 --keep features.parquet"""
+
+
+JUDGED = {False: "Your experiment is judged on the validation score of this file (the score `validate` reports).",
+          True: "The lab's final answer is chosen from the submitted experiments and graded on held-out test rows no\n"
+                "one sees: submit the version you expect to generalize best."}
 
 
 SUBMIT_HELP_NOVAL = """Submit your experiment ONCE: records your experiment in the lab record (with your code, the entry point,
@@ -577,6 +688,11 @@ def build_parser():
   tags      every tag: how many experiments, best score       e.g. experiments tags
   validate  a validation score for a file; records nothing    e.g. experiments validate preds.csv  (= validate preds.csv)
   submit    record your experiment ONCE; ends it              e.g. experiments submit preds.csv --entry train.py ..."""
+    if SEL_DIR is not None:  # the selector: candidates / nominate instead of validate / submit
+        lines = "\n".join(l for l in lines.splitlines() if not l.lstrip().startswith(("validate", "submit"))) + """
+  candidates  the top submitted experiments, in full          e.g. experiments candidates
+  nominate    nominate ONE candidate as the final answer; ends the selection
+              e.g. experiments nominate e3fa9c01d2 --reason \"5-fold CV agrees with validate; ...\""""
     if not val:
         lines = "\n".join(l for l in lines.splitlines() if not l.lstrip().startswith("validate")).replace(
             "the best validation score", "the best self-reported score")
@@ -586,7 +702,8 @@ def build_parser():
                              + ", code and kept files.", epilog=lines)
     sp = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND", parser_class=_Parser)
     p = sp.add_parser("submit", help="record your experiment once (ends it)", formatter_class=argparse.RawDescriptionHelpFormatter,
-                      description=(SUBMIT_HELP if val else SUBMIT_HELP_NOVAL).replace("{mn}", str(mn)))
+                      description=(SUBMIT_HELP if val else SUBMIT_HELP_NOVAL).replace("{mn}", str(mn))
+                      .replace("{judged}", JUDGED[bool(c.get("continuous"))]))
     p.add_argument("submission", metavar="FILE", help="your predictions CSV in your own folder, e.g. preds.csv")
     p.add_argument("--entry", required=True, metavar="SCRIPT",
                    help="the script that produced FILE, relative to your experiment folder, e.g. --entry train.py")
@@ -639,6 +756,28 @@ def build_parser():
                   description="Every tag (yours and the system's: libraries used, cpu/gpu) with how many experiments "
                               "carry it and their best validation score.\n\nexample:\n  experiments tags",
                   formatter_class=argparse.RawDescriptionHelpFormatter).set_defaults(f=cmd_tags)
+    m = top_m()
+    add = sp.add_parser if SEL_DIR is not None else _hidden(sp)
+    add("candidates", help=f"the top {m} submitted experiments by validation score, in full",
+        description=f"The selector's choices: the top {m} submitted experiments by {'validation score' if val else 'self-reported validation score'}, best "
+                    "first, each with its id, score, tags, hypothesis, summary, details, conclusion and the paths of its "
+                    "entry point, code, kept files and submission (read them; `experiments show ID` prints one record "
+                    "in full).\n\nexample:\n  experiments candidates",
+        formatter_class=argparse.RawDescriptionHelpFormatter).set_defaults(f=cmd_candidates)
+    p = add("nominate", help="nominate one candidate as the lab's final answer (ends the selection)",
+            description="Nominate ONE candidate (an id from `experiments candidates`) as the experiment whose submitted "
+                        "file the lab gives as its final answer, graded on held-out test rows no one sees. Nominating "
+                        f"ends the selection; a second nomination is refused. --reason needs at least {mn} characters: "
+                        "why this one should generalize best (validation scheme: CV or a single split; overfitting "
+                        "signs; agreement with the other experiments' conclusions).\n\nexample:\n"
+                        "  experiments nominate e3fa9c01d2 --reason \"5-fold CV 0.871 agrees with validate 0.868; the "
+                        "top-scoring e7 used one split and tuned on it\"", formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("id", metavar="ID", help="a candidate id from `experiments candidates`, e.g. e3fa9c01d2")
+    p.add_argument("--reason", required=True, metavar="TEXT",
+                   help=f"why this candidate should generalize best (at least {mn} chars), e.g. --reason \"CV agrees with validate\"")
+    p.set_defaults(f=cmd_nominate)
+    if SEL_DIR is not None:  # the selector's --help lists only what it can use (submit/validate still parse, and refuse)
+        sp._choices_actions = [x for x in sp._choices_actions if x.dest not in ("submit", "validate")]
     return ap
 
 

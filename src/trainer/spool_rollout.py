@@ -1387,11 +1387,159 @@ def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict],
             line += f"  [cases so far: {dict(sorted(_ACCUM_CASES.items()))}]"
             _LAB_LOGGED[trial] = line
             _log(line)
+    if SEL_ON:  # labsel: selector episodes, trainable as soon as they finish (docs/labsel/DESIGN.md)
+        out += _sel_eligible(consumed, step, directions)
     out.sort(key=lambda x: x[0][0].get("ts", 0))
     return out
 
 
 _ACCUM_SEG_TRIAL: dict[str, str] = {}
+
+
+# --- labsel: the selector's reward (SPOOL_LAB_SELECTOR=1; docs/labsel/DESIGN.md) -----------------------------------
+# A selector trial (src/rollout/lab_runner.py run_selector, dispatched once per task visit) nominates one of the top-M
+# submitted experiments of its snapshot (best validation score first); the dispatcher stores its selection in
+# runs/<run>/selections/<trial>.json. R_test(x) = the option-3 mapping of record x's TEST score (runs/<run>/records/
+# <task>/private.json; saturated tasks ranked against this run's test-split history, as the overfitting monitor does;
+# invalid -> SPOOL_LAB_NOVAL_R). Advantage:
+#   A_sel = SPOOL_SEL_WEIGHT (1) * [R_test(nominee) - R_test(best-validation candidate)];  no nomination ->
+#   SPOOL_SEL_NONOM_A (-0.1). Agreeing with the best-validation pick earns 0.
+# The candidates' test scores exist when the selector starts, so a selector is trainable as soon as its selection is
+# stored (staleness still bounds every segment); its advantage is frozen when its first segment is trained
+# (accum_fixed.json, shared with the experiments). Experiments' advantages are unchanged.
+SEL_ON = os.environ.get("SPOOL_LAB_SELECTOR", "0") == "1"
+SEL_DIR = Path(os.environ.get("SPOOL_SEL_DIR", str(SPOOL_DIR.parent / "selections")))
+SEL_WEIGHT = float(os.environ.get("SPOOL_SEL_WEIGHT") or 1.0)
+SEL_NONOM_A = float(os.environ.get("SPOOL_SEL_NONOM_A") or -0.1)
+_SEL_RAW: dict[str, dict] = {}
+
+
+def sel_advantage(nominee: str | None, cands: list[str], r_test: dict, weight: float = None,
+                  nonom: float = None) -> tuple[float, str]:
+    """(A_sel, case) for one selection. cands: candidate ids, best validation score first; r_test: id -> R_test. Pure."""
+    weight = SEL_WEIGHT if weight is None else weight
+    nonom = SEL_NONOM_A if nonom is None else nonom
+    if not cands or nominee is None or nominee not in cands:
+        return nonom, "no-nomination"
+    return weight * (r_test[nominee] - r_test[cands[0]]), ("agree" if nominee == cands[0] else "differ")
+
+
+def _r_split(comp: str, x: float | None, low: bool, board, sp: str) -> float:
+    """Option-3 mapping of a score on split sp (val|test): leaderboard percentile, or for a saturated task the
+    percentile among this run's experiments on that split (as _accum_monitor). None -> SPOOL_LAB_NOVAL_R."""
+    if x is None:
+        return LAB_NOVAL_R
+    if comp in _OWN["saturated"]:
+        ref = sorted(_OWN["scores"].get(f"{comp}|{sp}", {}).values())
+        return _percentile(ref, x, low) if ref else 0.5
+    return _percentile(board, x, low) if board else 0.0
+
+
+def _sel_eligible(consumed: set[str], step: int, directions: dict) -> list[tuple[list[dict], float]]:
+    out: list[tuple[list[dict], float]] = []
+    for f in sorted(SEL_DIR.glob("*.json")):
+        trial = f.stem
+        if not _wanted(trial):
+            continue
+        if trial not in _SEL_RAW:
+            comp, reason, sel = _competition(trial), None, None
+            try:
+                sel = json.loads(f.read_text())
+            except Exception:
+                continue  # being written
+            if sel.get("skipped"):
+                reason = f"skipped by the runner: {sel['skipped']}"
+            elif directions.get(comp) is None:
+                reason = "no metric direction"
+            elif _infra_failed(trial):
+                reason = "infrastructure failure"
+            elif len(sel.get("candidates") or []) < 2:
+                reason = "fewer than 2 candidates"
+            private = {}
+            if reason is None:
+                try:
+                    private = json.loads((RECORDS_DIR / comp / "private.json").read_text())
+                except Exception:
+                    reason = "no private.json"
+            if reason is None:
+                missing = [c["id"] for c in sel["candidates"] if c.get("id") not in private]
+                if missing:
+                    reason = f"candidates without a test grade: {missing}"
+            if reason is not None:
+                _SEL_RAW[trial] = {"skip": reason}
+                _log(f"accum sel {trial}: skipped ({reason})")
+                continue
+            cands = []
+            for c in sel["candidates"]:
+                p = private[c["id"]]
+                cands.append({"id": c["id"], "val": _to_score(c.get("score")),
+                              "test": _to_score(p.get("test_score")) if p.get("test_valid") else None})
+            _SEL_RAW[trial] = {"task": comp, "t": sel.get("t"), "cands": cands, "nominee": sel.get("nominee"),
+                               "best_val": sel.get("best_val")}
+        raw = _SEL_RAW[trial]
+        if "skip" in raw:
+            continue
+        comp = raw["task"]
+        low, board = directions[comp] == "lower", _leaderboard(comp)
+        ids = [c["id"] for c in raw["cands"]]
+        r_test = {c["id"]: _r_split(comp, c["test"], low, board, "test") for c in raw["cands"]}
+        r_val = {c["id"]: _r_split(comp, c["val"], low, board, "val") for c in raw["cands"]}
+        a_live, case = sel_advantage(raw["nominee"], ids, r_test)
+        a = _ACCUM_FIXED.get(trial, (a_live, case, []))[0]
+        nom = raw["nominee"] if raw["nominee"] in ids else None
+        gain = (r_test[nom] - r_test[ids[0]]) if nom else None
+        sf = SPOOL_DIR / f"{trial}.jsonl"
+        if not sf.is_file():
+            continue
+        recs = []
+        for line in sf.read_text().splitlines():
+            try:
+                recs.append(json.loads(line))
+            except Exception:
+                continue
+        if not recs or any(r.get("capture_gap") for r in recs):
+            continue
+        calls = sorted(recs, key=lambda r: r.get("ts", 0))
+        _STATS[calls[0]["id"]] = {"reward": a, "calls": len(calls), "partial": False, "case": f"sel-{case}",
+                                  "sel": True, "sel_A": a, "sel_nominated": nom is not None,
+                                  "sel_agree": nom is not None and nom == ids[0], "sel_gain": gain}
+        n = 0
+        for seg in _segments(calls):
+            if seg[0]["id"] in consumed:
+                continue
+            if not all(c.get("ids_logprobs_aligned") and c.get("response_token_ids") for c in seg):
+                continue
+            if _seq_len(seg) > MAX_TOKENS:
+                continue
+            if MAX_STALENESS:
+                steps = [_eff_version(c["weight_version"]) for c in seg if c.get("weight_version") is not None]
+                if steps and step - min(steps) > int(MAX_STALENESS):
+                    continue
+            _EPISODE_OF[seg[0]["id"]] = calls[0]["id"]
+            _ACCUM_SEG_TRIAL[seg[0]["id"]] = trial
+            out.append((seg, a))
+            n += 1
+        if trial not in _LAB_LOGGED:
+            fr = lambda v: "n/a" if v is None else f"{v:.3f}"
+            line = (f"accum sel {trial} task {comp} t={raw['t']} candidates: "
+                    + "; ".join(f"{c['id']} val={c['val']} R_val={fr(r_val[c['id']])} R_test={fr(r_test[c['id']])}"
+                                for c in raw["cands"])
+                    + f" | nominee={raw['nominee']} best-val={ids[0]} case={case} A={a:+.3f} (weight {SEL_WEIGHT:g}, "
+                    f"no-nomination {SEL_NONOM_A:+g}) segments={n}")
+            _LAB_LOGGED[trial] = line
+            _log(line)
+    return out
+
+
+def _sel_batch_metrics(sel: list) -> dict:
+    """Selector episodes in the batch: count, mean A, share agreeing with the best-validation pick and mean
+    R_test(nominee) - R_test(best-val) (both over selectors that nominated)."""
+    nom = [x for x in sel if x.get("sel_nominated")]
+    return {"batch/sel_count": len(sel),
+            "batch/sel_A_mean": sum(x["sel_A"] for x in sel) / len(sel) if sel else 0.0,
+            "batch/sel_agree_frac": sum(x["sel_agree"] for x in nom) / len(nom) if nom else 0.0,
+            "batch/sel_gain_mean": sum(x["sel_gain"] for x in nom) / len(nom) if nom else 0.0,
+            "batch/sel_nominated_frac": len(nom) / len(sel) if sel else 0.0}
 
 
 def _accum_monitor(e: dict, directions: dict) -> dict:
@@ -1657,6 +1805,8 @@ def _episode_metrics(batch) -> dict:
     """Own reward (before the n-step return), length and budget of the batch's episodes."""
     eps = {_EPISODE_OF.get(seg[0]["id"], seg[0]["id"]) for seg, _ in batch}
     st = [_STATS[e] for e in eps if e in _STATS]
+    sel = [x for x in st if x.get("sel")]  # labsel: selector episodes get their own metrics
+    st = [x for x in st if not x.get("sel")]
     n = max(len(st), 1)
     return {
         "batch/own_reward": sum(x["reward"] for x in st) / n,
@@ -1664,6 +1814,7 @@ def _episode_metrics(batch) -> dict:
         "batch/over_budget_frac": sum(EPISODE_BUDGET > 0 and x["calls"] > EPISODE_BUDGET for x in st) / n,
         "batch/nstep_partial_frac": sum(x["partial"] for x in st) / n,
         **(_accum_batch_metrics(st, n) if REWARD == "lab_accum" else {}),
+        **(_sel_batch_metrics(sel) if REWARD == "lab_accum" and SEL_ON else {}),
     }
 
 

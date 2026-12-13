@@ -1,0 +1,16 @@
+#!/bin/bash
+# Smoke of labsel (scripts/port/run_labsel.sh at toy scale; docs/labsel/DESIGN.md): 1 pool node, 1 fleet host x 8
+# sandboxes, 2 small tasks, 8 experiments in flight (4 per task), LAB_TASK_QUOTA=3 so tasks retire after 3 experiments
+# and a selector trial runs per visit (from the 2nd visit on: it needs >= 2 submitted records), 10-min experiments,
+# 10-min selectors, batch 16, 2 training steps, short peer timeout. AUTO_STOP=0 by default: stop with
+#   NAME=labsel-smoke1 scripts/port/run_labsel_smoke.sh stop --services
+cd "$(dirname "$0")/../.." || exit 1
+export NAME=${NAME:-labsel-smoke1} POOL_SPEC=$PWD/configs/pool/msl-pool-labsel-smoke.json HPCSB_FLEET_SPEC=$PWD/configs/sandboxhost/msl-fleet-labsel-smoke.json
+export DISPATCH_TASKS=${DISPATCH_TASKS:-playground-series-s3e12,titanic} LAB_INFLIGHT=${LAB_INFLIGHT:-8} LAB_PER_TASK=${LAB_PER_TASK:-4}
+export LAB_TASK_QUOTA=${LAB_TASK_QUOTA:-3} LAB_TASK_GAP=${LAB_TASK_GAP:-30} LAB_EXP_MAX_SECONDS=${LAB_EXP_MAX_SECONDS:-600} LAB_EXP_MAX_ITER=${LAB_EXP_MAX_ITER:-40}
+export LAB_SEL_MAX_SECONDS=${LAB_SEL_MAX_SECONDS:-600} LAB_SEL_MAX_ITER=${LAB_SEL_MAX_ITER:-25}
+export SPOOL_LAB_PEER_TIMEOUT=${SPOOL_LAB_PEER_TIMEOUT:-300}
+export ROLLOUT_BATCH_SIZE=${ROLLOUT_BATCH_SIZE:-16} GLOBAL_BATCH_SIZE=${GLOBAL_BATCH_SIZE:-16} NUM_ROLLOUT=${NUM_ROLLOUT:-2}
+export SAVE_INTERVAL=${SAVE_INTERVAL:-1} WALLTIME=${WALLTIME:-06:00:00} AUTO_STOP=${AUTO_STOP:-0}
+export WANDB_EXP_NAME=${WANDB_EXP_NAME:-9b-labsel-smoke}
+exec scripts/port/run_labsel.sh "$@"
