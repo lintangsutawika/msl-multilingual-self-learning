@@ -12,7 +12,7 @@ Per run k: each column = mean over tasks (in %). Reported: mean +- SEM over the 
 as MLExpert's "mean +- SEM over 3 runs". Denominator: the tasks in spec/tasks.txt (20; MLE-bench Lite has 22 -- two
 Kaggle competitions could not be downloaded); --of 22 also prints the 22-task view (missing tasks = no medal).
 
-labsel evals (scripts/port/eval_lite_accum.sh with LAB_SELECTOR=1): the final answer is the selector's nominee, and
+labsel evals (scripts/port/eval_lite_lab.sh with LAB_SELECTOR=1): the final answer is the selector's nominee, and
 grade.json also holds "bestval" (the best-validation pick graded the same way). Such a run gets TWO rows: "<run>" (the
 selector's final answer) and "<run> [bestval]" (a trial without "bestval" counts as no valid submission in that row).
 They are separate arms, never combined (no max). --which final|bestval|both (default both) picks the rows.

@@ -2,6 +2,7 @@
 
     python3 scripts/port/make_lite_tasks.py [--validate off|on] [--agent-hours 12] [--max-steps 3000]
         [--cmd-minutes 30] [--cpus 20] [--memory-gb 220] [--gpu-stack torch|none] [--dst DIR] [--force]
+        [--lab-format [--parallel 4] [--selector] | --lab-phase]   (lab-format = eval_lite_lab.sh; lab-phase = legacy)
 
 Source: the low tier (MLE-bench Lite; 20 of its 22 competitions) of the fixed lab task tree
 /groups/.../msl/data/mlebench-tasks-lab (tiers.json), which stays untouched. Each task is hard-link copied
@@ -24,7 +25,7 @@ source is modified:
 Grading is unchanged (tests/test.sh): /workspace/predictions.csv on MLE-bench's private test answers -> score,
 medal, above_median, valid_submission in verifier/grade.json.
 
---accum --selector (labsel evals, docs/labsel/DESIGN.md; variant name suffix "-sel"): the lab's final answer
+--lab-format --selector (labsel evals, docs/labsel/DESIGN.md; variant name suffix "-sel"): the lab's final answer
 /workspace/predictions.csv is the selector's nominee, and the best-validation pick is written to
 /workspace/predictions_bestval.csv. tests/test.sh -> tests/test_final.sh (the original verifier, unchanged); the new
 tests/test.sh grades the best-validation pick first with the same verifier (the file swapped in as predictions.csv for
@@ -155,7 +156,7 @@ def render_toml(text: str, a, task: str) -> str:
 
 # labsel (--selector): grade predictions_bestval.csv too (grade.json "bestval"); the original verifier is test_final.sh.
 SEL_TEST_SH = r"""#!/usr/bin/env bash
-# labsel verifier (scripts/port/make_lite_tasks.py --accum --selector): grade the best-validation pick
+# labsel verifier (scripts/port/make_lite_tasks.py --lab-format --selector): grade the best-validation pick
 # (/workspace/predictions_bestval.csv) with the task's own verifier (tests/test_final.sh), then the final answer
 # (/workspace/predictions.csv, the selector's nominee); the first grade goes into grade.json as "bestval".
 set -uo pipefail
@@ -209,12 +210,15 @@ def main() -> int:
     ap.add_argument("--storage-gb", type=int, default=500)
     ap.add_argument("--gpu-stack", choices=("torch", "none"), default="torch")
     ap.add_argument("--tier", default="low")
-    ap.add_argument("--lab", action="store_true", help="lab-format variant (scripts/port/eval_lite_lab.sh): validate on; "
+    ap.add_argument("--lab-phase", "--lab", dest="lab", action="store_true", help="LEGACY lab3 phase-format variant "
+                    "(scripts/port/eval_lite_lab_phase.sh; --lab is the old spelling): validate on; "
                     "Resources section for parallel experiments sharing the GPU; --max-steps = per experiment")
-    ap.add_argument("--accum", action="store_true", help="accum-format lab variant (scripts/port/eval_lite_accum.sh): "
-                    "like --lab, with a Resources section for --parallel concurrent experiments of a continuous lab")
+    ap.add_argument("--lab-format", "--accum", dest="accum", action="store_true",
+                    help="lab-format variant (scripts/port/eval_lite_lab.sh; --accum is the old spelling): like "
+                    "--lab-phase, with a Resources section for --parallel concurrent experiments of a continuous lab. "
+                    "Variant dirs keep their old prefix \"accum-\" (stable names, prepared images and existing evals)")
     ap.add_argument("--parallel", type=int, default=4)
-    ap.add_argument("--selector", action="store_true", help="labsel (with --accum): also grade "
+    ap.add_argument("--selector", action="store_true", help="labsel (with --lab-format): also grade "
                     "/workspace/predictions_bestval.csv into grade.json \"bestval\" (variant suffix -sel)")
     ap.add_argument("--force", action="store_true", help="rebuild an existing variant")
     a = ap.parse_args()
@@ -223,7 +227,7 @@ def main() -> int:
     if a.lab:
         a.validate = "on"
     if a.selector and not a.accum:
-        sys.exit("--selector needs --accum")
+        sys.exit("--selector needs --lab-format")
     src = Path(a.src)
     name = (("accum-" if a.accum else "lab-" if a.lab else "") + f"{'noval' if a.validate == 'off' else 'val'}-{a.agent_hours:g}h{'-torch' if a.gpu_stack == 'torch' else ''}"
             + (f"-{a.max_steps}steps" if a.max_steps != (375 if a.lab else 3000) else "") + (f"-cmd{a.cmd_minutes}m" if a.cmd_minutes != 30 else "")

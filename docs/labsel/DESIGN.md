@@ -82,12 +82,18 @@ you submit, on test rows you never see") was false in training.
   batch/sel_gain_mean (R_test(nominee) − R_test(best-val), over nominating selectors), batch/sel_nominated_frac. The
   accum batch metrics (R_val/R_test means, fallback, frontier) are computed over experiments only.
 
-## 5. Eval (MLE-bench Lite, `LAB_CONTINUOUS=1`, scripts/port/eval_lite_accum.sh, `LAB_SELECTOR=1` default)
+## 5. Eval (MLE-bench Lite, `LAB_CONTINUOUS=1`, scripts/port/eval_lite_lab.sh, `LAB_SELECTOR=1` default)
+- Naming (user, 2026-12-13): the eval format formerly called "accum format" is the **lab format**:
+  scripts/port/eval_lite_lab.sh (was eval_lite_accum.sh), job `evlb-<name>`, pool `msl-pool-litelab-<name>`, fleet
+  `sbh-litelab-<name>`, run names e.g. `litelab-9b-base`, `litelab-q36-base`; `make_lite_tasks.py --lab-format`
+  (`--accum` still accepted; variant dirs keep their `accum-` prefix so existing variants and prepared images stay
+  valid). The old lab3 phase format (K then M) is LEGACY: scripts/port/eval_lite_lab_phase.sh (was eval_lite_lab.sh),
+  job `evlp-<name>`, pool `msl-pool-litelabphase-<name>`, fleet `sbh-litelabphase-<name>`, `--lab-phase` (`--lab`).
 - The continuous run reserves `LAB_SEL_MAX_SECONDS` and `LAB_SEL_MAX_ITER` from `LAB_TOTAL_SECONDS` /
   `LAB_TOTAL_STEPS` for experiments (`continuous_cfg`); at the end ONE selector runs over the run's own record.
 - `/workspace/predictions.csv` = the nominee's submitted file; `/workspace/predictions_bestval.csv` = the
   best-validation pick (the selection's best_val). No nomination (or < 2 candidates) → both are the best-val pick.
-- Task variant `make_lite_tasks.py --accum --selector` (name suffix `-sel`): tests/test.sh grades
+- Task variant `make_lite_tasks.py --lab-format --selector` (name suffix `-sel`): tests/test.sh grades
   predictions_bestval.csv with the original verifier (tests/test_final.sh, unchanged; the file is swapped in as
   predictions.csv for that run and put back), then predictions.csv; grade.json gets `"bestval"` with the same fields
   (score, valid_submission, medal, above_median, thresholds, val_score). Identical files are graded once.
