@@ -95,13 +95,13 @@ cat > "$SPEC/protocol.txt" <<EOT
 eval $NAME (accum lab format): $CKPT_LOG as v$VER; tasks $TV ($NT tasks) x $RUNS runs; validate ON (cap $VCAP), record starts empty
 continuous lab: up to $PAR experiments at once sharing the sandbox (1 GPU), ${EXP_S}s / $ITER steps per experiment, ${TOTAL_S}s and
   $STEPS steps per run; final = best submitted record by validation score; harbor agent timeout ${AGENT_S}s (x$MULT), trial kill ${TRIAL_TO}s
-  terminal cap $(( CMDMIN * 60 ))s, llm timeout ${LLM_TO}s (0 = 60), condenser 120, 16-char dirs, $(( 20 / PAR )) threads per experiment
+  terminal cap $(( CMDMIN * 60 ))s, llm timeout ${LLM_TO}s (0 = 60), condenser 120, 16-char dirs, $(( 20 / PAR )) threads per experiment, ${LAB_NUDGES:-2} not-submitted nudges per experiment
 sandboxes: fleet $SPEC/fleet.json ($HOSTS rt_HF hosts x $SLOTS, 1 GPU + 20 CPUs + 220 GB each), $INFLIGHT in flight; walltime $WALL
 EOT
 cat "$SPEC/protocol.txt"
 
 env SANDBOX=hpcsb DISPATCH_LAB=1 DISPATCH_LAB_RECORD=0 DISPATCH_LAB_SCHED=0 LAB_FINAL=best \
-  LAB_CONTINUOUS=1 LAB_PARALLEL="$PAR" LAB_TOTAL_SECONDS="$TOTAL_S" LAB_TOTAL_STEPS="$STEPS" LAB_THREADS=$(( 20 / PAR )) \
+  LAB_CONTINUOUS=1 LAB_NUDGES="${LAB_NUDGES:-2}" LAB_PARALLEL="$PAR" LAB_TOTAL_SECONDS="$TOTAL_S" LAB_TOTAL_STEPS="$STEPS" LAB_THREADS=$(( 20 / PAR )) \
   LAB_EXP_MAX_ITER="$ITER" LAB_EXP_MAX_SECONDS="$EXP_S" LAB_MEMORY_MB=225280 LAB_VALIDATE=on LAB_VALIDATE_CAP="$VCAP" \
   LAB_MIN_FIELD_CHARS="${LAB_MIN_FIELD_CHARS:-20}" LAB_DIR_CODE_LEN="${LAB_DIR_CODE_LEN:-16}" \
   LAB_DIRECTIONS="$TV/metric_directions.json" RUN_NAME="$NAME" DISPATCH_STOP_AFTER_VALIDATES=0 \

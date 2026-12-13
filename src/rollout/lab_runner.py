@@ -86,6 +86,10 @@ def lab_prompt(instruction: str, d: Path, seconds: float | None = None) -> str:
         rules = re.sub(r"\b\d+ CPUs?\b", f"{os.environ['LAB_CPUS']} CPUs", rules)
     if os.environ.get("LAB_MEMORY_MB"):
         rules = re.sub(r"\b\d+ ?GB RAM\b", f"{int(os.environ['LAB_MEMORY_MB']) // 1024} GB RAM", rules)
+    if os.environ.get("LAB_CONTINUOUS") == "1":  # MLE-bench Lite rules written for one agent per run
+        rules = re.sub(r"(?m)^- Improve on your prior best[^\n]*\n?", "", rules)
+        rules = re.sub(r"Only the submitted `?(?:/workspace/)?predictions\.csv`? is graded",
+                       "Only the file you submit with `experiments submit` is graded", rules).strip()
     if novalidate:
         rules = re.sub(r"(?m)^- [^\n]*validat[^\n]*\n?(?:  [^\n]*\n?)*", "", rules).rstrip()
         rules += "\n- The answers and the grader are not accessible to you. Do not look for, read, or reconstruct them."
@@ -171,6 +175,12 @@ def _count_calls(conv) -> int:
         return 0
 
 
+NUDGE = ("You ended without submitting, so this experiment's work is not in the lab record yet. It has about "
+         "{minutes} minutes and {steps} steps left. Continue it: finish testing your idea, then submit once with "
+         "`experiments submit <file.csv> --entry <script> --hypothesis \"...\" --summary \"...\" --details \"...\" "
+         "--conclusion \"...\" --tags a,b`. If you do not submit, your work is lost to the lab.")
+
+
 def run_experiment(tag, d, prompt, model, api_key, base_url, trial, logs_dir, results, max_iter=None, max_seconds=None):
     """The experiment = one conversation. It ends when the agent submits (`experiments submit` writes d/.submitted;
     a watcher pauses the conversation), stops on its own, or hits LAB_EXP_MAX_SECONDS / LAB_EXP_MAX_ITER. Without a
@@ -181,7 +191,7 @@ def run_experiment(tag, d, prompt, model, api_key, base_url, trial, logs_dir, re
     log = logs_dir / tag
     log.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    status, calls, ended_by = "ok", 0, "agent"
+    status, calls, ended_by, nudges = "ok", 0, "agent", 0
     try:
         agent = make_agent(model, api_key, base_url, exp=d.name)
         conv = Conversation(agent=agent, workspace=str(d),
@@ -204,6 +214,23 @@ def run_experiment(tag, d, prompt, model, api_key, base_url, trial, logs_dir, re
         threading.Thread(target=watch, daemon=True).start()
         conv.send_message(prompt)
         conv.run()
+        # LAB_NUDGES (evals): the agent ended the conversation without submitting while time and steps remain ->
+        # tell it what is left and continue the SAME conversation (steps count across continuations).
+        cap = int(max_iter or os.environ.get("LAB_EXP_MAX_ITER", "100"))
+        t_end = t0 + float(max_seconds or os.environ.get("LAB_EXP_MAX_SECONDS", "5400"))
+        while (nudges < int(os.environ.get("LAB_NUDGES") or 0) and "r" not in why
+               and not (d / ".submitted").exists()):
+            left_s, left_it = t_end - time.time(), cap - _count_calls(conv)
+            if left_s < float(os.environ.get("LAB_NUDGE_MIN_SECONDS") or 180) or left_it < int(os.environ.get("LAB_NUDGE_MIN_STEPS") or 5):
+                break
+            nudges += 1
+            print(f"[lab] {tag}: nudge {nudges} (no submission; {left_s / 60:.0f} min, {left_it} steps left)", flush=True)
+            try:
+                conv.max_iteration_per_run = left_it
+            except Exception:
+                pass
+            conv.send_message(NUDGE.format(minutes=max(1, round(left_s / 60)), steps=left_it))
+            conv.run()
         done.set()
         timer.cancel()
         ended_by = why.get("r", "agent")
@@ -225,7 +252,8 @@ def run_experiment(tag, d, prompt, model, api_key, base_url, trial, logs_dir, re
             print(f"[lab] no-submission record failed: {e}", flush=True)
     ids = publish(d, tag, trial, logs_dir)
     results[tag] = {"dir": str(d), "seconds": secs, "status": status, "submitted": submitted,
-                    "ended_by": ended_by if not submitted else "submit", "calls": calls, "records": ids}
+                    "ended_by": ended_by if not submitted else "submit", "calls": calls, "records": ids,
+                    "nudges": nudges}
     print(f"[lab] experiment done in {secs}s ({status}; {'submitted' if submitted else 'no submission'}, "
           f"ended by {results[tag]['ended_by']})", flush=True)
 
