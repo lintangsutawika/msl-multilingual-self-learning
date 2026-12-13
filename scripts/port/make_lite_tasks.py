@@ -74,6 +74,16 @@ LAB_RESOURCES = """# Resources
 - At most {steps} agent steps (tool calls) per experiment.
 """
 
+ACCUM_RESOURCES = """# Resources
+
+- Hardware: one NVIDIA H200 GPU (141 GB), {cpus} CPU cores and {mem} GB of RAM, shared by the lab's experiments: up to
+  {parallel} run at the same time on this machine and the SAME GPU. Keep your GPU memory to about 1/{parallel} of it
+  (~{gpu_gb} GB) and your CPU use to about 1/{parallel} of the cores (e.g. n_jobs={threads}, num_workers<={threads}).
+- Software: Python 3.12 with pandas, numpy, scipy and scikit-learn{torch}.
+  Install anything else with `pip install <package>` (internet access is available).
+- At most {steps} agent steps (tool calls) per experiment.
+"""
+
 VAL_WORKFLOW_NOTE = """
 {resources}"""
 
@@ -87,7 +97,12 @@ def render_instruction(text: str, a) -> str:
                            torch=(", and PyTorch / torchvision / torchaudio with CUDA (they use the GPU)"
                                   if a.gpu_stack == "torch" else
                                   "; `pip install torch torchvision` installs CUDA builds that use the GPU"))
-    if a.lab:
+    if a.accum:
+        res = ACCUM_RESOURCES.format(cpus=a.cpus, mem=a.memory_gb, steps=a.max_steps, parallel=a.parallel,
+                                     gpu_gb=141 // a.parallel, threads=max(1, a.cpus // a.parallel),
+                                     torch=(", and PyTorch / torchvision / torchaudio with CUDA (they use the GPU)"
+                                            if a.gpu_stack == "torch" else ""))
+    elif a.lab:
         res = LAB_RESOURCES.format(cpus=a.cpus, mem=a.memory_gb, steps=a.max_steps,
                                    torch=(", and PyTorch / torchvision / torchaudio with CUDA (they use the GPU)"
                                           if a.gpu_stack == "torch" else ""))
@@ -151,12 +166,17 @@ def main() -> int:
     ap.add_argument("--tier", default="low")
     ap.add_argument("--lab", action="store_true", help="lab-format variant (scripts/port/eval_lite_lab.sh): validate on; "
                     "Resources section for parallel experiments sharing the GPU; --max-steps = per experiment")
+    ap.add_argument("--accum", action="store_true", help="accum-format lab variant (scripts/port/eval_lite_accum.sh): "
+                    "like --lab, with a Resources section for --parallel concurrent experiments of a continuous lab")
+    ap.add_argument("--parallel", type=int, default=4)
     ap.add_argument("--force", action="store_true", help="rebuild an existing variant")
     a = ap.parse_args()
+    if a.accum:
+        a.lab = True
     if a.lab:
         a.validate = "on"
     src = Path(a.src)
-    name = (("lab-" if a.lab else "") + f"{'noval' if a.validate == 'off' else 'val'}-{a.agent_hours:g}h{'-torch' if a.gpu_stack == 'torch' else ''}"
+    name = (("accum-" if a.accum else "lab-" if a.lab else "") + f"{'noval' if a.validate == 'off' else 'val'}-{a.agent_hours:g}h{'-torch' if a.gpu_stack == 'torch' else ''}"
             + (f"-{a.max_steps}steps" if a.max_steps != (375 if a.lab else 3000) else "") + (f"-cmd{a.cmd_minutes}m" if a.cmd_minutes != 30 else "")
             + (f"-{a.cpus}cpu-{a.memory_gb}gb" if (a.cpus, a.memory_gb) != (20, 220) else ""))
     dst = Path(a.dst or src.parent / "mlebench-tasks-lite" / name)

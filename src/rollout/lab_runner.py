@@ -57,11 +57,11 @@ def _sections(instruction: str) -> dict[str, str]:
     return out
 
 
-def lab_prompt(instruction: str, d: Path) -> str:
+def lab_prompt(instruction: str, d: Path, seconds: float | None = None) -> str:
     """One experiment's prompt: lab_template.md filled from the task's instruction sections and lab_workflow.md.
-    Identical for every experiment (only the record's contents differ)."""
+    Identical for every experiment (only the record's contents differ), except the time when `seconds` is given."""
     pd = _prompt_dir()
-    minutes = max(1, round(float(os.environ.get("LAB_EXP_MAX_SECONDS", "5400")) / 60))
+    minutes = max(1, round(float(seconds if seconds is not None else os.environ.get("LAB_EXP_MAX_SECONDS", "5400")) / 60))
     direction = "lower" if os.environ.get("LAB_LOWER_IS_BETTER") == "1" else "higher"
     novalidate = os.environ.get("LAB_VALIDATE", "on") == "off"
     # LAB_VALIDATE=off: no validation oracle; the prompt never mentions `validate` (lab_workflow_noval.md, rules lines
@@ -106,7 +106,7 @@ def _thread_env() -> dict:
     """LAB_CPUS (the sandbox's CPU share; hpc-sandbox applies no CPU limit, every pod sees all host cores): cap the
     thread pools of the common libraries (BLAS/OpenMP, joblib/loky, torch, polars) to it, so n_jobs=-1 and friends do
     not oversubscribe a host shared by many experiments."""
-    n = os.environ.get("LAB_CPUS")
+    n = os.environ.get("LAB_THREADS") or os.environ.get("LAB_CPUS")  # LAB_THREADS: per-experiment share (continuous)
     if not n:
         return {}
     return {k: n for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_MAX_THREADS",
@@ -171,7 +171,7 @@ def _count_calls(conv) -> int:
         return 0
 
 
-def run_experiment(tag, d, prompt, model, api_key, base_url, trial, logs_dir, results):
+def run_experiment(tag, d, prompt, model, api_key, base_url, trial, logs_dir, results, max_iter=None, max_seconds=None):
     """The experiment = one conversation. It ends when the agent submits (`experiments submit` writes d/.submitted;
     a watcher pauses the conversation), stops on its own, or hits LAB_EXP_MAX_SECONDS / LAB_EXP_MAX_ITER. Without a
     submit it gets a minimal `no-submission` record. The record is then published (store + logs)."""
@@ -185,13 +185,13 @@ def run_experiment(tag, d, prompt, model, api_key, base_url, trial, logs_dir, re
     try:
         agent = make_agent(model, api_key, base_url, exp=d.name)
         conv = Conversation(agent=agent, workspace=str(d),
-                            max_iteration_per_run=int(os.environ.get("LAB_EXP_MAX_ITER", "100")))
+                            max_iteration_per_run=int(max_iter or os.environ.get("LAB_EXP_MAX_ITER", "100")))
         why = {}
 
         def stop(reason):
             why.setdefault("r", reason)
             conv.pause()
-        timer = threading.Timer(float(os.environ.get("LAB_EXP_MAX_SECONDS", "5400")), stop, args=("time",))
+        timer = threading.Timer(float(max_seconds or os.environ.get("LAB_EXP_MAX_SECONDS", "5400")), stop, args=("time",))
         timer.daemon = True
         timer.start()
         done = threading.Event()
@@ -295,6 +295,69 @@ def choose_final(store: list[dict]) -> dict | None:
 EXP_TAG = "exp"  # the experiment's name in logs/submissions (one experiment per trial)
 
 
+def plan_next(now: float, t_end: float, running: int, used_steps: int, reserved_steps: int, cfg: dict):
+    """Continuous mode: (max_iter, max_seconds) for a new experiment, or None if none may start now. Pure.
+    A new experiment needs a free slot, at least min_start_seconds of the run left and at least min_start_steps of the
+    step budget not used or reserved by running experiments; it gets at most exp_iter steps and exp_seconds, cut to
+    what is left (minus a minute for publishing)."""
+    left_s = t_end - now
+    left_steps = cfg["total_steps"] - used_steps - reserved_steps
+    if running >= cfg["parallel"] or left_s < cfg["min_start_seconds"] or left_steps < cfg["min_start_steps"]:
+        return None
+    return min(cfg["exp_iter"], left_steps), max(60.0, min(cfg["exp_seconds"], left_s - 60.0))
+
+
+def continuous_cfg() -> dict:
+    env = os.environ.get
+    return {"parallel": int(env("LAB_PARALLEL") or 4), "total_seconds": float(env("LAB_TOTAL_SECONDS") or 41400),
+            "total_steps": int(env("LAB_TOTAL_STEPS") or 3000), "exp_seconds": float(env("LAB_EXP_MAX_SECONDS") or 3600),
+            "exp_iter": int(env("LAB_EXP_MAX_ITER") or 200), "min_start_seconds": float(env("LAB_MIN_START_SECONDS") or 900),
+            "min_start_steps": int(env("LAB_MIN_START_STEPS") or 20), "stagger": float(env("LAB_START_STAGGER") or 0)}
+
+
+def run_continuous(instruction, model, api_key, base_url, trial, logs_dir, results, cfg=None, runner=None,
+                   clock=time.time, sleep=time.sleep):
+    """LAB_CONTINUOUS=1 (MLE-bench Lite lab eval): one trial = one task's lab for LAB_TOTAL_SECONDS. Keeps up to
+    LAB_PARALLEL experiments running in this sandbox (sharing its GPU, CPUs and RAM); whenever one ends, starts the next
+    while time and the LAB_TOTAL_STEPS step budget allow (plan_next). Every finished experiment is published to the
+    store at once, so later experiments see it with `experiments list`. Returns the experiment tags in start order."""
+    cfg = cfg or continuous_cfg()
+    runner = runner or run_experiment
+    t_end = clock() + cfg["total_seconds"]
+    threads, reserved, order = {}, {}, []
+    used = 0
+    while True:
+        for tag, th in list(threads.items()):
+            if not th.is_alive():
+                th.join()
+                threads.pop(tag)
+                calls = (results.get(tag) or {}).get("calls") or 0
+                used += calls if calls else min(reserved[tag], 1)
+                reserved.pop(tag)
+        plan = plan_next(clock(), t_end, len(threads), used, sum(reserved.values()), cfg)
+        if plan is not None:
+            it, secs = plan
+            tag = f"exp{len(order) + 1:02d}"
+            d = Path(f"/workspace/exp_{_code()}")
+            reserved[tag] = it
+            order.append(tag)
+            th = threading.Thread(target=runner, args=(tag, d, lab_prompt(instruction, d, secs), model, api_key, base_url,
+                                                       trial, logs_dir, results),
+                                  kwargs={"max_iter": it, "max_seconds": secs}, daemon=True)
+            th.start()
+            threads[tag] = th
+            print(f"[lab] start {tag} ({len(threads)} running; {it} steps, {secs / 60:.0f} min; "
+                  f"{used} steps used, {cfg['total_steps'] - used - sum(reserved.values())} unreserved)", flush=True)
+            if cfg["stagger"]:
+                sleep(cfg["stagger"])
+            continue
+        if not threads:
+            break
+        sleep(5)
+    print(f"[lab] continuous run done: {len(order)} experiment(s), {used} steps", flush=True)
+    return order
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--instruction", required=True)
@@ -319,16 +382,25 @@ def main():
         "code_file_max_mb": float(env("LAB_CODE_FILE_MAX_MB") or 2),
         "submission_max_mb": float(env("LAB_SUBMISSION_MAX_MB") or 500)}))
     archive = _read_records(LAB_DIR / "archive")  # the task's finished experiments (snapshot taken at trial start)
-    print(f"[lab] trial {trial}: one experiment; the record holds {len(archive)} finished experiment(s)", flush=True)
-    d = Path(f"/workspace/exp_{_code()}")
     results: dict = {}
-    run_experiment(EXP_TAG, d, lab_prompt(a.instruction, d), model, api_key, base_url, trial, logs_dir, results)
-    publish(d, EXP_TAG, trial, logs_dir)  # safety net: anything still staged
+    continuous = env("LAB_CONTINUOUS") == "1"
+    if continuous:
+        print(f"[lab] trial {trial}: continuous lab {continuous_cfg()}; the record holds {len(archive)} finished "
+              f"experiment(s)", flush=True)
+        run_continuous(a.instruction, model, api_key, base_url, trial, logs_dir, results)
+        for r in results.values():  # safety net: anything still staged
+            publish(Path(r["dir"]), None, trial, None)
+    else:
+        print(f"[lab] trial {trial}: one experiment; the record holds {len(archive)} finished experiment(s)", flush=True)
+        d = Path(f"/workspace/exp_{_code()}")
+        run_experiment(EXP_TAG, d, lab_prompt(a.instruction, d), model, api_key, base_url, trial, logs_dir, results)
+        publish(d, EXP_TAG, trial, logs_dir)  # safety net: anything still staged
     store = _read_records(LAB_DIR / "store")
     final = choose_final(store) if env("LAB_FINAL", "best") == "best" else None
     keep = ("id", "seq", "status", "score", "signed", "sha256")
     Path(a.trajectory_path).write_text(json.dumps({
-        "lab": True, "accum": True, "async": True, "trial": trial, "experiments": results, "store": store,
+        "lab": True, "accum": True, "async": not continuous, "continuous": continuous, "trial": trial,
+        "experiments": results, "store": store,
         "archive": [{k: r.get(k) for k in keep} for r in archive], "final": final}, indent=1))
     print(f"[lab] done: {len(store)} record(s) ({sum(r.get('status') == 'submitted' for r in store)} submitted)",
           flush=True)

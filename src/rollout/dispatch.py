@@ -124,7 +124,10 @@ LAB = os.environ.get("DISPATCH_LAB") == "1"  # one trial = one task's lab round 
 LAB_RECORD = LAB and os.environ.get("DISPATCH_LAB_RECORD", "1") == "1"
 LAB_AE = ("LAB_EXP_MAX_ITER", "LAB_CPUS", "LAB_MEMORY_MB", "LAB_VALIDATE", "LAB_EXP_MAX_SECONDS", "LAB_DIR_CODE_LEN", "LAB_MIN_FIELD_CHARS",
           "LAB_VALIDATE_CAP", "LAB_KEEP_MAX_MB", "LAB_CODE_MAX_MB", "LAB_CODE_FILE_MAX_MB", "LAB_SUBMISSION_MAX_MB",
-          "LAB_FINAL", "LAB_WORKFLOW")
+          "LAB_FINAL", "LAB_WORKFLOW", "LAB_CONTINUOUS", "LAB_PARALLEL", "LAB_TOTAL_SECONDS", "LAB_TOTAL_STEPS",
+          "LAB_MIN_START_SECONDS", "LAB_MIN_START_STEPS", "LAB_THREADS", "LAB_START_STAGGER")
+# DISPATCH_LAB_SCHED=0: plain task x rounds order (evals: one trial per task run) instead of the LabScheduler.
+LAB_SCHED = LAB and os.environ.get("DISPATCH_LAB_SCHED", "1") == "1"
 
 
 def lab_lower(task: str) -> bool:
@@ -452,7 +455,7 @@ def main() -> int:
     pending = trials()
     sched = None
     n_lab = [0]
-    if LAB:
+    if LAB_SCHED:
         per = int(os.environ.get("LAB_PER_TASK", "4"))
         exp_s = float(os.environ.get("LAB_EXP_MAX_SECONDS", "3600"))
         sched = LabScheduler(tasks, a.max_concurrent, per, int(os.environ.get("LAB_TASK_QUOTA", str(2 * per))),
