@@ -90,6 +90,11 @@ def lab_prompt(instruction: str, d: Path, seconds: float | None = None) -> str:
         rules = re.sub(r"(?m)^- Improve on your prior best[^\n]*\n?", "", rules)
         rules = re.sub(r"Only the submitted `?(?:/workspace/)?predictions\.csv`? is graded",
                        "Only the file you submit with `experiments submit` is graded", rules).strip()
+        # The answers are not in the sandbox (the validation grader runs on the host), so a warning against reading
+        # them is moot; the real risk with internet access is outside solutions/labels (MLE-bench's cheating rule).
+        rules = re.sub(r"(?m)^- \*\*Never read or use the hidden answers\*\*[^\n]*\n(?:  [^\n]*\n?)*", "", rules).strip()
+        rules += ("\n- Do not look up or use other people's solutions, predictions or labels for this competition (e.g. from "
+                  "the internet), and do not hand-label data; use only `/workspace/public/` (installing packages is fine).")
     if novalidate:
         rules = re.sub(r"(?m)^- [^\n]*validat[^\n]*\n?(?:  [^\n]*\n?)*", "", rules).rstrip()
         rules += "\n- The answers and the grader are not accessible to you. Do not look for, read, or reconstruct them."

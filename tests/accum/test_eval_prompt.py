@@ -15,6 +15,8 @@ Do it.
 single agent workflow
 
 # Rules
+- **Never read or use the hidden answers**: they are held out and strictly off-limits. Only `validate <file.csv>`
+  grades against them, and it returns only a score. Reading the answers is cheating.
 - Only the submitted `predictions.csv` is graded; each validate call is logged.
 - Install any packages you need with `pip install <package>`.
 - Improve on your prior best validation score across the run.
@@ -37,12 +39,15 @@ def test_eval_rules_rewritten(lr, monkeypatch):
     assert "Improve on your prior best" not in text
     assert "Only the file you submit with `experiments submit` is graded; each validate call is logged." in text
     assert "pip install" in text
+    assert "Never read or use the hidden answers" not in text and "Reading the answers is cheating" not in text
+    assert "Do not look up or use other people's solutions, predictions or labels for this competition" in text
 
 
 def test_training_rules_unchanged(lr, monkeypatch):
     monkeypatch.delenv("LAB_CONTINUOUS", raising=False)
     text = lr.lab_prompt(RULES, Path("/workspace/exp_x"), 3600)
     assert "Improve on your prior best validation score across the run." in text
+    assert "Never read or use the hidden answers" in text
 
 
 class NudgeConv:
