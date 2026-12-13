@@ -254,6 +254,10 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
         *(["--ae", f"TERMINAL_MAX_TIMEOUT={a.terminal_max_timeout}"] if a.terminal_max_timeout else []),
         *(["--ae", f"LLM_TIMEOUT={a.llm_timeout}"] if a.llm_timeout else []),
         *(["--agent-timeout-multiplier", str(a.agent_timeout_multiplier)] if a.agent_timeout_multiplier else []),
+        # DISPATCH_ENV_BUILD_MULT: harbor waits this x the task's environment start timeout (600 s) for a sandbox, e.g.
+        # while fleet hosts are still queued, instead of failing the trial (lost runs in lite-accum1-s80).
+        *(["--environment-build-timeout-multiplier", os.environ["DISPATCH_ENV_BUILD_MULT"]]
+          if os.environ.get("DISPATCH_ENV_BUILD_MULT") else []),
         *mounts,
         "--job-name", trial,
         "-o", str(a.jobs_dir), "-y",
