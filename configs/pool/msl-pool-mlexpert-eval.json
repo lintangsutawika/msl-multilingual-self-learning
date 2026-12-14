@@ -1,0 +1,52 @@
+{
+  "pool_id": "msl-pool-mlexpert-eval",
+  "state_root": "/groups/gai51740/aci18914wh/msl/pools",
+  "sif": "/home/aci18914wh/mho-model-harness-optimization/miles.sif",
+  "python": "python3",
+  "binds": [
+    "/groups",
+    "/groups/gai51740/aci18914wh/msl/pools/.emptyroot:/root"
+  ],
+  "router_args": {
+    "policy": "cache_aware"
+  },
+  "policy": {
+    "id": "0",
+    "path": "/groups/gai51740/aci18914wh/msl/base/hf/MLExpert",
+    "base_model": "/groups/gai51740/aci18914wh/msl/base/hf/MLExpert"
+  },
+  "spec": {
+    "nodes": 1,
+    "gpus_per_node": 8,
+    "tp": 1,
+    "served_name": "mlexpert",
+    "max_context": 262144,
+    "engine_args": {
+      "tool-call-parser": "qwen3_coder",
+      "enable-metrics": true
+    },
+    "launcher": {
+      "kind": "pbs",
+      "queue": "R9920261300",
+      "account": "gai51740",
+      "resource_type": "rt_HF",
+      "walltime": "14:00:00",
+      "name_prefix": "mslp"
+    }
+  },
+  "msl": {
+    "router_api_key": false,
+    "request_defaults": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "chat_template_kwargs": {
+        "preserve_thinking": true
+      }
+    },
+    "llm_timeout": 300
+  },
+  "_comment": "InternScience/MLExpert (Qwen3.6-35B-A3B fine-tune, arXiv 2610.22344) eval pool: same engines and sampling as msl-pool-q36-eval (no presence penalty) for a like-for-like comparison with the 35B base",
+  "startup_timeout": 2400
+}

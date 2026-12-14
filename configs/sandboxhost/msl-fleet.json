@@ -1,0 +1,28 @@
+{
+ "_comment": "MSL sandbox hosts (docs/port/sandbox-fleet.md). Each host is an rt_HC job (32 cores, ~320 GB) running harnessforge's sandboxhost daemon; HpcSandboxEnvironment places lab-round pods on it when HPCSB_FLEET_SPEC points here. A lab round runs 8 sub-agents training ML models and is given 64 GB (LAB_MEMORY_MB), so 4 pods per host; 16 hosts = 64 concurrent rounds. Copy this file, change fleet_id (sbh-msl-<run>) and hosts per run; never reuse another project's fleet_id. launcher.extra_args umask=022: batch jobs default to umask 027, which makes the pods' /etc/resolv.conf and /etc/hosts 0640, so the task's unprivileged agent user cannot resolve names.",
+ "fleet_id": "sbh-msl",
+ "state_root": "~/hf-dev/sandboxhosts/state",
+ "hosts": 16,
+ "slots_per_host": 4,
+ "lease_s": 900,
+ "python": "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python",
+ "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-dppo/src",
+ "provider_options": {
+  "image_cache": "/groups/gai51740/aci18914wh/msl/hpc-sandbox-images/cache",
+  "max_starting": 8,
+  "fakeroot": true,
+  "allow_network_none": true
+ },
+ "launcher": {
+  "kind": "pbs",
+  "queue": "R9920261300",
+  "account": "gai51740",
+  "resource_type": "rt_HC",
+  "walltime": "72:00:00",
+  "name_prefix": "mslsbh",
+  "extra_args": [
+   "-W",
+   "umask=022"
+  ]
+ }
+}

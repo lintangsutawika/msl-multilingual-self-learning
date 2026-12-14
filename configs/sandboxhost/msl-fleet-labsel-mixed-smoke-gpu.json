@@ -1,0 +1,38 @@
+{
+ "_comment": "labsel mixed-pool smoke: GPU pool, 1 rt_HF host restricted to GPUs 0-1 x 4 = 8 sandboxes, so the smoke's GPU trials share GPUs; shared-GPU sandboxes (harnessforge-labselgpu: gpu_pinning sandboxes_per_gpu 4): every H200 holds 4 one-experiment sandboxes, each with its own 5 NUMA-local CPUs (20 per GPU, 160 of the node's 192) and a 55 GB memory watchdog (LAB_GPU_MEMORY_MB=56320: 32 x 55 = 1760 GB), /dev/shm 16 GB; nvidia-smi/CUDA see the one GPU as device 0. umask 022 required.",
+ "fleet_id": "sbh-msl-labsel-mixed-smoke-gpu",
+ "state_root": "~/hf-dev/sandboxhosts/state",
+ "hosts": 1,
+ "slots_per_host": 8,
+ "lease_s": 900,
+ "python": "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python",
+ "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-labselgpu/src",
+ "provider_options": {
+  "image_cache": "/groups/gai51740/aci18914wh/msl/hpc-sandbox-images/cache",
+  "max_starting": 8,
+  "fakeroot": true,
+  "allow_network_none": true,
+  "gpu": "nv",
+  "shm_mb": 16384
+ },
+ "gpu_pinning": {
+  "cpus_per_sandbox": 5,
+  "sandboxes_per_gpu": 4,
+  "gpus": [
+   0,
+   1
+  ]
+ },
+ "launcher": {
+  "kind": "pbs",
+  "queue": "R9920261300",
+  "account": "gai51740",
+  "resource_type": "rt_HF",
+  "walltime": "06:00:00",
+  "name_prefix": "mslsbhg",
+  "extra_args": [
+   "-W",
+   "umask=022"
+  ]
+ }
+}

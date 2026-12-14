@@ -1,0 +1,54 @@
+{
+ "pool_id": "msl-pool-q36-cc",
+ "state_root": "/groups/gai51740/aci18914wh/msl/pools",
+ "sif": "/home/aci18914wh/mho-model-harness-optimization/miles.sif",
+ "python": "python3",
+ "binds": [
+  "/groups",
+  "/groups/gai51740/aci18914wh/msl/pools/.emptyroot:/root"
+ ],
+ "router_args": {
+  "policy": "cache_aware"
+ },
+ "policy": {
+  "id": "0",
+  "path": "/groups/gai51740/aci18914wh/msl/base/hf/Qwen3.6-35B-A3B",
+  "base_model": "/groups/gai51740/aci18914wh/msl/base/hf/Qwen3.6-35B-A3B"
+ },
+ "spec": {
+  "nodes": 1,
+  "gpus_per_node": 8,
+  "tp": 1,
+  "served_name": "qwen3.6-35B-A3B",
+  "max_context": 262144,
+  "engine_args": {
+   "reasoning-parser": "qwen3",
+   "tool-call-parser": "qwen3_coder",
+   "enable-metrics": true
+  },
+  "launcher": {
+   "kind": "pbs",
+   "queue": "R9920261300",
+   "account": "gai51740",
+   "resource_type": "rt_HF",
+   "walltime": "14:00:00",
+   "name_prefix": "mslp"
+  }
+ },
+ "msl": {
+  "router_api_key": false,
+  "request_defaults": {
+   "temperature": 1.0,
+   "top_p": 0.95,
+   "top_k": 20,
+   "min_p": 0.0,
+   "presence_penalty": 1.5,
+   "chat_template_kwargs": {
+    "preserve_thinking": true
+   }
+  },
+  "llm_timeout": 300
+ },
+ "_comment": "Qwen3.6-35B-A3B base pool for the Claude Code harness (scripts/port/eval_lite_cc.sh): same engines and sampling as msl-pool-mlexpert-cc (MLExpert model card: reasoning parser qwen3, qwen3_coder tools, context 262144, temperature 1.0 / top_p 0.95 / top_k 20 / min_p 0 / presence_penalty 1.5)",
+ "startup_timeout": 2400
+}

@@ -18,20 +18,43 @@ while the trainer kept stepping on the few long trials still alive) pauses new t
 task_queue/ the trainer writes, and honor dispatch_ctl.json (pause / max in flight).
 
     python src/rollout/dispatch.py --run-dir <MSL_STORE>/rollout --tasks aerial-cactus-identification
+
+Stopping: SIGTERM (scripts/rollout.sh's cleanup, qdel) starts no new trials, passes SIGTERM to every running trial
+(`timeout` relays it to harbor, which stops the trial's sandbox) and exits once they are gone or after
+DISPATCH_STOP_GRACE seconds (default 60). A file <run-dir>/STOP drains instead: no new trials, the running ones finish.
+
+Env (service port, docs/port/README.md): MSL_VENV (python env whose bin/harbor runs the trials; default <repo>/.venv),
+DISPATCH_HARBOR (the harbor executable itself, e.g. a fake one for load tests), MSL_DOTENV (the .env with the verifier
+keys; default <repo>/.env), DISPATCH_LAUNCH_BATCH (at most this many launches per tick, 0 = no limit: a burst of
+hundreds of harbor starts at once is CPU-bound on the client node), DISPATCH_TICK (seconds per loop, default 15),
+DISPATCH_STATUS_SECS (a status line every this many seconds, default 300).
 """
 import argparse
+import hashlib
 import json
 import os
 import random
 import urllib.request
+import shutil
 import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # python < 3.11
+    tomllib = None
+
 REPO = Path(__file__).resolve().parents[2]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))  # src.rollout.lab_record
+VENV = Path(os.environ.get("MSL_VENV") or REPO / ".venv")
+HARBOR = os.environ.get("DISPATCH_HARBOR") or str(VENV / "bin" / "harbor")
+DOTENV = Path(os.environ.get("MSL_DOTENV") or REPO / ".env")
 
 
 def read_env(path: Path) -> dict:
@@ -91,36 +114,426 @@ def fresh_validates(spool: Path) -> int:
     return n
 
 
-def launch(task: str, trial: str, ep: dict, a, logs: Path) -> subprocess.Popen:
-    base = f"{ep['RELAY_URL'].rstrip('/')}/sessions/{trial}/v1"
-    env = dict(os.environ)
+LAB = os.environ.get("DISPATCH_LAB") == "1"  # one trial = one task's lab round (src/rollout/lab_runner.py)
+# Asynchronous accumulating lab (docs/accum/DESIGN.md): one trial = one experiment. Each task keeps a persistent
+# record, runs/<run>/records/<task>/ (src/rollout/lab_record.py); an experiment starts from a snapshot of it (its record
+# index t = the snapshot's record count, kept in runs/<run>/lab_index/<trial>.json) and its record is merged back as
+# soon as its trial ends. DISPATCH_LAB_RECORD=0 turns the record off (every experiment starts from an empty record,
+# e.g. evals). Scheduling (LabScheduler): LAB_INFLIGHT (= --max-concurrent) experiments in flight, ~LAB_PER_TASK per
+# active task, started at least LAB_TASK_GAP seconds apart per task; a task leaves the active set after LAB_TASK_QUOTA
+# experiments and the next task of the shuffled list takes its place.
+LAB_RECORD = LAB and os.environ.get("DISPATCH_LAB_RECORD", "1") == "1"
+LAB_AE = ("LAB_EXP_MAX_ITER", "LAB_CPUS", "LAB_MEMORY_MB", "LAB_VALIDATE", "LAB_EXP_MAX_SECONDS", "LAB_DIR_CODE_LEN", "LAB_MIN_FIELD_CHARS",
+          "LAB_VALIDATE_CAP", "LAB_KEEP_MAX_MB", "LAB_CODE_MAX_MB", "LAB_CODE_FILE_MAX_MB", "LAB_SUBMISSION_MAX_MB",
+          "LAB_FINAL", "LAB_WORKFLOW", "LAB_CONTINUOUS", "LAB_PARALLEL", "LAB_TOTAL_SECONDS", "LAB_TOTAL_STEPS",
+          "LAB_MIN_START_SECONDS", "LAB_MIN_START_STEPS", "LAB_THREADS", "LAB_START_STAGGER",
+          "LAB_NUDGES", "LAB_NUDGE_MIN_SECONDS", "LAB_NUDGE_MIN_STEPS",
+          "LAB_SELECTOR", "LAB_SEL_MAX_ITER", "LAB_SEL_MAX_SECONDS", "LAB_SEL_TOP_M")
+# DISPATCH_LAB_SCHED=0: plain task x rounds order (evals: one trial per task run) instead of the LabScheduler.
+LAB_SCHED = LAB and os.environ.get("DISPATCH_LAB_SCHED", "1") == "1"
+# LAB_SELECTOR=1 with the record and the scheduler (training, docs/labsel/DESIGN.md): when a task leaves the active set
+# after its quota of experiments in a visit, and once that visit's experiments have all finished (so the record holds
+# them), ONE selector trial runs on a snapshot of the task's record (LAB_MODE=selector in the sandbox; trial id
+# <task>__<time>sel<n>; runs/<run>/sel_index/<trial>.json instead of lab_index). It nominates one of the top
+# LAB_SEL_TOP_M submitted experiments; merge_selection stores the result host-side in runs/<run>/selections/<trial>.json
+# (not an experiment record). Skipped when the record holds fewer than 2 submitted, scored experiments.
+LAB_SEL = LAB_RECORD and LAB_SCHED and os.environ.get("LAB_SELECTOR") == "1"
+SEL_MARK = "sel"
+
+
+def is_selector(trial: str) -> bool:
+    import re as _re
+    return bool(_re.search(rf"__\d{{10}}{SEL_MARK}\d+$", trial))
+
+
+# Mixed GPU/CPU sandboxes (docs/labsel/DESIGN.md §8). HPCSB_FLEET_SPEC_GPU names a second fleet whose sandboxes share
+# GPUs (LAB_GPU_SHARE experiments per GPU, harnessforge gpu_pinning sandboxes_per_gpu); the tasks in LAB_GPU_TASKS (JSON
+# {task: reason}, base/gpu_tasks_dojo.json) run there, from their variant tree DISPATCH_TASKS_DIR_GPU (CUDA PyTorch
+# image, shared-GPU hardware text: scripts/port/make_gpu_tasks.py), with the GPU sandbox's resources (LAB_GPU_CPUS,
+# LAB_GPU_MEMORY_MB, LAB_GPU_THREADS) instead of LAB_CPUS / LAB_MEMORY_MB. Every other task, and every selector trial,
+# runs on HPCSB_FLEET_SPEC as before. LAB_INFLIGHT_GPU / LAB_INFLIGHT_CPU cap each pool's trials in flight (0 = only
+# the overall LAB_INFLIGHT), so GPU tasks never queue beyond the GPU slots: the scheduler then picks a CPU task.
+class Pools:
+    """Which sandbox pool ("gpu" | "cpu") a trial runs in, its task dir and env overrides, and per-pool caps."""
+
+    def __init__(self, env, tasks_dir, gpu_tasks=()):
+        self.gpu_fleet = env.get("HPCSB_FLEET_SPEC_GPU") or None
+        self.gpu_tasks = set(gpu_tasks) if self.gpu_fleet else set()
+        self.tasks_dir = str(tasks_dir)
+        self.gpu_dir = env.get("DISPATCH_TASKS_DIR_GPU") or self.tasks_dir
+        self.cap = {"gpu": int(env.get("LAB_INFLIGHT_GPU") or 0), "cpu": int(env.get("LAB_INFLIGHT_CPU") or 0)}
+        cpus = env.get("LAB_GPU_CPUS") or "5"
+        self.gpu_env = {"HPCSB_FLEET_SPEC": self.gpu_fleet, "LAB_CPUS": cpus,
+                        "LAB_MEMORY_MB": env.get("LAB_GPU_MEMORY_MB") or "56320",
+                        "LAB_THREADS": env.get("LAB_GPU_THREADS") or cpus}
+
+    @staticmethod
+    def load_tasks(path) -> dict:
+        """LAB_GPU_TASKS file: {task: reason} (keys starting with "_" are comments)."""
+        d = json.loads(Path(path).read_text())
+        return {k: v for k, v in d.items() if not k.startswith("_")}
+
+    def pool(self, task: str, selector: bool = False) -> str:
+        return "gpu" if not selector and task in self.gpu_tasks else "cpu"  # selectors train nothing: CPU
+
+    def task_dir(self, task: str, selector: bool = False) -> Path:
+        return REPO / (self.gpu_dir if self.pool(task, selector) == "gpu" else self.tasks_dir) / task
+
+    def overrides(self, pool: str) -> dict:
+        return dict(self.gpu_env) if pool == "gpu" else {}
+
+    def room(self, pool: str, running_in: dict) -> bool:
+        """running_in: {pool: trials in flight}. False when the pool's own cap is reached."""
+        c = self.cap.get(pool, 0)
+        return not c or running_in.get(pool, 0) < c
+
+
+def sel_candidates(archive: Path) -> int:
+    """Submitted, scored experiments in a task's record (the selector needs at least 2)."""
+    n = 0
+    for f in archive.glob("*/record.json"):
+        try:
+            r = json.loads(f.read_text())
+        except Exception:
+            continue
+        if r.get("status") == "submitted" and (r.get("score") is not None or r.get("self_score") is not None):
+            n += 1
+    return n
+
+
+def lab_lower(task: str) -> bool:
+    """Metric direction for the lab's `experiments` ranking, from LAB_DIRECTIONS (the trainer's METRIC_DIRECTIONS)."""
+    try:
+        return json.load(open(os.environ["LAB_DIRECTIONS"])).get(task) == "lower"
+    except Exception:
+        return False
+
+
+HPCSB = os.environ.get("SANDBOX") == "hpcsb"  # trials in hpc-sandbox pods (this node, or a fleet) instead of SAIL
+HPCSB_ENV = "src.sandbox.hpc_sandbox_env:HpcSandboxEnvironment"
+MSL_IMAGES = "/groups/gai51740/aci18914wh/msl/hpc-sandbox-images"
+
+
+# Mounted-data tasks (MLE-bench split suite, built with --mount-data; scripts/port/make_lab_tasks.py): task.toml
+# [metadata] public_data is bind-mounted read-only at /workspace/public (on the shared /groups, so also on fleet hosts),
+# and `validate` grades on THIS node: one validate_host.py per trial (the validation answers and the score key never
+# enter the sandbox), behind a unix socket (src.sandbox.uds_forward) that the pod reaches as upstream http://val:8080;
+# the pod's /etc/msl-validate/endpoint is copied in with the fleet route (HPCSB_UPLOAD_REWRITTEN). As in
+# scripts/port/oracle_suite.sh. MSL_GRADER_PY / MSL_VALIDATE_HOST: the grader env (the image's MLE-bench revision).
+GRADER_PY = os.environ.get("MSL_GRADER_PY") or str(Path.home() / "msl-mlebench/src/benchmarks/mlebench/prepare/.venv/bin/python")
+VALIDATE_HOST = os.environ.get("MSL_VALIDATE_HOST") or str(Path.home() / "msl-mlebench/src/benchmarks/mlebench/validate_host.py")
+HELPERS: dict[str, list[subprocess.Popen]] = {}  # trial -> its host grader + socket forwarder
+
+
+def task_meta(tdir: Path) -> dict:
+    if tomllib is None:
+        return {}
+    try:
+        return tomllib.loads((tdir / "task.toml").read_text()).get("metadata") or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def mounted_data(tdir: Path) -> str | None:
+    pub = task_meta(tdir).get("public_data")
+    return pub if pub and Path(pub).is_dir() else None
+
+
+def stop_helpers(trial: str) -> None:
+    for h in HELPERS.pop(trial, []):
+        if h.poll() is None:
+            h.terminate()
+            try:
+                h.wait(5)
+            except subprocess.TimeoutExpired:
+                h.kill()
+
+
+def host_grader(task: str, trial: str, tdir: Path, meta: dict, run_dir: Path, sock_dir: Path) -> tuple[str, str]:
+    """Start the trial's validate grader on this node; return (HPCSB_UPSTREAMS entry, HPCSB_UPLOAD_REWRITTEN entry)."""
+    comp = meta.get("competition_id") or task
+    ep = run_dir / ".endpoints" / trial
+    (ep / "host").mkdir(parents=True, exist_ok=True)
+    (ep / "pod").mkdir(parents=True, exist_ok=True)
+    for d in (run_dir / ".endpoints", ep, ep / "host", ep / "pod"):
+        d.chmod(0o700)
+    (ep / "host" / "endpoint").unlink(missing_ok=True)
+    vdir = run_dir / "validate"
+    vdir.mkdir(exist_ok=True)
+    procs = HELPERS.setdefault(trial, [])
+    procs.append(subprocess.Popen(
+        [GRADER_PY, VALIDATE_HOST, "--competition", comp, "--answers", meta["val_answers"],
+         "--key", str(tdir / "environment" / "score_key"), "--endpoint-dir", str(ep / "host"),
+         "--log", str(vdir / f"{trial}.jsonl")],
+        stdout=open(vdir / f"{trial}.server.log", "w"), stderr=subprocess.STDOUT, start_new_session=True))
+    deadline = time.time() + 180
+    while not (ep / "host" / "endpoint").is_file():
+        if procs[0].poll() is not None or time.time() > deadline:
+            raise RuntimeError(f"host grader for {trial} did not start (see {vdir}/{trial}.server.log)")
+        time.sleep(0.5)
+    url, token = (ep / "host" / "endpoint").read_text().split()
+    port = url.rsplit(":", 1)[1].split("/")[0]
+    # short path: the fleet relay appends to it (AF_UNIX 108-byte limit)
+    sock = sock_dir / f"v{hashlib.md5(trial.encode()).hexdigest()[:10]}.sock"
+    sock.unlink(missing_ok=True)
+    procs.append(subprocess.Popen([sys.executable, "-m", "src.sandbox.uds_forward", str(sock), f"127.0.0.1:{port}"],
+                                  cwd=REPO, env={**os.environ, "PYTHONPATH": str(REPO)},
+                                  stdout=open(vdir / f"{trial}.fwd.log", "w"), stderr=subprocess.STDOUT,
+                                  start_new_session=True))
+    deadline = time.time() + 30
+    while not sock.exists():
+        if procs[1].poll() is not None or time.time() > deadline:
+            raise RuntimeError(f"validate socket for {trial} did not come up (see {vdir}/{trial}.fwd.log)")
+        time.sleep(0.2)
+    old = os.umask(0o077)
+    try:
+        (ep / "pod" / "endpoint").write_text(f"http://val:8080/ {token}\n")
+    finally:
+        os.umask(old)
+    return f"val={sock}@8080", f"{ep / 'pod' / 'endpoint'}:/etc/msl-validate/endpoint"
+
+
+def launch(task: str, trial: str, ep: dict, a, logs: Path, selector: bool = False) -> subprocess.Popen:
+    # SAIL: the agent calls the public Modal relay. hpc-sandbox: the pod reaches the local forwarder as the upstream
+    # "llm" (HPCSB_UPSTREAMS = llm=<unix socket>@<port>), so AGENT_URL is http://llm:<port>.
+    base = f"{(ep['AGENT_URL'] if HPCSB else ep['RELAY_URL']).rstrip('/')}/sessions/{trial}/v1"
+    pools = getattr(a, "pools", None)
+    pool = pools.pool(task, selector) if pools else "cpu"
+    ov = pools.overrides(pool) if pools else {}  # the GPU pool's fleet and sandbox resources
+    penv = {**os.environ, **ov}
+    env = dict(penv)
+    if HPCSB:
+        env["HPCSB_UPSTREAMS"] = ep["HPCSB_UPSTREAMS"]
+        env.setdefault("HPCSB_PREPARED_DIR", f"{MSL_IMAGES}/prepared")   # scripts/hpcsb/build_prepared.py
+        env.setdefault("HPC_SANDBOX_IMAGE_CACHE", f"{MSL_IMAGES}/cache")
+        # HPCSB_FLEET_SPEC (inherited): pods on a sandbox-host fleet (docs/port/sandbox-fleet.md); the start cap is then
+        # this node's share of setup work only (each host caps its own pod starts), so allow more at once.
+        env.setdefault("HPCSB_MAX_STARTING", "32" if env.get("HPCSB_FLEET_SPEC") else "8")
     # Task verifiers need KAGGLE_USERNAME/KAGGLE_KEY and SAIL_API_KEY; take them from the
     # repo .env (never printed). Values already in the environment win.
-    for k, v in read_env(REPO / ".env").items():
+    for k, v in read_env(DOTENV).items():
         env.setdefault(k, v)
     env["SAIL_API_KEY"] = env.get("SAIL_API_KEY") or env.get("SAIL_KEY", "")
     env["PYTHONPATH"] = f"{REPO}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(REPO)  # -a src.rollout...
+    tdir = pools.task_dir(task, selector) if pools else REPO / a.tasks_dir / task
+    pub = mounted_data(tdir)
+    mlist = []
+    if pub:
+        mlist.append({"type": "bind", "source": pub, "target": "/workspace/public", "read_only": True})
+        meta = task_meta(tdir)
+        if meta.get("val_answers"):
+            up, upl = host_grader(task, trial, tdir, meta, a.run_dir, a.sock_dir)
+            env["HPCSB_UPSTREAMS"] = ";".join(x for x in (env.get("HPCSB_UPSTREAMS"), up) if x)
+            env["HPCSB_UPLOAD_REWRITTEN"] = ";".join(x for x in (env.get("HPCSB_UPLOAD_REWRITTEN"), upl) if x)
+    if LAB_RECORD:
+        from src.rollout.lab_record import snapshot
+        snap = a.run_dir / "record_snapshots" / trial
+        n = snapshot(a.run_dir / "records" / task, snap)
+        mlist.append({"type": "bind", "source": str(snap), "target": "/var/lib/msl-lab/.archive-mount", "read_only": True})
+        idx = a.run_dir / ("sel_index" if selector else "lab_index")  # selectors are not experiments (spool)
+        idx.mkdir(exist_ok=True)
+        (idx / f"{trial}.json").write_text(json.dumps({"task": task, "t": n, "started": round(time.time(), 1),
+                                                       "snapshot": sorted(p.name for p in snap.iterdir())}))
+        log(f"{trial}: record snapshot t={n}" + (" (selector)" if selector else ""))
+    mounts = ["--mounts", json.dumps(mlist)] if mlist else []
     cmd = [
-        str(REPO / ".venv" / "bin" / "harbor"), "run",
-        "-p", str(REPO / a.tasks_dir / task),
-        "-a", a.agent, "-m", f"litellm_proxy/{a.model}",
-        "-e", "sail.harbor:SailboxEnvironment",
+        HARBOR, "run",
+        "-p", str(tdir),
+        "-a", ("src.rollout.openhands_agent:LabOpenHandsSDK" if LAB else a.agent), "-m", f"litellm_proxy/{a.model}",
+        *([x for k in LAB_AE if penv.get(k) for x in ("--ae", f"{k}={penv[k]}")] if LAB else []),
+        # One experiment per sandbox: LAB_MEMORY_MB (memory watchdog) and LAB_CPUS (reported CPU count; hpc-sandbox
+        # applies no CPU limit, the runner caps thread pools to it instead).
+        *(["--ae", "LAB_MODE=selector"] if selector else []),
+        *(["--ae", f"LAB_LOWER_IS_BETTER={int(lab_lower(task))}",
+           "--override-memory-mb", str(int(penv.get("LAB_MEMORY_MB", "16384")))] if LAB else []),
+        *(["--override-cpus", penv["LAB_CPUS"]] if LAB and penv.get("LAB_CPUS") else []),
+        "-e", HPCSB_ENV if HPCSB else "sail.harbor:SailboxEnvironment",
         "-n", "1",
         "--ae", f"LLM_API_KEY={ep['RELAY_SECRET']}",
         "--ae", f"LLM_BASE_URL={base}",
         "--ae", f"LLM_MODEL=litellm_proxy/{a.model}",
         "--ae", f"MAX_ITERATIONS={a.max_iterations}",
+        # DISPATCH_AGENT_ENV=K1,K2: pass these dispatcher env vars to the in-sandbox agent (e.g. LITE_AUTO_CONTINUE)
+        *[x for k in os.environ.get("DISPATCH_AGENT_ENV", "").split(",") if k and k in os.environ
+          for x in ("--ae", f"{k}={os.environ[k]}")],
         *(["--ae", f"CONDENSER_MAX_EVENTS={a.condenser_max_events}"] if a.condenser_max_events else []),
         *(["--ae", f"TERMINAL_MAX_TIMEOUT={a.terminal_max_timeout}"] if a.terminal_max_timeout else []),
         *(["--ae", f"LLM_TIMEOUT={a.llm_timeout}"] if a.llm_timeout else []),
         *(["--agent-timeout-multiplier", str(a.agent_timeout_multiplier)] if a.agent_timeout_multiplier else []),
+        # DISPATCH_ENV_BUILD_MULT: harbor waits this x the task's environment start timeout (600 s) for a sandbox, e.g.
+        # while fleet hosts are still queued, instead of failing the trial (lost runs in lite-accum1-s80).
+        *(["--environment-build-timeout-multiplier", os.environ["DISPATCH_ENV_BUILD_MULT"]]
+          if os.environ.get("DISPATCH_ENV_BUILD_MULT") else []),
+        *mounts,
         "--job-name", trial,
         "-o", str(a.jobs_dir), "-y",
     ]
     out = open(logs / f"{trial}.log", "w")
-    log(f"start {trial} (task {task}) -> {base}")
+    log(f"start {trial} (task {task}{', pool ' + pool if pools and pools.gpu_tasks else ''}) -> {base}")
     return subprocess.Popen(["timeout", str(a.trial_timeout), *cmd], cwd=REPO, env=env,
                             stdout=out, stderr=subprocess.STDOUT)
+
+
+def merge_record(trial: str, a):
+    """Merge a finished experiment's record into its task's archive at once (a stub no-submission record if it made
+    model calls but left none); drop its snapshot (in the background; returns that Future)."""
+    from src.rollout.lab_record import merge
+    task = trial.split("__")[0]
+    try:
+        idx = json.loads((a.run_dir / "lab_index" / f"{trial}.json").read_text())
+    except Exception:
+        idx = {}
+    spool = Path(read_env(a.run_dir / "endpoint.env").get("SPOOL_DIR") or a.run_dir / "spool") / f"{trial}.jsonl"
+    made_calls = spool.is_file() and spool.stat().st_size > 0
+    try:
+        merge(a.run_dir / "records" / task, a.jobs_dir / trial, trial, log=log, t=idx.get("t"), stub=made_calls)
+    except Exception as e:  # a failed merge loses one experiment's record, never the dispatcher
+        log(f"record merge {trial} FAILED: {type(e).__name__}: {e}")
+    return _CLEANUP.submit(shutil.rmtree, a.run_dir / "record_snapshots" / trial, ignore_errors=True)
+
+
+# The main loop is serial, and with LAB_RECORD each launch hard-links the task's whole archive into a snapshot (cp -al)
+# and each finished trial deletes its snapshot, both on Lustre and both growing with the archive. In accum1 (~150
+# records per task after 12 h) that was ~2.7 s per launch + ~2.6 s per delete, ~75% of the loop: launches fell behind
+# and experiments in flight dropped from ~155 to ~70-90 of 160. So the deletes run in the background (nothing waits
+# for them) and the launches of one batch run concurrently (DISPATCH_LAUNCH_THREADS, default 8; 1 = one by one).
+_CLEANUP = ThreadPoolExecutor(max_workers=2, thread_name_prefix="snapshot-rm")
+LAUNCH_THREADS = max(1, int(os.environ.get("DISPATCH_LAUNCH_THREADS", "8") or 1))
+
+
+class SelectorQueue:
+    """Tasks whose visit ended (LabScheduler.retired), each waiting for that visit's experiments to finish; then ONE
+    selector trial is due for it. Pure bookkeeping (no I/O)."""
+
+    def __init__(self):
+        self.wait: list[tuple[str, set]] = []
+
+    def add(self, retired) -> None:
+        for task, trials in retired:
+            self.wait.append((task, set(trials)))
+
+    def ready(self, running) -> str | None:
+        """Pop and return the first waiting task none of whose visit's trials is still running, else None."""
+        run = set(running)
+        for i, (task, trials) in enumerate(self.wait):
+            if not trials & run:
+                self.wait.pop(i)
+                return task
+        return None
+
+
+def merge_selection(trial: str, a) -> dict | None:
+    """Store a finished selector trial's selection (its <trial dir>/*/agent/selection.json) host-side in
+    runs/<run>/selections/<trial>.json with the task and the snapshot's record index t; drop its snapshot. Never an
+    experiment record (no stub either)."""
+    task = trial.split("__")[0]
+    out = None
+    try:
+        idx = json.loads((a.run_dir / "sel_index" / f"{trial}.json").read_text())
+    except Exception:
+        idx = {}
+    sel = None
+    for f in sorted(a.jobs_dir.glob(f"{trial}/*/agent/selection.json")):
+        try:
+            sel = json.loads(f.read_text())
+        except Exception as e:
+            log(f"selection {trial}: unreadable {f}: {e}")
+    if sel is not None:
+        try:
+            out = {**sel, "trial": trial, "task": task, "t": idx.get("t"), "merged_at": round(time.time(), 1)}
+            d = a.run_dir / "selections"
+            d.mkdir(exist_ok=True)
+            tmp = d / f".{trial}.tmp"
+            tmp.write_text(json.dumps(out, indent=1))
+            os.replace(tmp, d / f"{trial}.json")
+            log(f"selection {trial}: nominee {sel.get('nominee')} best-val {sel.get('best_val')} of "
+                f"{[c.get('id') for c in sel.get('candidates') or []]}" + (f" (skipped: {sel['skipped']})" if sel.get("skipped") else ""))
+        except Exception as e:
+            log(f"selection {trial}: store FAILED: {type(e).__name__}: {e}")
+    else:
+        log(f"selection {trial}: no selection.json came back")
+    shutil.rmtree(a.run_dir / "record_snapshots" / trial, ignore_errors=True)
+    return out
+
+
+class LabScheduler:
+    """Which task the next experiment runs on. Keeps ceil(inflight / per_task) tasks active, each with up to per_task
+    experiments in flight, started at least `gap` seconds apart (staggered: the experiments of a task never start
+    together, so they see different records). A task leaves the active set once `quota` experiments were started in
+    this visit; the next task of the (reshuffled each pass) task list takes its place, so every task is visited and
+    revisits continue its archive."""
+
+    def __init__(self, tasks, inflight, per_task, quota, gap, rng=random, gpu_tasks=(), gpu_frac=None):
+        self.tasks, self.per_task, self.quota, self.gap, self.rng = list(tasks), per_task, quota, gap, rng
+        self.n_active = max(1, min(len(self.tasks), -(-inflight // max(1, per_task))))
+        self.order: list[str] = []
+        self.active: dict[str, dict] = {}
+        self.retired: list[tuple[str, list[str]]] = []  # (task, trial ids of its finished visit), for selectors
+        # Oversampling (mixed pools): GPU-pool tasks hold gpu_frac of the active set (LAB_GPU_TASK_FRAC) while any is
+        # left to rotate in, instead of their natural share; each kind is drawn from its own reshuffled order.
+        self.gpu_tasks = {t for t in gpu_tasks if t in set(self.tasks)} if gpu_frac is not None else set()
+        self.gpu_target = round(gpu_frac * self.n_active) if self.gpu_tasks else 0
+        self.orders: dict[bool, list[str]] = {True: [], False: []}
+        self.visits = {True: 0, False: 0}  # visits started per kind (gpu: True)
+
+    def note(self, task: str, trial: str) -> None:
+        """Record the trial just started for task (pick's answer) as part of its current visit."""
+        if task in self.active:
+            self.active[task].setdefault("trials", []).append(trial)
+
+    def pop_retired(self) -> list[tuple[str, list[str]]]:
+        out, self.retired = self.retired, []
+        return out
+
+    def _next_task(self):
+        for _ in range(2 * len(self.tasks) + 1):
+            if not self.order:
+                self.order = self.rng.sample(self.tasks, len(self.tasks))
+            t = self.order.pop(0)
+            if t not in self.active:
+                return t
+        return None
+
+    def _next_of(self, gpu: bool):
+        kind = [t for t in self.tasks if (t in self.gpu_tasks) == gpu]
+        for _ in range(2 * len(kind) + 1):
+            if not self.orders[gpu]:
+                self.orders[gpu] = self.rng.sample(kind, len(kind))
+                if not kind:
+                    return None
+            t = self.orders[gpu].pop(0)
+            if t not in self.active:
+                return t
+        return None
+
+    def share(self) -> tuple[int, int]:
+        """(GPU-pool tasks in the active set, active tasks)."""
+        return sum(t in self.gpu_tasks for t in self.active), len(self.active)
+
+    def pick(self, inflight_by_task: dict, now: float, ok=None):
+        """The task of the next experiment, or None. ok(task) -> False excludes a task for now (its pool is full)."""
+        for t in [t for t, v in self.active.items() if v["started"] >= self.quota]:
+            self.retired.append((t, list(self.active[t].get("trials") or [])))
+            del self.active[t]
+        while len(self.active) < self.n_active:
+            if self.gpu_tasks:
+                want = self.share()[0] < self.gpu_target
+                t = self._next_of(want)
+                t = t if t is not None else self._next_of(not want)
+            else:
+                t = self._next_task()
+            if t is None:
+                break
+            self.active[t] = {"started": 0, "last": float("-inf")}
+            self.visits[t in self.gpu_tasks] += 1
+        cands = [t for t, v in self.active.items()
+                 if inflight_by_task.get(t, 0) < self.per_task and now - v["last"] >= self.gap and (ok is None or ok(t))]
+        if not cands:
+            return None
+        t = min(cands, key=lambda x: (inflight_by_task.get(x, 0), self.active[x]["last"]))
+        self.active[t]["started"] += 1
+        self.active[t]["last"] = now
+        return t
 
 
 def main() -> int:
@@ -162,7 +575,11 @@ def main() -> int:
     # to set umask 022 before starting the dispatcher; set it here for every launcher.
     os.umask(0o022)
 
+    if HPCSB and os.environ.get("HPCSB_FLEET_SPEC"):
+        log(f"sandboxes on fleet {os.environ['HPCSB_FLEET_SPEC']} (local slots: {os.environ.get('HPCSB_LOCAL_SLOTS', '0')})")
     run_dir = Path(a.run_dir)
+    a.run_dir = run_dir
+    a.sock_dir = Path(f"/dev/shm/msl-val-{os.getpid()}")
     ep = read_env(run_dir / "endpoint.env")
     if not ep.get("RELAY_URL") or not ep.get("RELAY_SECRET"):
         log(f"no endpoint in {run_dir}/endpoint.env")
@@ -171,7 +588,7 @@ def main() -> int:
     logs = run_dir / "dispatch_logs"
     a.jobs_dir.mkdir(parents=True, exist_ok=True)
     logs.mkdir(parents=True, exist_ok=True)
-    if not (read_env(REPO / ".env").get("SAIL_KEY") or os.environ.get("SAIL_API_KEY")):
+    if not HPCSB and not (read_env(DOTENV).get("SAIL_KEY") or os.environ.get("SAIL_API_KEY")):
         log("no SAIL key (SAIL_KEY in .env or SAIL_API_KEY)")
         return 1
 
@@ -180,11 +597,36 @@ def main() -> int:
     tasks = []
     names = ([d.name for d in sorted((REPO / a.tasks_dir).iterdir()) if (d / "task.toml").is_file()]
              if a.tasks == "all" else [x for x in a.tasks.split(",") if x])
+    # DISPATCH_EXCLUDE=task1,task2: skip these tasks (e.g. time-series forecasting tasks whose validation split is not
+    # comparable to their Kaggle leaderboard, so leaderboard percentiles saturate).
+    _excl = {x for x in os.environ.get("DISPATCH_EXCLUDE", "").split(",") if x}
+    names = [t for t in names if t not in _excl]
+    gpu_tasks = Pools.load_tasks(os.environ["LAB_GPU_TASKS"]) if os.environ.get("LAB_GPU_TASKS") else {}
+    pools = a.pools = Pools(os.environ, a.tasks_dir, gpu_tasks)
+    if pools.gpu_fleet:
+        for t in sorted(pools.gpu_tasks & set(names)):
+            if not (pools.task_dir(t) / "task.toml").is_file():
+                log(f"WARNING {t}: listed in LAB_GPU_TASKS but not in {pools.gpu_dir}; it runs on the CPU pool")
+                pools.gpu_tasks.discard(t)
+        log(f"pools: gpu fleet {pools.gpu_fleet} (tasks {pools.gpu_dir}, {pools.gpu_env['LAB_CPUS']} CPUs, "
+            f"{int(pools.gpu_env['LAB_MEMORY_MB']) // 1024} GB, {pools.gpu_env['LAB_THREADS']} threads; cap "
+            f"{pools.cap['gpu'] or '-'}) for {len(pools.gpu_tasks & set(names))} task(s); cpu fleet "
+            f"{os.environ.get('HPCSB_FLEET_SPEC')} (cap {pools.cap['cpu'] or '-'}) for the rest and all selectors")
+    elif gpu_tasks:
+        log("LAB_GPU_TASKS set but no HPCSB_FLEET_SPEC_GPU: every task runs on the CPU pool")
     for t in names:
-        if (REPO / a.tasks_dir / t / "environment" / "public").is_dir():
+        if (pools.task_dir(t) / "environment" / "public").is_dir():
+            tasks.append(t)
+        elif mounted_data(pools.task_dir(t)):
+            if not HPCSB:
+                log(f"skip {t}: mounted public data needs SANDBOX=hpcsb")
+                continue
             tasks.append(t)
         else:
-            log(f"skip {t}: no baked data at {a.tasks_dir}/{t}/environment/public")
+            log(f"skip {t}: no baked data at {a.tasks_dir}/{t}/environment/public and no task.toml public_data")
+    if any(mounted_data(pools.task_dir(t)) for t in tasks):
+        a.sock_dir.mkdir(parents=True, exist_ok=True)
+        a.sock_dir.chmod(0o700)
     if not tasks:
         log("no runnable tasks")
         return 1
@@ -208,15 +650,102 @@ def main() -> int:
             r += 1
 
     pending = trials()
+    sched = None
+    n_lab = [0]
+    if LAB_SCHED:
+        per = int(os.environ.get("LAB_PER_TASK", "4"))
+        exp_s = float(os.environ.get("LAB_EXP_MAX_SECONDS", "3600"))
+        frac = float(os.environ.get("LAB_GPU_TASK_FRAC", "0.4"))
+        sched = LabScheduler(tasks, a.max_concurrent, per, int(os.environ.get("LAB_TASK_QUOTA", str(2 * per))),
+                             float(os.environ.get("LAB_TASK_GAP", str(exp_s / max(1, per)))),
+                             gpu_tasks=pools.gpu_tasks, gpu_frac=frac if pools.gpu_tasks and frac > 0 else None)
+        if sched.gpu_tasks:
+            log(f"lab: GPU-pool tasks: {len(sched.gpu_tasks)} of {len(tasks)} ({len(sched.gpu_tasks) / len(tasks):.0%}); "
+                f"target {sched.gpu_target} of {sched.n_active} active tasks (LAB_GPU_TASK_FRAC {frac:g})")
+        log(f"lab: {a.max_concurrent} experiments in flight, {sched.n_active} active tasks x {per}, quota "
+            f"{sched.quota} per visit, {sched.gap:.0f}s between starts of a task"
+            + (f"; a selector per visit (top {os.environ.get('LAB_SEL_TOP_M') or 5}, "
+               f"{os.environ.get('LAB_SEL_MAX_ITER') or 25} steps, {os.environ.get('LAB_SEL_MAX_SECONDS') or 900}s)" if LAB_SEL else ""))
+
+    selq = SelectorQueue()  # tasks whose visit ended -> one selector trial once the visit's experiments finished
+    n_sel = [0]
+
+    pool_of: dict[str, str] = {}  # trial -> its pool
+    n_pool = {"gpu": 0, "cpu": 0}  # trials started per pool
+
+    def running_in() -> dict:
+        out = {"gpu": 0, "cpu": 0}
+        for t in running:
+            out[pool_of.get(t, "cpu")] += 1
+        return out
+
+    def inflight_by_task() -> dict:
+        out: dict = {}
+        for t in running:
+            if is_selector(t):
+                continue  # a selector is not one of the task's experiments
+            k = t.split("__")[0]
+            out[k] = out.get(k, 0) + 1
+        return out
     if a.seed is not None:
         random.seed(a.seed)
+    spool_dir = Path(ep.get("SPOOL_DIR") or run_dir / "spool")
+    stop_file = run_dir / "STOP"
+    grace = float(os.environ.get("DISPATCH_STOP_GRACE", "60"))
+    batch = int(os.environ.get("DISPATCH_LAUNCH_BATCH", "0") or 0)
+    tick = float(os.environ.get("DISPATCH_TICK", "15"))
+    status_secs = float(os.environ.get("DISPATCH_STATUS_SECS", "300"))
+    stopping = {"sig": False}
+
+    def on_term(signum, frame):
+        stopping["sig"] = True
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    n_started = n_done = 0
+    last_status = time.time()
+    draining = False
     running: dict[str, subprocess.Popen] = {}
     early_stopped: set[str] = set()
     started: dict[str, float] = {}
     exhausted = False
     paused = False
     fast_fails, hold_until = 0, 0.0
+    launcher = ThreadPoolExecutor(max_workers=LAUNCH_THREADS, thread_name_prefix="launch")
     while not exhausted or running:
+        if stopping["sig"]:
+            log(f"SIGTERM: stopping {len(running)} running trial(s) (grace {grace:.0f}s)")
+            for p in running.values():
+                if p.poll() is None:
+                    p.send_signal(signal.SIGTERM)
+            deadline = time.time() + grace
+            while time.time() < deadline and any(p.poll() is None for p in running.values()):
+                time.sleep(1)
+            left = [t for t, p in running.items() if p.poll() is None]
+            for t in left:
+                running[t].kill()
+            if LAB_RECORD:  # stopped experiments: merge what came back (or a stub), drop their snapshots
+                for t in running:
+                    merge_selection(t, a) if is_selector(t) else merge_record(t, a)
+            for t in list(HELPERS):
+                stop_helpers(t)
+            _CLEANUP.shutdown(wait=True)
+            log(f"stopped; {len(left)} trial(s) killed after the grace period")
+            return 143
+        if not exhausted and stop_file.exists():
+            exhausted = draining = True
+            log(f"{stop_file} found: draining, no new trials; waiting for {len(running)} running")
+        if time.time() - last_status >= status_secs:
+            last_status = time.time()
+            log(f"status: running {len(running)}/{a.max_concurrent}, started {n_started}, done {n_done}"
+                f"{', draining' if draining else ''}{', paused' if paused else ''}{', held' if time.time() < hold_until else ''}")
+            if pools.gpu_tasks:
+                ri = running_in()
+                g, n = sched.share() if sched is not None else (0, 0)
+                tot = n_pool["gpu"] + n_pool["cpu"]
+                log(f"pools: running gpu {ri['gpu']}/{pools.cap['gpu'] or '-'} cpu {ri['cpu']}/{pools.cap['cpu'] or '-'}; "
+                    f"started gpu {n_pool['gpu']} cpu {n_pool['cpu']} (gpu share {n_pool['gpu'] / max(1, tot):.2f})"
+                    + (f"; active GPU tasks {g}/{n} (share {g / max(1, n):.2f}, target {sched.gpu_target}), visits gpu "
+                       f"{sched.visits[True]} cpu {sched.visits[False]}" if sched is not None else ""))
         if not exhausted and len(running) < a.max_concurrent:
             up = relay_ok(ep)
             if up == paused:
@@ -224,25 +753,88 @@ def main() -> int:
                 log("relay down (no /health or no bridge); pausing new trials" if paused else "relay back; resuming")
         # After a run of launch failures, start one probe trial per pause instead of filling every slot.
         held = time.time() < hold_until
-        while not paused and not held and not exhausted and len(running) < a.max_concurrent:
-            nxt = next(pending, None)
+        # Pick this batch first (accum-perf: the launches then run concurrently, DISPATCH_LAUNCH_THREADS); picks of the
+        # batch count toward each pool's cap and each task's in-flight count. Selectors (labsel) go first when due.
+        picks: list[tuple[str, str, bool]] = []  # (task, trial, selector)
+        while not paused and not held and not exhausted and len(running) + len(picks) < a.max_concurrent:
+            if batch and len(picks) >= batch:
+                break
+            sel = False
+            if sched is not None:
+                ri = running_in()
+                for tk0, _tr0, s0 in picks:
+                    ri[pools.pool(tk0, s0)] += 1
+                if LAB_SEL:
+                    ret = sched.pop_retired()
+                    for tk, trs in ret:
+                        log(f"selector for {tk}: waiting for its visit's {len(trs)} experiment(s) to finish")
+                    selq.add(ret)
+                tk = selq.ready(running) if LAB_SEL and pools.room("cpu", ri) else None
+                if tk is not None:  # the visit's experiments are all merged: its selector goes first
+                    nc = sel_candidates(a.run_dir / "records" / tk)
+                    if nc < 2:
+                        log(f"selector for {tk}: skipped ({nc} submitted experiment(s) in its record; needs 2)")
+                        continue
+                    n_sel[0] += 1
+                    nxt, sel = (tk, f"{tk}__{datetime.now().strftime('%m%d%H%M%S')}{SEL_MARK}{n_sel[0]}"), True
+                else:
+                    ibt = inflight_by_task()
+                    for tk0, _tr0, s0 in picks:
+                        if not s0:
+                            ibt[tk0] = ibt.get(tk0, 0) + 1
+                    tk = sched.pick(ibt, time.time(), ok=lambda t: pools.room(pools.pool(t), ri))
+                    if tk is None:
+                        break
+                    n_lab[0] += 1
+                    nxt = (tk, f"{tk}__{datetime.now().strftime('%m%d%H%M%S')}x{n_lab[0]}")
+                    sched.note(tk, nxt[1])
+            else:
+                nxt = next(pending, None)
             if nxt is None:
                 exhausted = True
                 break
-            running[nxt[1]] = launch(*nxt, ep, a, logs)
-            started[nxt[1]] = time.time()
+            picks.append((nxt[0], nxt[1], sel))
             if a.fast_fail_run and fast_fails >= a.fast_fail_run:
                 break
+
+        def launch_one(pick):
+            task, trial, selector = pick
+            try:
+                p = launch(task, trial, ep, a, logs, selector=selector)
+            except Exception as e:  # e.g. the record snapshot or the host grader failed: a failed trial, not a dead dispatcher
+                log(f"LAUNCH ERROR {trial}: {type(e).__name__}: {e}")
+                stop_helpers(trial)
+                p = subprocess.Popen(["false"])
+            return p, time.time()
+        if LAUNCH_THREADS > 1 and len(picks) > 1:
+            launched = list(launcher.map(launch_one, picks))
+        else:
+            launched = [launch_one(x) for x in picks]
+        for (task, trial, selector), (p, t_start) in zip(picks, launched):
+            pool_of[trial] = pools.pool(task, selector)
+            n_pool[pool_of[trial]] += 1
+            running[trial] = p
+            started[trial] = t_start
+            n_started += 1
         for trial, p in list(running.items()):
             if (a.stop_after_validates > 0 and trial not in early_stopped and p.poll() is None
-                    and fresh_validates(Path(a.run_dir) / "spool" / f"{trial}.jsonl") >= a.stop_after_validates):
+                    and fresh_validates(spool_dir / f"{trial}.jsonl") >= a.stop_after_validates):
                 p.send_signal(signal.SIGTERM)  # `timeout` relays it to harbor, which stops the sandbox
                 early_stopped.add(trial)
                 log(f"early stop {trial}: {a.stop_after_validates} validate results recorded")
             if p.poll() is not None:
                 secs = time.time() - started.pop(trial)
-                log(f"done {trial} exit={p.returncode} after {secs:.0f}s")
+                infra = any((a.jobs_dir / trial).glob("*/infra_failure.json"))  # hpc_sandbox_env: sandbox lost
+                log(f"done {trial} exit={p.returncode} after {secs:.0f}s" + (" INFRA FAILURE (sandbox lost; excluded)"
+                                                                            if infra else ""))
                 del running[trial]
+                pool_of.pop(trial, None)
+                if LAB_RECORD and is_selector(trial):
+                    merge_selection(trial, a)
+                elif LAB_RECORD:
+                    merge_record(trial, a)
+                stop_helpers(trial)
+                n_done += 1
                 if trial in early_stopped:
                     early_stopped.discard(trial)
                     continue  # stopped on purpose, not a launch failure
@@ -256,8 +848,14 @@ def main() -> int:
                     if fast_fails >= a.fast_fail_run > 0:
                         log("launch failures cleared; resuming")
                     fast_fails = 0
-        time.sleep(15)
-    log("all trials finished")
+        # Sleep in small steps so a SIGTERM is handled within a second.
+        t_end = time.time() + tick
+        while time.time() < t_end and not stopping["sig"]:
+            time.sleep(min(1.0, tick))
+    for t in list(HELPERS):
+        stop_helpers(t)
+    _CLEANUP.shutdown(wait=True)
+    log("drained: all running trials finished" if draining else "all trials finished")
     return 0
 
 

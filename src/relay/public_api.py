@@ -98,7 +98,7 @@ image = modal.Image.debian_slim().pip_install("fastapi==0.115.*", "websockets>=1
     cpu=float(os.environ.get("RELAY_CPU", "1.0")),
     secrets=[_relay_secret],
 )
-@modal.concurrent(max_inputs=64)  # many concurrent agents multiplexed over one WS
+@modal.concurrent(max_inputs=int(os.environ.get("RELAY_MAX_INPUTS", "64")))  # many concurrent agents multiplexed over one WS; RELAY_MAX_INPUTS at deploy time
 @modal.asgi_app()
 def web():
     from fastapi import FastAPI, HTTPException, Request, Response, WebSocket

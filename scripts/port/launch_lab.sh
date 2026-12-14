@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# Lab run on the service architecture (docs/port/README.md): sandbox fleet (rt_HC) + SGLang pool (rt_HF, router) +
+# trainer (rt_HF, unchanged scripts/trainer.sh) + rollout client (rt_HC, scripts/port/rollout_client.sh).
+# Ported from ~/wbq/launch_lab.sh (the lab-s1 config); every value below is an overridable default.
+#
+#   scripts/port/launch_lab.sh start    # fleet + pool up (idempotent), then qsub trainer + client
+#   scripts/port/launch_lab.sh status   # jobs, fleet, pool, dispatcher status line, spool, trainer progress
+#   scripts/port/launch_lab.sh stop [--drain] [--services]
+#        default: qdel client (SIGTERM: running trials are stopped, sandboxes released) and trainer
+#        --drain: no new trials; the client ends once the running rounds finish, then the trainer is stopped
+#        --services: also stop the fleet and the pool (they may be shared with evals: off by default)
+#
+# Only qsub, file writes and HTTP status calls: fine from the login node.
+#
+# Required:  POOL_SPEC=<pool.json> (port/pool)   Optional: HPCSB_FLEET_SPEC=<fleet.json> (port/sandbox; unset = the
+# client node's own pods, i.e. at most ~ its 32 cores of sandboxes)
+# Optional:  HPCSB_FLEET_SPEC_GPU=<fleet.json>: a second, shared-GPU fleet (mixed pools, docs/labsel/DESIGN.md §8); it is
+# started, waited for (FLEET_MIN_HOSTS_GPU, default 1), shown and stopped with the CPU fleet. The dispatcher routes the
+# LAB_GPU_TASKS there.
+#
+# Sizing (lab mode; R = DISPATCH_MAX_CONCURRENT rounds in flight, K/M = LAB_K/LAB_M):
+#   - Sandboxes: one lab round = ONE sandbox running K (then M) experiments in parallel, each training its own models.
+#     Fleet capacity counts sandboxes (slots), so a lab round is far heavier than one slot: budget ~K cores and
+#     LAB_MEMORY_MB (64 GB cap) per round. On rt_HC (32 cores, 320 GB) that is ~4-5 lab rounds per host, so
+#     hosts >= R / 4 (and keep the fleet's slots_per_host small, ~5, or rounds pile onto one host).
+#   - Engines: concurrent model sessions ~ R x K (phase 1) and R x M (phase 2). Agent sessions spend most of their
+#     time in tools, so ~8-16 sessions per 9B TP1 engine keep it busy without long queues: engines >= R x K / 8.
+#     lab-s1 (rollout.sh): R=8, K=M=4 -> 32 sessions on 8 engines (DP8, one node).
+#   - Trainer: an update needs ROLLOUT_BATCH_SIZE (64) phase-2 segments; a round yields ~M x 2.5 segments over
+#     ~2 x LAB_EXP_MAX_SECONDS. Steps/hour ~ R x M x 2.5 / (2 x round hours) / 64: R=8 -> ~0.6 steps/h at 1 h phases;
+#     R=64 (16 hosts, 32 engines = 4 pool nodes) -> ~5 steps/h, above what one trainer node does at 64 x 160k tokens,
+#     so raise R only until the trainer is the bottleneck (watch spool backlog vs trainer progress in `status`).
+#     SPOOL_MAX_STALENESS (4) bounds how old a segment may be: with many rounds in flight keep it >= 2 x
+#     (round hours x steps/hour).
+#   - Client node: one `harbor run` per round in flight (+ the lab's K threads inside the sandbox, not on the client);
+#     see README "Measured client limits".
+set -euo pipefail
+export PATH="/opt/pbs/bin:${PATH}"
+REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$REPO"
+S="${MSL_STORE:-/groups/gai51740/aci18914wh/msl/runs}"
+T="${TASKS:-/groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle/tasks}"
+D="${DIRECTIONS:-/groups/gai51740/aci18914wh/msl/base/metric_directions_dojo_v2.json}"
+NAME="${NAME:-lab-port}"                 # -> runs rollout-$NAME (client) and trainer-$NAME
+ROLLOUT_RUN="rollout-${NAME}"; TRAINER_RUN="trainer-${NAME}"
+STATE="${S}/${ROLLOUT_RUN}/port-launch.env"   # job ids + specs of this launch (for status/stop)
+EXCLUDE="${EXCLUDE:-covid19-global-forecasting-week-2,covid19-global-forecasting-week-3,covid19-global-forecasting-week-4,demand-forecasting-kernels-only,rossmann-store-sales,walmart-recruiting-store-sales-forecasting,bike-sharing-demand,loan-default-prediction,novozymes-enzyme-stability-prediction}"
+QUEUE="${QUEUE:-R9920261300}"; PROJECT="${PROJECT:-gai51740}"; WALLTIME="${WALLTIME:-72:00:00}"
+log() { echo "[launch_lab $(date +%H:%M:%S)] $*"; }
+
+# --- service controllers (other workstreams' interfaces) ----------------------------------------------------------
+# Fleet: the harnessforge sandboxhost controller named by the fleet spec ("python", "harnessforge_src").
+# TODO(port/sandbox): confirm this is the controller port/sandbox's HPCSB_FLEET_SPEC expects.
+# fleet_ctl CMD ... acts on HPCSB_FLEET_SPEC; FLEET_SPEC=<spec> fleet_ctl ... on another fleet (the GPU one).
+fleet_ctl() {
+  local py src spec="${FLEET_SPEC:-$HPCSB_FLEET_SPEC}"
+  py="$(python3 -c 'import json,os,sys; print(os.path.expanduser(json.load(open(sys.argv[1]))["python"]))' "$spec")"
+  src="$(python3 -c 'import json,os,sys; print(os.path.expanduser(json.load(open(sys.argv[1]))["harnessforge_src"]))' "$spec")"
+  PYTHONPATH="$src" "$py" -m harnessforge.sandboxhost "$1" --spec "$spec" "${@:2}"
+}
+# wait_fleet <spec> <min ready hosts>: until that many hosts of the fleet are ready (FLEET_WAIT seconds at most).
+wait_fleet() {
+  local waited=0
+  until FLEET_SPEC="$1" fleet_ctl status --json 2>/dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+hosts = d.get("hosts", d) if isinstance(d, dict) else d
+ready = [h for h in (hosts.values() if isinstance(hosts, dict) else hosts) if isinstance(h, dict) and h.get("status") == "ready"]
+sys.exit(0 if len(ready) >= int(sys.argv[1]) else 1)' "$2"; do
+    [ "$waited" -ge "${FLEET_WAIT:-1800}" ] && { log "fewer than $2 hosts of fleet $1 ready after ${waited}s"; return 1; }
+    sleep 30; waited=$((waited + 30))
+  done
+  log "fleet $1: >= $2 hosts ready"
+}
+# Pool: scripts/port/pool.sh {start|status|stop|load} with POOL_SPEC in the environment.
+# (pool.sh reads POOL_SPEC from the environment; readiness is `pool.sh wait`.)
+pool_ctl() {
+  [ -f scripts/port/pool.sh ] || { log "scripts/port/pool.sh missing: merge port/pool first"; return 2; }
+  POOL_SPEC="$POOL_SPEC" bash scripts/port/pool.sh "$@"
+}
+
+submit_trainer() {
+  TRAINER_JOB=$(env SPOOL_EXCLUDE_TASKS="$EXCLUDE" SPOOL_SATURATED="@${SATURATED:-/groups/gai51740/aci18914wh/msl/base/saturated_tasks_dojo.json}" CRITIC_FREE="${CRITIC_FREE:-1}" OBSERVE_ENTROPY="${OBSERVE_ENTROPY:-1}" \
+    MILES_SIF="${MILES_SIF:-/home/aci18914wh/mho-model-harness-optimization/miles.sif}" RUN_NAME="$TRAINER_RUN" \
+    SPOOL_DIR="${S}/${ROLLOUT_RUN}/spool" SPOOL_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" METRIC_DIRECTIONS="$D" \
+    ATTEMPTS="${ATTEMPTS:-3}" NUM_ROLLOUT="${NUM_ROLLOUT:-40}" SAVE_INTERVAL="${SAVE_INTERVAL:-2}" KEEP_CKPT="${KEEP_CKPT:-3}" \
+    KEEP_HF_EVERY="${KEEP_HF_EVERY:-10}" ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-64}" GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-64}" \
+    LR="${LR:-2e-6}" SPOOL_MAX_STALENESS="${SPOOL_MAX_STALENESS:-4}" SPOOL_REWARD="${SPOOL_REWARD:-lab}" SPOOL_TRUNC_REWARD=none SPOOL_EPISODE_BUDGET=0 \
+    ${SEED:+SEED="$SEED"} \
+    qsub -N "$TRAINER_RUN" -j oe -o logs/ -P "$PROJECT" -q "$QUEUE" -V -v RTYPE=rt_HF -l select=1 -l walltime="$WALLTIME" scripts/trainer.sh)
+  log "trainer ${TRAINER_JOB}"
+}
+
+start() {
+  : "${POOL_SPEC:?set POOL_SPEC=<pool.json> (scripts/port/pool.sh)}"
+  [ -f "$POOL_SPEC" ] || { log "POOL_SPEC $POOL_SPEC not found"; exit 1; }
+  # A "local" launcher starts the engines where the controller runs: only inside a GPU job (smoke_pool.sh), never
+  # from the login node, which is where this launcher usually runs. Use a PBS spec (msl-pool.json, msl-pool-1node-smoke.json).
+  if [ -z "${PBS_JOBID:-}" ] && python3 -c 'import json,sys; sys.exit(0 if (json.load(open(sys.argv[1]))["spec"].get("launcher") or {}).get("kind") == "local" else 1)' "$POOL_SPEC"; then
+    log "POOL_SPEC $POOL_SPEC uses the local launcher (engines on this node); outside a job use a PBS pool spec"; exit 1
+  fi
+  if [ -f "$STATE" ]; then
+    # shellcheck disable=SC1090
+    . "$STATE"
+    for j in ${CLIENT_JOB:-} ${TRAINER_JOB:-}; do
+      qstat "$j" >/dev/null 2>&1 && { log "$NAME already running (job $j); stop it first or set NAME"; exit 1; }
+    done
+  fi
+  # 1. Fleet (optional) and pool: start is idempotent; then wait until usable.
+  if [ -n "${HPCSB_FLEET_SPEC:-}" ]; then
+    log "fleet: start ${HPCSB_FLEET_SPEC}"
+    fleet_ctl start --no-wait
+  else
+    log "no HPCSB_FLEET_SPEC: sandboxes run on the client node only"
+  fi
+  if [ -n "${HPCSB_FLEET_SPEC_GPU:-}" ]; then
+    log "GPU fleet: start ${HPCSB_FLEET_SPEC_GPU}"
+    FLEET_SPEC="$HPCSB_FLEET_SPEC_GPU" fleet_ctl start --no-wait
+  fi
+  # A resumed run must serve the trainer's latest weights, not the base as v0 (pool.sh start --from-latest).
+  local from=()
+  [ -s "$S/trainer-$NAME/LATEST" ] && from=(--from-latest "$S/trainer-$NAME/LATEST")
+  log "pool: start ${POOL_SPEC} ${from[*]}"
+  # An already running pool (e.g. shared with an eval) is used as is: start refuses an existing pool.
+  pool_ctl start --no-wait "${from[@]}" || log "pool start refused (already running?); waiting for the running pool"
+  # `pool.sh status` always exits 0; `wait` blocks until every engine is routed and serving.
+  timeout "${POOL_WAIT:-2400}" bash -c 'POOL_SPEC="$0" bash scripts/port/pool.sh wait' "$POOL_SPEC" >/dev/null \
+    || { log "pool not serving after ${POOL_WAIT:-2400}s; see: POOL_SPEC=$POOL_SPEC scripts/port/pool.sh status"; exit 1; }
+  log "pool serving"
+  if [ -n "${HPCSB_FLEET_SPEC:-}" ]; then
+    wait_fleet "$HPCSB_FLEET_SPEC" "${FLEET_MIN_HOSTS:-1}" || exit 1
+  fi
+  if [ -n "${HPCSB_FLEET_SPEC_GPU:-}" ]; then
+    wait_fleet "$HPCSB_FLEET_SPEC_GPU" "${FLEET_MIN_HOSTS_GPU:-1}" || exit 1
+  fi
+  mkdir -p "${S}/${ROLLOUT_RUN}" "${S}/${TRAINER_RUN}" logs
+  # 2. Trainer (unchanged scripts/trainer.sh): reads the client's spool, publishes LATEST.
+  submit_trainer
+  # 3. Client (CPU): forwarder -> pool, weight watcher (LATEST -> pool), dispatcher (lab rounds) -> fleet.
+  CLIENT_JOB=$(env DISPATCH_EXCLUDE="$EXCLUDE" SANDBOX=hpcsb DISPATCH_LAB=1 LAB_K="${LAB_K:-4}" LAB_M="${LAB_M:-4}" \
+    LAB_EXP_MAX_ITER="${LAB_EXP_MAX_ITER:-200}" LAB_EXP_MAX_SECONDS="${LAB_EXP_MAX_SECONDS:-3600}" LAB_MEMORY_MB="${LAB_MEMORY_MB:-65536}" LAB_DIRECTIONS="$D" \
+    RUN_NAME="$ROLLOUT_RUN" DISPATCH_STOP_AFTER_VALIDATES=0 DISPATCH_TASKS="${DISPATCH_TASKS:-all}" DISPATCH_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" DISPATCH_SHUFFLE=1 \
+    AGENT_TIMEOUT_MULTIPLIER="${AGENT_TIMEOUT_MULTIPLIER:-2}" TRIAL_MAX_SECONDS="${TRIAL_MAX_SECONDS:-18000}" EPISODE_BUDGET=0 MAX_ITERATIONS=500 TRIAL_MAX_STEPS=500 \
+    DISPATCH_TRIAL_TIMEOUT="${DISPATCH_TRIAL_TIMEOUT:-21600}" DISPATCH_ROUNDS=0 DISPATCH_MAX_CONCURRENT="${ROUNDS_IN_FLIGHT:-8}" DISPATCH_LAUNCH_BATCH="${DISPATCH_LAUNCH_BATCH:-16}" \
+    CONDENSER_MAX_EVENTS=120 MAX_GEN_TOKENS=16384 TERMINAL_MAX_TIMEOUT="${TERMINAL_MAX_TIMEOUT:-600}" LATEST_FILE="${S}/${TRAINER_RUN}/LATEST" \
+    POOL_SPEC="$POOL_SPEC" ${HPCSB_FLEET_SPEC:+HPCSB_FLEET_SPEC="$HPCSB_FLEET_SPEC"} ${HPCSB_LOCAL_SLOTS:+HPCSB_LOCAL_SLOTS="$HPCSB_LOCAL_SLOTS"} \
+    ${HPCSB_FLEET_SPEC_GPU:+HPCSB_FLEET_SPEC_GPU="$HPCSB_FLEET_SPEC_GPU"} \
+    ${SEED:+SEED="$SEED"} \
+    qsub -N "$ROLLOUT_RUN" -j oe -o logs/ -P "$PROJECT" -q "$QUEUE" -V -v RTYPE=rt_HC -l select=1 -l walltime="$WALLTIME" scripts/port/rollout_client.sh)
+  log "client ${CLIENT_JOB}"
+  umask 077
+  cat > "$STATE" <<EOS
+CLIENT_JOB=${CLIENT_JOB%%.*}
+TRAINER_JOB=${TRAINER_JOB%%.*}
+POOL_SPEC=${POOL_SPEC}
+HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-}
+HPCSB_FLEET_SPEC_GPU=${HPCSB_FLEET_SPEC_GPU:-}
+STARTED=$(date -Is)
+EOS
+  # Auto-stop (default on, AUTO_STOP=0 to keep the services): when the trainer job ends, stop the client, the pool
+  # and the fleet, so 3 GPU nodes and the CPU hosts do not idle after training (lab run 1 idled ~10 h).
+  if [ "${AUTO_STOP:-1}" = 1 ]; then
+    (setsid nohup env NAME="$NAME" POOL_SPEC="$POOL_SPEC" HPCSB_FLEET_SPEC="${HPCSB_FLEET_SPEC:-}" HPCSB_FLEET_SPEC_GPU="${HPCSB_FLEET_SPEC_GPU:-}" bash "$0" _autostop        >> "${S}/${ROLLOUT_RUN}/autostop.log" 2>&1 < /dev/null &)
+    log "auto-stop: services stop when trainer ${TRAINER_JOB} ends (log ${S}/${ROLLOUT_RUN}/autostop.log)"
+  fi
+  echo "${CLIENT_JOB%%.*} ${TRAINER_JOB%%.*}"
+}
+
+load_state() {
+  [ -f "$STATE" ] || { log "no launch state at $STATE (NAME=$NAME)"; exit 1; }
+  # shellcheck disable=SC1090
+  . "$STATE"
+}
+
+status() {
+  load_state
+  qstat "$CLIENT_JOB" "$TRAINER_JOB" 2>&1 | tail -n +3 || true
+  local R="${S}/${ROLLOUT_RUN}"
+  echo "-- client (logs/rollout-${CLIENT_JOB}):"
+  local DL; DL=$(ls -d "$REPO"/logs/rollout-"$CLIENT_JOB" 2>/dev/null || true)
+  [ -n "$DL" ] && { grep -h 'status:\|LAUNCH FAIL\|relay down\|relay back' "$DL/dispatch.log" 2>/dev/null | tail -3; tail -2 "$DL/forwarder.log" 2>/dev/null; }
+  echo "-- spool: $(ls "$R/spool" 2>/dev/null | wc -l) session files, weight_version $(cat "$R/weight_version" 2>/dev/null), rounds finished $(ls -d "$R"/trials/*/*/result.json 2>/dev/null | wc -l)"
+  echo "-- trainer: $(tail -1 "$REPO/logs/trainer-${TRAINER_JOB}.progress" 2>/dev/null)"
+  echo "-- LATEST: $(cat "${S}/${TRAINER_RUN}/LATEST" 2>/dev/null)"
+  [ -d "$R/records" ] && echo "-- task records (accum): $(ls "$R/records" | wc -l) tasks, $(ls -d "$R"/records/*/e*/ 2>/dev/null | wc -l) records, $(du -sh "$R/records" 2>/dev/null | cut -f1)"
+  echo "-- pool:"; POOL_SPEC="$POOL_SPEC" pool_ctl status 2>&1 | tail -5 || true
+  if [ -n "${HPCSB_FLEET_SPEC:-}" ]; then echo "-- fleet:"; fleet_ctl status 2>&1 | tail -8 || true; fi
+  if [ -n "${HPCSB_FLEET_SPEC_GPU:-}" ]; then echo "-- GPU fleet:"; FLEET_SPEC="$HPCSB_FLEET_SPEC_GPU" fleet_ctl status 2>&1 | tail -8 || true; fi
+}
+
+stop() {
+  load_state
+  local drain=0 services=0
+  for x in "$@"; do case "$x" in --drain) drain=1;; --services) services=1;; *) log "unknown option $x"; exit 1;; esac; done
+  if [ "$drain" = 1 ]; then
+    touch "${S}/${ROLLOUT_RUN}/STOP"
+    log "drain: ${S}/${ROLLOUT_RUN}/STOP written; waiting for client ${CLIENT_JOB} to finish its running rounds"
+    while qstat "$CLIENT_JOB" >/dev/null 2>&1; do sleep 60; done
+  else
+    qdel "$CLIENT_JOB" 2>/dev/null && log "qdel client ${CLIENT_JOB} (SIGTERM: trials stop their sandboxes)" || log "client ${CLIENT_JOB} not running"
+  fi
+  qdel "$TRAINER_JOB" 2>/dev/null && log "qdel trainer ${TRAINER_JOB}" || log "trainer ${TRAINER_JOB} not running"
+  if [ "$services" = 1 ]; then
+    pool_ctl stop || true
+    [ -n "${HPCSB_FLEET_SPEC:-}" ] && { fleet_ctl stop || true; }
+    [ -n "${HPCSB_FLEET_SPEC_GPU:-}" ] && { FLEET_SPEC="$HPCSB_FLEET_SPEC_GPU" fleet_ctl stop || true; }
+  else
+    log "pool${HPCSB_FLEET_SPEC:+ and fleet}${HPCSB_FLEET_SPEC_GPU:+ and GPU fleet} left running (shared services); add --services to stop them"
+  fi
+}
+
+case "${1:-}" in
+  start) start ;;
+  status) status ;;
+  stop) shift; stop "$@" ;;
+  restart-trainer)
+             # Resubmit only the trainer (it resumes from its last checkpoint); pool, fleet and client keep running.
+             load_state
+             qstat "$TRAINER_JOB" >/dev/null 2>&1 && qstat -x -f "$TRAINER_JOB" | grep -q "job_state = [RQH]" && { log "trainer $TRAINER_JOB still running"; exit 1; }
+             mkdir -p "${S}/${TRAINER_RUN}" logs
+             submit_trainer
+             sed -i "s/^TRAINER_JOB=.*/TRAINER_JOB=${TRAINER_JOB%%.*}/" "$STATE"
+             if [ "${AUTO_STOP:-1}" = 1 ]; then
+               (setsid nohup env NAME="$NAME" POOL_SPEC="$POOL_SPEC" HPCSB_FLEET_SPEC="${HPCSB_FLEET_SPEC:-}" HPCSB_FLEET_SPEC_GPU="${HPCSB_FLEET_SPEC_GPU:-}" bash "$0" _autostop >> "${S}/${ROLLOUT_RUN}/autostop.log" 2>&1 < /dev/null &)
+               log "auto-stop re-armed for trainer ${TRAINER_JOB}"
+             fi ;;
+  _autostop) load_state
+             # The trainer has ended only when PBS SAYS so (job_state F / unknown job id). A qstat that cannot reach
+             # the PBS server (outage, errno 15010) is not an ending: keep waiting, or a PBS outage would stop the
+             # services of a live run.
+             while :; do
+               out=$(qstat -x -f "$TRAINER_JOB" 2>&1); rc=$?
+               if [ $rc = 0 ]; then echo "$out" | grep -q "job_state = F" && break
+               elif echo "$out" | grep -qi "Unknown Job Id"; then break
+               else log "qstat failed (rc=$rc: $(echo "$out" | head -1)); PBS unreachable? not treating it as the trainer ending"; fi
+               sleep 300
+             done
+             log "trainer $TRAINER_JOB ended: stopping client, pool and fleet"; stop --services ;;
+  *) echo "usage: $0 start|status|stop [--drain] [--services]|restart-trainer   (env: NAME, POOL_SPEC, HPCSB_FLEET_SPEC, ROUNDS_IN_FLIGHT, ...)"; exit 2 ;;
+esac

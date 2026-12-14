@@ -1,5 +1,6 @@
 """
-Node-side bridge for the Modal reverse relay (harbor/relay/public_api.py).
+Node-side bridge for the Modal reverse relay (harbor/relay/public_api.py), or (LOCAL_SOCKET /
+LOCAL_PORT set) a local HTTP server for hpc-sandbox trials (see serve_local).
 
 Runs on the vLLM node (same Slurm job as the server). Dials OUT to the relay's
 WebSocket and holds it open; for each request frame the relay forwards, it calls
@@ -26,12 +27,31 @@ Env:
     TRIAL_MAX_SECONDS (optional) the agent's wall-clock limit (task timeout x dispatch
                       --agent-timeout-multiplier); the note then also gives the time left, counted from
                       the trial's first model call
+    FWD_MAX_CONNECTIONS (optional) concurrent upstream calls (default 2048). httpx's default pool is 100
+                      connections, and a call waiting for one counts against RELAY_REQUEST_TIMEOUT: with more than
+                      100 model calls in flight (hundreds of trials against a pool) calls queued here, not in SGLang,
+                      and timed out as 502s.
+    UPSTREAM_HEALTH_PATH (optional, local mode) e.g. /health: the forwarder's own /health then also checks the
+                      upstream (cached 5 s) and reports bridge_connected=false while it is down, so the dispatcher
+                      holds new trials (as it does when the Modal relay loses its bridge). Unset: always healthy.
+
+Inference pool (docs/port/inference-pool.md). Default: one local SGLang at VLLM_LOCAL_URL, as before.
+    POOL_SPEC       (optional) an MSL pool spec (configs/pool/*.json): calls go to the pool's router
+                    (re-read from <state_root>/<pool_id>/router.json, so a router moved by repair is
+                    followed); BACKEND_API_KEY defaults to the pool's key file; WEIGHT_VERSION_FILE
+                    defaults to the pool's floor file (<state_root>/<pool_id>/weight_version)
+    UPSTREAM_URL    (optional) explicit upstream base instead (no /v1), e.g. a router URL
+    ENGINE_WEIGHT_VERSION  1 = record the weight_version of the engine that served each call (SGLang
+                    returns it in the response's metadata); default 1 with POOL_SPEC / UPSTREAM_URL,
+                    else 0 (the version file only, unchanged single-node behaviour). A call whose
+                    response has no integer version falls back to the version file.
 
 Run (deps resolved by uv):
     uv run --with websockets --with httpx python harbor/relay/bridge.py
 """
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -46,7 +66,7 @@ from pathlib import Path
 import httpx
 import websockets
 
-RELAY_WS_URL = os.environ["RELAY_WS_URL"]
+RELAY_WS_URL = os.environ.get("RELAY_WS_URL", "")  # unused in local mode (LOCAL_SOCKET / LOCAL_PORT)
 RELAY_SECRET = os.environ["RELAY_SECRET"]
 VLLM_LOCAL_URL = os.environ.get("VLLM_LOCAL_URL", "http://localhost:8000").rstrip("/")
 BACKEND_API_KEY = os.environ.get("BACKEND_API_KEY", "")  # injected into forwarded (sglang) calls
@@ -65,6 +85,157 @@ SCORE_KEYS_DIR = Path(os.environ.get("SCORE_KEYS_DIR", str(Path(__file__).resolv
 
 def log(msg: str) -> None:
     print(f"[bridge] {msg}", flush=True, file=sys.stderr)
+
+
+# --- Upstream: local SGLang (default), an explicit URL, or an inference pool ------------------------
+POOL_SPEC = os.environ.get("POOL_SPEC", "")
+UPSTREAM_URL = os.environ.get("UPSTREAM_URL", "").rstrip("/")
+# engine: the forwarder picks the pool engine itself (sticky per trial, least loaded first); router: every
+# call goes through the pool's sglang-router. The router (0.3.2) drops response_token_ids from chat
+# completions, so captured calls need "engine" (router mode is fine with CAPTURE_DIR unset, e.g. evals).
+POOL_ROUTING = os.environ.get("POOL_ROUTING", "engine")
+ENGINE_WEIGHT_VERSION = os.environ.get("ENGINE_WEIGHT_VERSION", "1" if (POOL_SPEC or UPSTREAM_URL) else "0") == "1"
+_POOL_DIR: Path | None = None
+_POOL_KEY_FILE: Path | None = None
+if POOL_SPEC:
+    _spec = json.loads(Path(POOL_SPEC).read_text())
+    _POOL_DIR = Path(_spec["state_root"]).expanduser() / _spec["pool_id"]
+    _POOL_KEY_FILE = Path(_spec["state_root"]).expanduser() / ".keys" / _spec["pool_id"] / "api_key"
+    if not WEIGHT_VERSION_FILE:
+        WEIGHT_VERSION_FILE = str(_POOL_DIR / "weight_version")
+# LoRA pool (spec "msl": {"lora": true}, see src/pool/msl_pool.py): every chat call names the newest adapter that all
+# engines have loaded (<pool>/adapter.json, written by the weight watcher) via SGLang's lora_path, and its record
+# carries that adapter's version (weight_version_source "adapter"): exact, since the request names its weights.
+_POOL_LORA = bool(POOL_SPEC and (_spec.get("msl") or {}).get("lora"))
+_adapter = {"t": 0.0, "rec": None}
+
+
+def _pool_adapter() -> dict | None:
+    if not _POOL_LORA:
+        return None
+    now = time.monotonic()
+    if now - _adapter["t"] > 3.0:
+        _adapter["t"] = now
+        try:
+            rec = json.loads((_POOL_DIR / "adapter.json").read_text())
+            if rec != _adapter["rec"]:
+                log(f"pool adapter -> {rec.get('name')} (v{rec.get('version')})")
+            _adapter["rec"] = rec
+        except FileNotFoundError:
+            _adapter["rec"] = None
+        except Exception as e:
+            log(f"pool adapter.json unreadable ({e}); keeping {(_adapter['rec'] or {}).get('name')}")
+    return _adapter["rec"]
+
+
+_REFRESH_SECS = 10.0
+_NODE_MAX_AGE = 90.0      # a node file older than this is a dead node (harnessforge PoolDir.engine_urls)
+_STICKY_IDLE = 1800.0     # a trial idle this long no longer counts towards its engine's load
+_up = {"url": "", "key": "", "t": 0.0, "engines": []}
+_sticky: dict[str, list] = {}       # trial -> [engine url, last use (monotonic)]
+_inflight: dict[str, int] = {}      # engine url -> calls in flight through this forwarder
+_bad: dict[str, float] = {}         # engine url -> monotonic time until which it is skipped
+
+
+def _pool_engines() -> list[str]:
+    """Ready engines of fresh, ready, not-lent nodes (same rule as harnessforge PoolDir.engine_urls)."""
+    try:
+        lent = set((json.loads((_POOL_DIR / "pool.json").read_text()).get("lent") or {}).keys())
+    except Exception:
+        lent = set()
+    urls, now = [], time.time()
+    for f in sorted((_POOL_DIR / "nodes").glob("*.json")):
+        try:
+            n = json.loads(f.read_text())
+        except Exception:
+            continue
+        if f.stem in lent or n.get("status") != "ready" or now - n.get("updated_at", now) > _NODE_MAX_AGE:
+            continue
+        urls += [e["url"].rstrip("/") for e in n.get("engines", []) if e.get("ready")]
+    return urls
+
+
+def _refresh_upstream(force: bool = False) -> None:
+    """Pool mode: (re)read the router URL, the engine list and the API key (they change on repair/restart)."""
+    if not POOL_SPEC or (not force and time.monotonic() - _up["t"] < _REFRESH_SECS):
+        return
+    _up["t"] = time.monotonic()
+    try:
+        url = json.loads((_POOL_DIR / "router.json").read_text())["url"].rstrip("/")
+        if url != _up["url"]:
+            log(f"pool router -> {url}")
+        _up["url"] = url
+    except Exception as e:
+        if not _up["url"]:
+            log(f"pool router not available yet ({e})")
+    if POOL_ROUTING == "engine":
+        engines = _pool_engines()
+        if engines != _up["engines"]:
+            log(f"pool engines: {len(engines)} ready")
+        _up["engines"] = engines
+    if not os.environ.get("BACKEND_API_KEY"):
+        try:
+            _up["key"] = _POOL_KEY_FILE.read_text().strip()
+        except Exception:
+            pass
+
+
+def _pick_engine(trial: str) -> str | None:
+    """A trial stays on one engine (its prefix cache) while that engine is up; a new trial goes to the engine
+    with the fewest calls in flight, then the fewest active trials."""
+    now = time.monotonic()
+    engines = [e for e in _up["engines"] if _bad.get(e, 0.0) < now]
+    if not engines:
+        return None
+    cur = _sticky.get(trial)
+    if cur and cur[0] in engines and trial != "_untagged":
+        cur[1] = now
+        return cur[0]
+    for t in [t for t, (_, last) in _sticky.items() if now - last > _STICKY_IDLE]:
+        del _sticky[t]
+    active: dict[str, int] = {}
+    for e, _ in _sticky.values():
+        active[e] = active.get(e, 0) + 1
+    e = min(engines, key=lambda u: (_inflight.get(u, 0), active.get(u, 0), hash((u, trial)) & 0xFFFF))
+    if trial != "_untagged":
+        _sticky[trial] = [e, now]
+    return e
+
+
+def _upstream_base(trial: str = "_untagged") -> str:
+    if POOL_SPEC:
+        _refresh_upstream()
+        if POOL_ROUTING == "engine":
+            e = _pick_engine(trial)
+            if e:
+                return e
+        return _up["url"] or VLLM_LOCAL_URL
+    return UPSTREAM_URL or VLLM_LOCAL_URL
+
+
+def _backend_key() -> str:
+    if POOL_SPEC and not BACKEND_API_KEY:
+        _refresh_upstream()
+        return _up["key"]
+    return BACKEND_API_KEY
+
+
+def _engine_version(resp: dict) -> int | None:
+    """weight_version the serving engine reported for this call (SGLang: response.metadata.weight_version, and
+    metadata.weight_versions = per-token spans; the oldest span counts), or None."""
+    ch = (resp.get("choices") or [{}])[0] if isinstance(resp.get("choices"), list) else {}
+    for src in (resp.get("metadata"), resp.get("meta_info"), ch.get("meta_info") if isinstance(ch, dict) else None):
+        if not isinstance(src, dict):
+            continue
+        try:
+            spans = src.get("weight_versions")  # per-token spans: >1 only if weights changed mid-request
+            if spans:
+                return min(int(str(sp["version"]).strip()) for sp in spans)
+            if src.get("weight_version") is not None:
+                return int(str(src["weight_version"]).strip())
+        except (ValueError, TypeError, KeyError):
+            return None
+    return None
 
 
 # --- Rollout capture (lifelong loop, node B) ----------------------------------
@@ -235,7 +406,7 @@ def _strip_for_client(resp: dict, asked: dict) -> None:
             ch.pop("logprobs", None)
 
 
-def _build_record(trial: str, req: dict, resp: dict, v_start, v_end, latency_s: float) -> dict:
+def _build_record(trial: str, req: dict, resp: dict, v_start, v_end, latency_s: float, extra: dict | None = None) -> dict:
     ch = (resp.get("choices") or [{}])[0]
     msg = ch.get("message") or {}
     lp = (ch.get("logprobs") or {}).get("content") or []
@@ -269,7 +440,7 @@ def _build_record(trial: str, req: dict, resp: dict, v_start, v_end, latency_s: 
         "response_logprobs": logprobs,
         "ids_logprobs_aligned": response_ids is not None and len(response_ids) == len(logprobs),
         "finish_reason": ch.get("finish_reason"),
-        "sampling": {k: req.get(k) for k in ("temperature", "top_p", "top_k", "max_tokens", "max_completion_tokens")},
+        "sampling": {k: req.get(k) for k in ("temperature", "top_p", "top_k", "presence_penalty", "max_tokens", "max_completion_tokens")},
         "n_messages": len(messages),
         "system_hash": hashlib.sha1(system.encode()).hexdigest()[:12],
         "assistant_content": msg.get("content"),
@@ -279,6 +450,7 @@ def _build_record(trial: str, req: dict, resp: dict, v_start, v_end, latency_s: 
         "rejected_validate_scores": rejected_scores,
         "scores_signed": scores_signed,
         "usage": resp.get("usage"),
+        **(extra or {}),
     }
 
 
@@ -351,8 +523,85 @@ def _retry_loop() -> None:
                     pass
 
 
+# FWD_REQUEST_DEFAULTS='{"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5,
+#   "chat_template_kwargs": {"preserve_thinking": true}}': model-specific request settings (e.g. a model card's
+# recommended sampling) applied to every chat completion that does not set them itself; chat_template_kwargs are
+# merged key by key. Applied before capture, so each spool record's "sampling" shows what was actually used.
+REQUEST_DEFAULTS = json.loads(os.environ.get("FWD_REQUEST_DEFAULTS") or "{}")
+if not REQUEST_DEFAULTS and POOL_SPEC:  # or the pool spec's "msl": {"request_defaults": {...}} (model-specific settings)
+    REQUEST_DEFAULTS = (json.loads(Path(POOL_SPEC).read_text()).get("msl") or {}).get("request_defaults") or {}
+
+
+def _apply_request_defaults(req: dict) -> None:
+    for k, v in REQUEST_DEFAULTS.items():
+        if isinstance(v, dict) and isinstance(req.get(k, {}), dict):
+            req[k] = {**v, **(req.get(k) or {})}
+        elif req.get(k) is None:
+            req[k] = v
+
+
+# Anthropic Messages API (Claude Code; src/relay/anthropic_shim.py): POST [/sessions/<trial>]/v1/messages becomes one
+# non-streaming /v1/chat/completions through handle() below (request defaults, token cap, budget notes, capture, engine
+# choice all unchanged), and the completion goes back as an Anthropic message (JSON, or the SSE events of a streamed
+# message when the client asked for a stream). /v1/messages/count_tokens is answered here (a rough estimate).
+_MESSAGES_RE = re.compile(r"^(/sessions/[^/]+)?/v1/messages(/count_tokens)?/?$")
+
+
+async def _anthropic_messages(frame: dict, client: httpx.AsyncClient, m: "re.Match") -> dict:
+    try:  # run as a script (python src/relay/node_forwarder.py): the shim is a sibling module
+        import anthropic_shim as shim
+    except ImportError:
+        from src.relay import anthropic_shim as shim
+
+    def err(status: int, message: str) -> dict:
+        return {"id": frame["id"], "status": status, "body": json.dumps(shim.anthropic_error(status, message)),
+                "content_type": "application/json"}
+
+    try:
+        body = json.loads(frame["body"] or "{}")
+    except ValueError as e:
+        return err(400, f"invalid JSON: {e}")
+    if m.group(2):
+        return {"id": frame["id"], "status": 200, "body": json.dumps({"input_tokens": shim.count_tokens(body)}),
+                "content_type": "application/json"}
+    try:
+        req = shim.anthropic_to_openai(body)
+    except Exception as e:  # noqa: BLE001 - a malformed request: tell the client, do not crash
+        return err(400, f"cannot translate request: {type(e).__name__}: {e}")
+    sub = {"id": frame["id"], "method": "POST", "path": f"{m.group(1) or ''}/v1/chat/completions", "query": "",
+           "body": json.dumps(req)}
+    r = await handle(None, None, sub, client)
+    if r["status"] != 200:
+        text = r["body"] or ""
+        if r["status"] == 400 and ("context length" in text or "maximum context" in text or "too long" in text):
+            # Claude Code compacts its history on this message
+            return err(400, f"prompt is too long: {text[:300]}")
+        return err(r["status"] if r["status"] in (400, 401, 404, 413, 429) else 500 if r["status"] < 500 else r["status"],
+                   f"upstream {r['status']}: {text[:500]}")
+    try:
+        msg = shim.openai_to_anthropic(json.loads(r["body"]), model=body.get("model"))
+    except Exception as e:  # noqa: BLE001
+        return err(500, f"cannot translate response: {type(e).__name__}: {e}")
+    if body.get("stream"):
+        return {"id": frame["id"], "status": 200, "body": shim.anthropic_sse(msg), "content_type": "text/event-stream"}
+    return {"id": frame["id"], "status": 200, "body": json.dumps(msg, ensure_ascii=False),
+            "content_type": "application/json"}
+
+
 async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncClient) -> None:
     """Proxy one relayed request to the local vLLM and return the response frame."""
+    _am = _MESSAGES_RE.match(frame.get("path") or "") if frame.get("method") == "POST" else None
+    if _am:
+        resp = await _anthropic_messages(frame, client, _am)
+        if ws is None:
+            return resp
+        payload = await asyncio.to_thread(json.dumps, resp)
+        try:
+            async with send_lock:
+                await ws.send(payload)
+        except Exception as e:
+            log(f"dropping response {frame['id']}: ws send failed ({e})")
+        return None
     try:
         path = frame["path"]
         trial = "_untagged"
@@ -360,18 +609,24 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
         if m:
             trial, path = m.group(1), m.group(2)
         _is_episode = path.startswith("/episodes/")
-        _base = EPISODE_RECEIVER_URL if _is_episode else VLLM_LOCAL_URL
+        _base = EPISODE_RECEIVER_URL if _is_episode else _upstream_base(trial)
         url = _base + path
         if frame.get("query"):
             url += "?" + frame["query"]
-        _auth = ({"authorization": f"Bearer {BACKEND_API_KEY}"} if (BACKEND_API_KEY and not _is_episode) else {})
+        _key = _backend_key()
+        _auth = ({"authorization": f"Bearer {_key}"} if (_key and not _is_episode) else {})
         content = frame["body"].encode()
         capture = None
         cap_added = False
-        if (CAPTURE_DIR or MAX_GEN_TOKENS or EPISODE_BUDGET or TRIAL_MAX_STEPS or TRIAL_MAX_SECONDS) and frame["method"] == "POST" and path.endswith("/chat/completions"):
+        _adp = None
+        if (CAPTURE_DIR or MAX_GEN_TOKENS or EPISODE_BUDGET or TRIAL_MAX_STEPS or TRIAL_MAX_SECONDS or REQUEST_DEFAULTS or _POOL_LORA) and frame["method"] == "POST" and path.endswith("/chat/completions"):
             try:
                 req = json.loads(frame["body"])
+                _apply_request_defaults(req)
                 cap_added = _cap_tokens(req)
+                _adp = _pool_adapter()
+                if _adp:
+                    req["lora_path"] = _adp["name"]
                 if (EPISODE_BUDGET > 0 or TRIAL_MAX_STEPS > 0 or TRIAL_MAX_SECONDS > 0) and trial != "_untagged":
                     _budget_notes(trial, req)
                 if CAPTURE_DIR:
@@ -382,7 +637,27 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
             except Exception as e:
                 log(f"capture prepare failed ({e}); forwarding unchanged")
         headers = {"content-type": "application/json", **_auth}
-        r = await client.request(frame["method"], url, content=content, headers=headers)
+        _inflight[_base] = _inflight.get(_base, 0) + 1
+        try:
+            r = await client.request(frame["method"], url, content=content, headers=headers)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadError):
+            if not POOL_SPEC or _is_episode:
+                raise
+            # Engine or router gone (node died, repaired, pool restarted): skip that upstream for 30 s,
+            # re-read the pool state and the key, move the trial to another engine, retry once.
+            _bad[_base] = time.monotonic() + 30.0
+            _sticky.pop(trial, None)
+            _refresh_upstream(force=True)
+            _inflight[_base] -= 1
+            old_base, _base = _base, _upstream_base(trial)
+            _inflight[_base] = _inflight.get(_base, 0) + 1
+            log(f"upstream {old_base} failed; retrying trial={trial} on {_base}")
+            url = _base + url[len(old_base):]
+            _key = _backend_key()
+            headers = {"content-type": "application/json", **({"authorization": f"Bearer {_key}"} if _key else {})}
+            r = await client.request(frame["method"], url, content=content, headers=headers)
+        finally:
+            _inflight[_base] -= 1
         if cap_added and r.status_code == 400 and "context length" in r.text:
             # SGLang rejects prompt + max_tokens beyond the context; this close to the limit
             # the remaining room is already below the cap, so send the call without it.
@@ -394,7 +669,20 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
             req, asked, v_start, t0 = capture
             try:
                 resp = await asyncio.to_thread(json.loads, body_text)
-                record = _build_record(trial, req, resp, v_start, _weight_version(), time.monotonic() - t0)
+                v_end, extra = _weight_version(), None
+                if ENGINE_WEIGHT_VERSION:
+                    # Pool: engines swap independently; the version of the engine that served the call is
+                    # exact (SGLang serves a request entirely under one version: the swap takes the model
+                    # update writer lock). The floor file (min over engines) is the conservative fallback.
+                    ev = _engine_version(resp)
+                    extra = {"weight_version_source": "engine" if ev is not None else "floor",
+                             "weight_version_floor": [v_start, v_end], "upstream": _base}
+                    if _adp:  # LoRA pool: the engine reports the base (0); the adapter named in the request counts
+                        ev = int(_adp["version"])
+                        extra.update(weight_version_source="adapter", lora_path=_adp["name"])
+                    if ev is not None:
+                        v_start = v_end = ev
+                record = _build_record(trial, req, resp, v_start, v_end, time.monotonic() - t0, extra)
                 await asyncio.to_thread(_append, trial, record)
                 _strip_for_client(resp, asked)
                 body_text = await asyncio.to_thread(json.dumps, resp)
@@ -417,6 +705,8 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
     # event loop -- a synchronous json.dumps of a large payload here would block the
     # loop and starve the WebSocket keepalive (missed pongs -> the relay drops us
     # with a 1011). See main()'s ping settings.
+    if ws is None:  # local mode (serve_local): the HTTP handler returns the response itself
+        return resp
     payload = await asyncio.to_thread(json.dumps, resp)
     # Serialize sends: concurrent handle() tasks writing the same socket would
     # interleave frames and trip a 1002 protocol error on the relay. If the socket
@@ -429,13 +719,92 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
         log(f"dropping response {frame['id']}: ws send failed ({e})")
 
 
+UPSTREAM_HEALTH_PATH = os.environ.get("UPSTREAM_HEALTH_PATH", "")
+_up_health = {"t": 0.0, "ok": True}
+
+
+async def _upstream_ok(client: httpx.AsyncClient) -> bool:
+    if not UPSTREAM_HEALTH_PATH:
+        return True
+    if time.monotonic() - _up_health["t"] > 5:
+        try:
+            r = await client.get(_upstream_base() + UPSTREAM_HEALTH_PATH, timeout=10,
+                                 headers={"authorization": f"Bearer {BACKEND_API_KEY}"} if BACKEND_API_KEY else {})
+            ok = r.status_code == 200
+        except Exception:
+            ok = False
+        if ok != _up_health["ok"]:
+            log(f"upstream {_upstream_base()}{UPSTREAM_HEALTH_PATH} {'back up' if ok else 'DOWN'}")
+        _up_health.update(t=time.monotonic(), ok=ok)
+    return _up_health["ok"]
+
+
+def _client() -> httpx.AsyncClient:
+    n = int(os.environ.get("FWD_MAX_CONNECTIONS", "2048"))
+    return httpx.AsyncClient(timeout=float(os.environ.get("RELAY_REQUEST_TIMEOUT", "600")),
+                             limits=httpx.Limits(max_connections=n, max_keepalive_connections=min(n, 512)))
+
+
+async def serve_local(client: httpx.AsyncClient) -> None:
+    """Local mode (hpc-sandbox, no Modal relay): serve the relay's routes over HTTP on a Unix socket
+    (LOCAL_SOCKET; hpc-sandbox pods reach it as an upstream, http://llm:<port>) and/or 127.0.0.1:LOCAL_PORT (host
+    side: the dispatcher's health check, the startup probe). Each request becomes the frame the relay would have
+    sent, so capture, budget notes and the token cap are unchanged. Requests need Authorization: Bearer
+    RELAY_SECRET, as through the relay."""
+    from aiohttp import web
+
+    seq = 0
+
+    async def route(request: "web.Request") -> "web.Response":
+        nonlocal seq
+        if request.path == "/health":
+            up = await _upstream_ok(client)
+            return web.json_response({"ok": True, "bridge_connected": up, "upstream_ok": up, "mode": "local"})
+        # Bearer (OpenAI clients) or x-api-key (Anthropic clients: Claude Code's ANTHROPIC_API_KEY)
+        if RELAY_SECRET and request.headers.get("authorization", "") != f"Bearer {RELAY_SECRET}" \
+                and not hmac.compare_digest(request.headers.get("x-api-key", ""), RELAY_SECRET):
+            return web.json_response({"error": {"message": "unauthorized"}}, status=401)
+        seq += 1
+        frame = {"id": seq, "method": request.method, "path": request.path, "query": request.query_string,
+                 "body": await request.text()}
+        resp = await handle(None, None, frame, client)
+        return web.Response(status=resp["status"], text=resp["body"],
+                            content_type=(resp["content_type"] or "application/json").split(";")[0].strip())
+
+    app = web.Application(client_max_size=1 << 30)
+    app.router.add_route("*", "/{tail:.*}", route)
+    runner = web.AppRunner(app, keepalive_timeout=75)
+    await runner.setup()
+    sock, port = os.environ.get("LOCAL_SOCKET"), os.environ.get("LOCAL_PORT")
+    if sock:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(sock)
+        os.makedirs(os.path.dirname(sock), exist_ok=True)
+        await web.UnixSite(runner, sock).start()
+        os.chmod(sock, 0o600)  # only our uid (the pods' relays run as our uid)
+        log(f"local mode: listening on unix:{sock}")
+    if port:
+        await web.TCPSite(runner, "127.0.0.1", int(port)).start()
+        log(f"local mode: listening on http://127.0.0.1:{port}")
+    log(f"local mode: forwarding to {_upstream_base()}" + (f" (pool {POOL_SPEC})" if POOL_SPEC else ""))
+    await asyncio.Event().wait()
+
+
 async def main() -> None:
+    if os.environ.get("LOCAL_SOCKET") or os.environ.get("LOCAL_PORT"):
+        if CAPTURE_DIR:
+            os.makedirs(CAPTURE_DIR, exist_ok=True)
+            log(f"capturing chat completions -> {CAPTURE_DIR} (version file: {WEIGHT_VERSION_FILE or 'none'})")
+            threading.Thread(target=_retry_loop, daemon=True).start()
+        async with _client() as client:
+            await serve_local(client)
+        return
     headers = {"Authorization": f"Bearer {RELAY_SECRET}"}
     if CAPTURE_DIR:
         os.makedirs(CAPTURE_DIR, exist_ok=True)
         log(f"capturing chat completions -> {CAPTURE_DIR} (version file: {WEIGHT_VERSION_FILE or 'none'})")
         threading.Thread(target=_retry_loop, daemon=True).start()
-    async with httpx.AsyncClient(timeout=float(os.environ.get("RELAY_REQUEST_TIMEOUT", "600"))) as client:
+    async with _client() as client:
         while True:
             try:
                 async with websockets.connect(
@@ -450,7 +819,7 @@ async def main() -> None:
                     ping_interval=30,
                     ping_timeout=90,
                 ) as ws:
-                    log(f"connected to relay; forwarding to {VLLM_LOCAL_URL}")
+                    log(f"connected to relay; forwarding to {_upstream_base()}")
                     send_lock = asyncio.Lock()  # one per connection
                     async for msg in ws:
                         # Parse the (large) request frame off the loop so keepalives

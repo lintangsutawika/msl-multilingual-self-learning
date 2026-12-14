@@ -1,0 +1,16 @@
+Vendored from /home/aci18914wh/hf-dev/train/harnessforge-dppo/src/harnessforge (copy, not a git checkout) on 2026-11-27; files dated 2026-11-22.
+Only the stdlib-only core needed by the pool: __init__, contracts, records, pool/, launch/. Unmodified.
+03bb0a3c1cc60c71fd7351ee8e65900cff31521c4e074ea092b2583a93e0dfa6  contracts.py
+55819e706a83a4f7fe22888d6282f4dcbb5ac45571ed906f1e0beba8c21b0e85  __init__.py
+e4ff50f7980c6bcb74a212c66263972da32e336e24517b9ebf6eee464f040494  records.py
+08683948fdedf60fcf70668134cdba9c80f76273e73ed383681becce0d14fa07  launch/base.py
+1f2ce24266da82962366631b838a90d0a1058cb5205843195434e37f311eac4c  launch/__init__.py
+738dd2029f941656ab44796953cbadfcda55e697340d4f0c344561ced4e69c53  launch/local.py
+f5f1ef24cce8059c26fcb1baef12ed289f675658e9a51c59b37537979dffe598  launch/pbs.py
+d091628b64e1e6ce2c69c7237b710430fd2d37a2d465cabbc5e9ab39044bee89  launch/slurm.py
+32ddb0c8a0e59230463b1cadee6859d36a72440eed94d8caca585ff28c57582e  pool/http.py
+03a1598de6b701af1a05424d9321ee40110769e00ca2de9a2e21ef4c272de749  pool/__init__.py
+24916a4943d0ed21e85895d7241c6a31002150a857e06db9dfb0d74361ba3387  pool/__main__.py
+fb1ec0078345ceabeefff1a3dae34b1f2f95f3be38e2dc8635c291e169567498  pool/node.py
+612eb59b1a66976fa9504680ca3cc553361c47bccc01aa67bffa2a4281d16867  pool/sglang.py
+aa9fa31b79eabd24854faf351a239e378fd78e578a48eaf7d2bd6a93514d5bc2  pool/state.py

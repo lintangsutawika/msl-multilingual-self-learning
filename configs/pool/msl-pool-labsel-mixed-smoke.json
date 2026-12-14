@@ -1,0 +1,41 @@
+{
+ "pool_id": "msl-pool-labsel-mixed-smoke",
+ "state_root": "/groups/gai51740/aci18914wh/msl/pools",
+ "sif": "/home/aci18914wh/mho-model-harness-optimization/miles.sif",
+ "python": "python3",
+ "binds": [
+  "/groups",
+  "/groups/gai51740/aci18914wh/msl/pools/.emptyroot:/root"
+ ],
+ "router_args": {
+  "policy": "cache_aware"
+ },
+ "policy": {
+  "id": "0",
+  "path": "/home/aci18914wh/.cache/huggingface/hub/models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+  "base_model": "/home/aci18914wh/.cache/huggingface/hub/models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+ },
+ "spec": {
+  "nodes": 1,
+  "gpus_per_node": 8,
+  "tp": 1,
+  "served_name": "qwen3.5-9B",
+  "max_context": 262144,
+  "engine_args": {
+   "tool-call-parser": "qwen3_coder",
+   "enable-metrics": true
+  },
+  "launcher": {
+   "kind": "pbs",
+   "queue": "R9920261300",
+   "account": "gai51740",
+   "resource_type": "rt_HF",
+   "walltime": "06:00:00",
+   "name_prefix": "mslp"
+  }
+ },
+ "msl": {
+  "router_api_key": false
+ },
+ "_comment": "labsel mixed-pool smoke (scripts/port/run_labsel_mixed_smoke.sh): 1 rt_HF node x 8 TP1 engines."
+}
