@@ -20,7 +20,7 @@ Predict pizza.
 
 def args(**kw):
     d = dict(agent_hours=12.0, cpus=20, memory_gb=220, max_steps=3000, cmd_minutes=30, gpu_stack="torch",
-             lab=False, validate="off", rules="default")
+             lab=False, accum=False, parallel=4, selector=False, validate="off", rules="default")
     d.update(kw)
     return SimpleNamespace(**d)
 
