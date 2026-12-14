@@ -40,6 +40,7 @@ import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -373,9 +374,9 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path, selector: bool = Fals
                             stdout=out, stderr=subprocess.STDOUT)
 
 
-def merge_record(trial: str, a) -> None:
+def merge_record(trial: str, a):
     """Merge a finished experiment's record into its task's archive at once (a stub no-submission record if it made
-    model calls but left none); drop its snapshot."""
+    model calls but left none); drop its snapshot (in the background; returns that Future)."""
     from src.rollout.lab_record import merge
     task = trial.split("__")[0]
     try:
@@ -388,7 +389,16 @@ def merge_record(trial: str, a) -> None:
         merge(a.run_dir / "records" / task, a.jobs_dir / trial, trial, log=log, t=idx.get("t"), stub=made_calls)
     except Exception as e:  # a failed merge loses one experiment's record, never the dispatcher
         log(f"record merge {trial} FAILED: {type(e).__name__}: {e}")
-    shutil.rmtree(a.run_dir / "record_snapshots" / trial, ignore_errors=True)
+    return _CLEANUP.submit(shutil.rmtree, a.run_dir / "record_snapshots" / trial, ignore_errors=True)
+
+
+# The main loop is serial, and with LAB_RECORD each launch hard-links the task's whole archive into a snapshot (cp -al)
+# and each finished trial deletes its snapshot, both on Lustre and both growing with the archive. In accum1 (~150
+# records per task after 12 h) that was ~2.7 s per launch + ~2.6 s per delete, ~75% of the loop: launches fell behind
+# and experiments in flight dropped from ~155 to ~70-90 of 160. So the deletes run in the background (nothing waits
+# for them) and the launches of one batch run concurrently (DISPATCH_LAUNCH_THREADS, default 8; 1 = one by one).
+_CLEANUP = ThreadPoolExecutor(max_workers=2, thread_name_prefix="snapshot-rm")
+LAUNCH_THREADS = max(1, int(os.environ.get("DISPATCH_LAUNCH_THREADS", "8") or 1))
 
 
 class SelectorQueue:
@@ -700,6 +710,7 @@ def main() -> int:
     exhausted = False
     paused = False
     fast_fails, hold_until = 0, 0.0
+    launcher = ThreadPoolExecutor(max_workers=LAUNCH_THREADS, thread_name_prefix="launch")
     while not exhausted or running:
         if stopping["sig"]:
             log(f"SIGTERM: stopping {len(running)} running trial(s) (grace {grace:.0f}s)")
@@ -717,6 +728,7 @@ def main() -> int:
                     merge_selection(t, a) if is_selector(t) else merge_record(t, a)
             for t in list(HELPERS):
                 stop_helpers(t)
+            _CLEANUP.shutdown(wait=True)
             log(f"stopped; {len(left)} trial(s) killed after the grace period")
             return 143
         if not exhausted and stop_file.exists():
@@ -741,18 +753,23 @@ def main() -> int:
                 log("relay down (no /health or no bridge); pausing new trials" if paused else "relay back; resuming")
         # After a run of launch failures, start one probe trial per pause instead of filling every slot.
         held = time.time() < hold_until
-        launched = 0
-        while not paused and not held and not exhausted and len(running) < a.max_concurrent:
-            if batch and launched >= batch:
+        # Pick this batch first (accum-perf: the launches then run concurrently, DISPATCH_LAUNCH_THREADS); picks of the
+        # batch count toward each pool's cap and each task's in-flight count. Selectors (labsel) go first when due.
+        picks: list[tuple[str, str, bool]] = []  # (task, trial, selector)
+        while not paused and not held and not exhausted and len(running) + len(picks) < a.max_concurrent:
+            if batch and len(picks) >= batch:
                 break
             sel = False
             if sched is not None:
+                ri = running_in()
+                for tk0, _tr0, s0 in picks:
+                    ri[pools.pool(tk0, s0)] += 1
                 if LAB_SEL:
                     ret = sched.pop_retired()
                     for tk, trs in ret:
                         log(f"selector for {tk}: waiting for its visit's {len(trs)} experiment(s) to finish")
                     selq.add(ret)
-                tk = selq.ready(running) if LAB_SEL and pools.room("cpu", running_in()) else None
+                tk = selq.ready(running) if LAB_SEL and pools.room("cpu", ri) else None
                 if tk is not None:  # the visit's experiments are all merged: its selector goes first
                     nc = sel_candidates(a.run_dir / "records" / tk)
                     if nc < 2:
@@ -761,8 +778,11 @@ def main() -> int:
                     n_sel[0] += 1
                     nxt, sel = (tk, f"{tk}__{datetime.now().strftime('%m%d%H%M%S')}{SEL_MARK}{n_sel[0]}"), True
                 else:
-                    ri = running_in()
-                    tk = sched.pick(inflight_by_task(), time.time(), ok=lambda t: pools.room(pools.pool(t), ri))
+                    ibt = inflight_by_task()
+                    for tk0, _tr0, s0 in picks:
+                        if not s0:
+                            ibt[tk0] = ibt.get(tk0, 0) + 1
+                    tk = sched.pick(ibt, time.time(), ok=lambda t: pools.room(pools.pool(t), ri))
                     if tk is None:
                         break
                     n_lab[0] += 1
@@ -773,19 +793,29 @@ def main() -> int:
             if nxt is None:
                 exhausted = True
                 break
-            pool_of[nxt[1]] = pools.pool(nxt[0], sel)
-            n_pool[pool_of[nxt[1]]] += 1
-            try:
-                running[nxt[1]] = launch(*nxt, ep, a, logs, selector=sel)
-            except Exception as e:  # e.g. the record snapshot or the host grader failed: a failed trial, not a dead dispatcher
-                log(f"LAUNCH ERROR {nxt[1]}: {type(e).__name__}: {e}")
-                stop_helpers(nxt[1])
-                running[nxt[1]] = subprocess.Popen(["false"])
-            started[nxt[1]] = time.time()
-            launched += 1
-            n_started += 1
+            picks.append((nxt[0], nxt[1], sel))
             if a.fast_fail_run and fast_fails >= a.fast_fail_run:
                 break
+
+        def launch_one(pick):
+            task, trial, selector = pick
+            try:
+                p = launch(task, trial, ep, a, logs, selector=selector)
+            except Exception as e:  # e.g. the record snapshot or the host grader failed: a failed trial, not a dead dispatcher
+                log(f"LAUNCH ERROR {trial}: {type(e).__name__}: {e}")
+                stop_helpers(trial)
+                p = subprocess.Popen(["false"])
+            return p, time.time()
+        if LAUNCH_THREADS > 1 and len(picks) > 1:
+            launched = list(launcher.map(launch_one, picks))
+        else:
+            launched = [launch_one(x) for x in picks]
+        for (task, trial, selector), (p, t_start) in zip(picks, launched):
+            pool_of[trial] = pools.pool(task, selector)
+            n_pool[pool_of[trial]] += 1
+            running[trial] = p
+            started[trial] = t_start
+            n_started += 1
         for trial, p in list(running.items()):
             if (a.stop_after_validates > 0 and trial not in early_stopped and p.poll() is None
                     and fresh_validates(spool_dir / f"{trial}.jsonl") >= a.stop_after_validates):
@@ -824,6 +854,7 @@ def main() -> int:
             time.sleep(min(1.0, tick))
     for t in list(HELPERS):
         stop_helpers(t)
+    _CLEANUP.shutdown(wait=True)
     log("drained: all running trials finished" if draining else "all trials finished")
     return 0
 

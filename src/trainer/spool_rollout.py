@@ -125,6 +125,7 @@ import re
 import csv
 import json
 import os
+import stat as stat_mod
 import time
 from pathlib import Path
 
@@ -284,7 +285,7 @@ def _grade(trial: str) -> dict | None:
     """The verifier's grade of the trial's final submission, or None while it is not graded.
     Waits for harbor's result.json too (written just after the grade), which says whether the
     agent was stopped by its wall-clock limit (_hit_limit)."""
-    for g in TRIALS_DIR.glob(f"{trial}/*/verifier/grade.json"):
+    for g in (TRIALS_DIR / trial).glob("*/verifier/grade.json"):  # not TRIALS_DIR.glob(f"{trial}/..."): that lists all trials
         if not (g.parent.parent / "result.json").exists():
             return None
         try:
@@ -323,7 +324,7 @@ _INFRA_LOGGED: set[str] = set()
 def _infra_failed(trial: str) -> bool:
     """True if the trial's sandbox was lost (src/sandbox/hpc_sandbox_env.py writes <trial dir>/infra_failure.json, e.g.
     when its sandbox-host job died): an infrastructure failure, never scored or trained on."""
-    if any(TRIALS_DIR.glob(f"{trial}/*/infra_failure.json")) or any(TRIALS_DIR.glob(f"{trial}/infra_failure.json")):
+    if any((TRIALS_DIR / trial).glob("*/infra_failure.json")) or (TRIALS_DIR / trial / "infra_failure.json").exists():
         if trial not in _INFRA_LOGGED:
             _INFRA_LOGGED.add(trial)
             _log(f"skip {trial}: infrastructure failure (sandbox lost)")
@@ -1207,7 +1208,9 @@ def _accum_experiments(directions: dict) -> list[dict]:
         if not _wanted(trial):
             continue
         if trial not in _ACCUM_RAW:
-            res = next(iter(TRIALS_DIR.glob(f"{trial}/*/result.json")), None)
+            # (TRIALS_DIR / trial).glob, not TRIALS_DIR.glob(f"{trial}/..."): Python's glob matched the literal trial name
+            # against every entry of TRIALS_DIR (16k in accum1: ~1e9 regex matches, ~850 s per full pass)
+            res = next(iter((TRIALS_DIR / trial).glob("*/result.json")), None)
             if res is None:
                 continue  # still running
             comp = _competition(trial)
@@ -1223,7 +1226,7 @@ def _accum_experiments(directions: dict) -> list[dict]:
                 reason = "no metric direction"
             traj = grade = None
             if reason is None:
-                for tf in TRIALS_DIR.glob(f"{trial}/*/agent/trajectory.json"):
+                for tf in (TRIALS_DIR / trial).glob("*/agent/trajectory.json"):
                     try:
                         traj = json.loads(tf.read_text())
                     except Exception:
@@ -1309,6 +1312,119 @@ def accum_advantages(exps: list[dict], now: float, R: dict) -> dict:
     return out
 
 
+# --- Incremental spool scan for lab_accum (accum1: every poll re-read and re-parsed EVERY trainable experiment's spool
+# file -- 16k files / 199 GB by the end -- although only the few with an unconsumed, fresh segment can be trained;
+# perf/rollout_time grew linearly to ~2,800 s per step, wait_time_ratio 0.89). A finished experiment's spool file does
+# not change, so each file is parsed once per (size, mtime) and reduced to per-segment facts: first call id, aligned
+# (all calls have aligned logprobs and response tokens), sequence length, lowest weight_version. Each poll filters
+# these facts exactly as before (consumed, alignment, SPOOL_MAX_TOKENS, staleness) and holds the parsed calls only of
+# experiments that still have an eligible segment (re-read when one becomes eligible again, e.g. a lower step).
+# The facts are also appended to SPOOL_SEG_INDEX (default <SPOOL_STATE dir>/accum_seg_index.jsonl; "off" = memory
+# only), so a restarted trainer does not re-read the whole spool. Same segments, order and advantages as the full scan.
+_SEG_META: dict[str, tuple] = {}   # trial -> ((size, mtime_ns), facts or None = skip: empty / capture_gap)
+_SEG_RECS: dict[str, tuple] = {}   # trial -> ((size, mtime_ns), [segments]) while one of its segments is eligible
+_SEG_INDEX_V = 1
+_SEG_INDEX = os.environ.get("SPOOL_SEG_INDEX", str(SPOOL_STATE.parent / "accum_seg_index.jsonl"))
+_SEG_INDEX = None if _SEG_INDEX.strip().lower() in ("off", "0", "") else Path(_SEG_INDEX)
+if _SEG_INDEX is not None and REWARD == "lab_accum":
+    try:
+        with open(_SEG_INDEX) as _fh:
+            for _line in _fh:
+                try:
+                    _x = json.loads(_line)
+                    if _x.get("v") == _SEG_INDEX_V:
+                        _SEG_META[_x["trial"]] = (tuple(_x["key"]), _x["meta"])
+                except Exception:
+                    continue  # a partly written last line
+    except OSError:
+        pass
+
+
+def _spool_facts(calls: list[dict]) -> tuple[dict, list[list[dict]]]:
+    """(facts, segments) of a trial's calls (sorted by ts). Facts: first call id, call count and per segment
+    [first call id, aligned, sequence length (None unless aligned), lowest weight_version (None if none)]. Pure."""
+    segs = _segments(calls)
+    rows = []
+    for s in segs:
+        ok = all(c.get("ids_logprobs_aligned") and c.get("response_token_ids") for c in s)
+        vs = [c["weight_version"] for c in s if c.get("weight_version") is not None]
+        rows.append([s[0]["id"], ok, _seq_len(s) if ok else None, min(vs) if vs else None])
+    return {"first": calls[0]["id"], "calls": len(calls), "segs": rows}, segs
+
+
+def _seg_eligible(row: list, consumed: set[str], step: int) -> bool:
+    """The full scan's segment filter, on a segment's facts."""
+    sid, ok, n_tok, v_min = row
+    if sid in consumed or not ok or n_tok > MAX_TOKENS:
+        return False
+    # min over calls of max(v, CRITIC_ONLY_STEPS) == max(min v, CRITIC_ONLY_STEPS)
+    return not (MAX_STALENESS and v_min is not None and step - _eff_version(v_min) > int(MAX_STALENESS))
+
+
+def _accum_read(trial: str, f: Path, key: tuple):
+    """Parse a spool file; record its facts (memory + index). Returns (facts or None, segments or None)."""
+    recs = []
+    for line in f.read_text().splitlines():
+        try:
+            recs.append(json.loads(line))
+        except Exception:
+            continue
+    meta = segs = None
+    if recs and not any(r.get("capture_gap") for r in recs):
+        meta, segs = _spool_facts(sorted(recs, key=lambda r: r.get("ts", 0)))
+    if _SEG_META.get(trial) != (key, meta):
+        _SEG_META[trial] = (key, meta)
+        if _SEG_INDEX is not None:
+            try:
+                with open(_SEG_INDEX, "a") as fh:
+                    fh.write(json.dumps({"v": _SEG_INDEX_V, "trial": trial, "key": list(key), "meta": meta}) + "\n")
+            except OSError as e:
+                _log(f"accum: cannot append to {_SEG_INDEX}: {e}")
+    return meta, segs
+
+
+def _accum_spool(trial: str, consumed: set[str], step: int):
+    """(facts, eligible segments in trial order) of a trainable experiment, or None if its spool file is missing,
+    empty or has a capture gap. Parses the file only if it is new or changed, or if a segment is eligible and its
+    calls are not held from an earlier poll."""
+    f = SPOOL_DIR / f"{trial}.jsonl"
+    try:
+        st = f.stat()
+    except OSError:
+        return None
+    if not stat_mod.S_ISREG(st.st_mode):
+        return None
+    key = (st.st_size, st.st_mtime_ns)
+    segs = None
+    cached = _SEG_META.get(trial)
+    if cached is None or tuple(cached[0]) != key:
+        meta, segs = _accum_read(trial, f, key)
+    else:
+        meta = cached[1]
+    if meta is None:
+        _SEG_RECS.pop(trial, None)
+        return None
+    want = [i for i, row in enumerate(meta["segs"]) if _seg_eligible(row, consumed, step)]
+    if not want:
+        _SEG_RECS.pop(trial, None)  # nothing trainable now: keep the facts only
+        return meta, []
+    if segs is None:
+        held = _SEG_RECS.get(trial)
+        if held is not None and held[0] == key:
+            segs = held[1]
+        else:
+            meta, segs = _accum_read(trial, f, key)
+            if meta is None:
+                _SEG_RECS.pop(trial, None)
+                return None
+            want = [i for i, row in enumerate(meta["segs"]) if _seg_eligible(row, consumed, step)]
+            if not want:
+                _SEG_RECS.pop(trial, None)
+                return meta, []
+    _SEG_RECS[trial] = (key, segs)
+    return meta, [segs[i] for i in want]
+
+
 def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float]]:
     directions = _directions()
     exps = _accum_experiments(directions)
@@ -1340,33 +1456,15 @@ def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict],
             a_peer, case0, peers0 = live
             live = (combine_advantage(a_peer, FR[trial][1]), case0, peers0)
         a, case, peers = _ACCUM_FIXED.get(trial, live)
-        f = SPOOL_DIR / f"{trial}.jsonl"
-        if not f.is_file():
-            continue
-        recs = []
-        for line in f.read_text().splitlines():
-            try:
-                recs.append(json.loads(line))
-            except Exception:
-                continue
-        if not recs or any(r.get("capture_gap") for r in recs):
-            continue
-        calls = sorted(recs, key=lambda r: r.get("ts", 0))
-        _STATS[calls[0]["id"]] = {"reward": R[trial], "calls": len(calls), "partial": False, "case": case,
-                                  "frontier": FR[trial][1]}
+        got = _accum_spool(trial, consumed, step)
+        if got is None:
+            continue  # no spool file, no calls, or the forwarder lost calls (capture_gap)
+        meta, segs = got
+        _STATS[meta["first"]] = {"reward": R[trial], "calls": meta["calls"], "partial": False, "case": case,
+                                 "frontier": FR[trial][1]}
         n = 0
-        for seg in _segments(calls):
-            if seg[0]["id"] in consumed:
-                continue
-            if not all(c.get("ids_logprobs_aligned") and c.get("response_token_ids") for c in seg):
-                continue
-            if _seq_len(seg) > MAX_TOKENS:
-                continue
-            if MAX_STALENESS:
-                steps = [_eff_version(c["weight_version"]) for c in seg if c.get("weight_version") is not None]
-                if steps and step - min(steps) > int(MAX_STALENESS):
-                    continue
-            _EPISODE_OF[seg[0]["id"]] = calls[0]["id"]
+        for seg in segs:
+            _EPISODE_OF[seg[0]["id"]] = meta["first"]
             _ACCUM_SEG_TRIAL[seg[0]["id"]] = trial
             out.append((seg, a))
             n += 1
@@ -1378,7 +1476,7 @@ def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict],
                    + ("none" if FR[trial][0] is None else f"{FR[trial][0]:.3f}") + f" F={FR[trial][1]:.3f} alpha={LAB_ALPHA}" + (" norm" if LAB_NORMALIZE else ""))
                 + f" segments={n}")
         mon = _accum_monitor(e, directions)
-        _STATS[calls[0]["id"]].update(mon)
+        _STATS[meta["first"]].update(mon)
         fr = lambda v: "n/a" if v is None else f"{v:.3f}"
         line += (f"  monitor: val={e.get('mon_val')} test={e.get('mon_test')} R(val)={fr(mon['r_val'])} "
                  f"R(test)={fr(mon['r_test'])}")
