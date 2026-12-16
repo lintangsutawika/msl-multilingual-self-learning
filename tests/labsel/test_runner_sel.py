@@ -145,3 +145,59 @@ def test_continuous_reserves_selector_budget(lr, monkeypatch):
     monkeypatch.setenv("LAB_SEL_MAX_SECONDS", "600"); monkeypatch.setenv("LAB_SEL_MAX_ITER", "10")
     c = m.continuous_cfg()
     assert (c["total_seconds"], c["total_steps"]) == (1800.0, 290)
+
+
+# --- selector nudge (LAB_SEL_NUDGES) ---------------------------------------------------------------------------------
+class SelNudgeConv:
+    """Ends after each run(); nominates (via the CLI) only once it has received `nominate_after` nudge messages."""
+    nominate_after = 1
+    target = "e2"
+    instances = []
+
+    def __init__(self, agent=None, workspace=None, max_iteration_per_run=None):
+        self.ws = Path(workspace); self.msgs = []; self.max_iteration_per_run = max_iteration_per_run
+        self.state = types.SimpleNamespace(events=[])
+        SelNudgeConv.instances.append(self)
+
+    def send_message(self, m):
+        self.msgs.append(m)
+
+    def run(self):
+        self.state.events.append(type("ActionEvent", (), {})())
+        if len(self.msgs) - 1 >= SelNudgeConv.nominate_after:
+            _nominates(SelNudgeConv.target)(self.ws)
+
+    def pause(self):
+        pass
+
+
+def _sel_with_nudges(lr, monkeypatch, nudges, nominate_after):
+    m, lab, tmp = lr
+    for i, s in enumerate([0.7, 0.9, 0.8]):
+        store_rec(lab, f"e{i}", s, i + 1)
+    if nudges is None:
+        monkeypatch.delenv("LAB_SEL_NUDGES", raising=False)
+    else:
+        monkeypatch.setenv("LAB_SEL_NUDGES", str(nudges))
+    SelNudgeConv.nominate_after = nominate_after; SelNudgeConv.instances = []
+    monkeypatch.setattr(m, "Conversation", SelNudgeConv)
+    monkeypatch.setattr(m, "make_agent", lambda *a, **k: None)
+    sel = m.run_selector(INSTR, "m", "k", "u", tmp / "logsn", max_iter=25, max_seconds=600, d=tmp / "ws" / "sel_n")
+    return sel, SelNudgeConv.instances[0]
+
+
+def test_selector_nudge_leads_to_nomination(lr, monkeypatch):
+    sel, conv = _sel_with_nudges(lr, monkeypatch, nudges=2, nominate_after=1)
+    assert sel["nominee"] == "e2" and sel["nudges"] == 1 and sel["ended_by"] == "nominate"
+    assert "You ended without nominating" in conv.msgs[1] and "24 steps left" in conv.msgs[1]
+    assert conv.max_iteration_per_run == 24                       # steps count across continuations
+
+
+def test_selector_nudges_capped(lr, monkeypatch):
+    sel, conv = _sel_with_nudges(lr, monkeypatch, nudges=2, nominate_after=99)
+    assert sel["nominee"] is None and sel["nudges"] == 2 and len(conv.msgs) == 3
+
+
+def test_selector_no_nudge_by_default(lr, monkeypatch):
+    sel, conv = _sel_with_nudges(lr, monkeypatch, nudges=None, nominate_after=1)
+    assert sel["nominee"] is None and sel["nudges"] == 0 and len(conv.msgs) == 1

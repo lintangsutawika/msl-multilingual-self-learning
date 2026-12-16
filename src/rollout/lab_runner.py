@@ -390,6 +390,11 @@ def selector_prompt(instruction: str, n: int, seconds: float | None = None, step
     return re.sub(r"\n{3,}", "\n\n", text).strip() + "\n"
 
 
+SEL_NUDGE = ("You ended without nominating, so the lab has no final answer from you yet. You have about {minutes} "
+             "minutes and {steps} steps left. Choose one of the candidates (`experiments candidates`) and run "
+             "`experiments nominate ID --reason \"...\"` with the reason you expect it to generalize best.")
+
+
 def run_selector(instruction, model, api_key, base_url, logs_dir, max_iter=None, max_seconds=None, d=None) -> dict:
     """One selector conversation over the record (archive + store). Returns the selection: candidates (id, score, seq;
     best first), best_val, nominee (None if it did not nominate), reason, calls, seconds, ended_by; skipped (and no
@@ -398,7 +403,7 @@ def run_selector(instruction, model, api_key, base_url, logs_dir, max_iter=None,
     cands = cli.candidates()
     sel = {"selector": True, "candidates": [{"id": r["id"], "score": cli.shown(r), "seq": r.get("seq")} for r in cands],
            "best_val": cands[0]["id"] if cands else None, "nominee": None, "reason": None, "calls": 0, "seconds": 0,
-           "ended_by": None, "skipped": None, "status": "ok"}
+           "ended_by": None, "skipped": None, "status": "ok", "nudges": 0}
     logs_dir = Path(logs_dir)
     logs_dir.mkdir(parents=True, exist_ok=True)
     it0, secs0 = sel_limits()
@@ -436,6 +441,23 @@ def run_selector(instruction, model, api_key, base_url, logs_dir, max_iter=None,
             threading.Thread(target=watch, daemon=True).start()
             conv.send_message(selector_prompt(instruction, len(cands), max_seconds, max_iter))
             conv.run()
+            # LAB_SEL_NUDGES: the selector ended without nominating while time and steps remain -> tell it what is
+            # left and continue the SAME conversation (steps count across continuations).
+            t_end = t0 + max_seconds
+            while (sel["nudges"] < int(os.environ.get("LAB_SEL_NUDGES") or 0) and "r" not in why
+                   and not (d / ".nominated").exists()):
+                left_s, left_it = t_end - time.time(), max_iter - _count_calls(conv)
+                if left_s < float(os.environ.get("LAB_SEL_NUDGE_MIN_SECONDS") or 60) or left_it < int(os.environ.get("LAB_SEL_NUDGE_MIN_STEPS") or 2):
+                    break
+                sel["nudges"] += 1
+                print(f"[lab] selector: nudge {sel['nudges']} (no nomination; {left_s / 60:.0f} min, {left_it} steps left)",
+                      flush=True)
+                try:
+                    conv.max_iteration_per_run = left_it
+                except Exception:
+                    pass
+                conv.send_message(SEL_NUDGE.format(minutes=max(1, round(left_s / 60)), steps=left_it))
+                conv.run()
             done.set()
             timer.cancel()
             sel["ended_by"] = why.get("r", "agent")
