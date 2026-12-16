@@ -55,7 +55,7 @@ export SPOOL_LAB_FRONTIER_BONUS=${SPOOL_LAB_FRONTIER_BONUS:-0} SPOOL_LAB_ALPHA=$
 # every submission is still graded on the TEST split host-side and logged (overfitting monitor; never shown to agents).
 export LAB_VALIDATE=${LAB_VALIDATE:-on} SPOOL_LAB_REWARD_SPLIT=${SPOOL_LAB_REWARD_SPLIT:-val}
 # The selector (dispatcher + runner: LAB_*; trainer: SPOOL_*).
-export LAB_SELECTOR=${LAB_SELECTOR:-1} LAB_SEL_TOP_M=${LAB_SEL_TOP_M:-5} LAB_SEL_MAX_ITER=${LAB_SEL_MAX_ITER:-25} LAB_SEL_MAX_SECONDS=${LAB_SEL_MAX_SECONDS:-900}
+export LAB_SELECTOR=${LAB_SELECTOR:-1} LAB_SEL_TOP_M=${LAB_SEL_TOP_M:-5} LAB_SEL_MAX_ITER=${LAB_SEL_MAX_ITER:-25} LAB_SEL_MAX_SECONDS=${LAB_SEL_MAX_SECONDS:-900} LAB_SEL_NUDGES=${LAB_SEL_NUDGES:-2}
 export SPOOL_LAB_SELECTOR=${SPOOL_LAB_SELECTOR:-$LAB_SELECTOR} SPOOL_SEL_WEIGHT=${SPOOL_SEL_WEIGHT:-1} SPOOL_SEL_NONOM_A=${SPOOL_SEL_NONOM_A:--0.1}
 if [ "$LAB_VALIDATE" = off ] && [ "$SPOOL_LAB_REWARD_SPLIT" = val ]; then
   echo "run_accum.sh: SPOOL_LAB_REWARD_SPLIT=val needs validation scores, but LAB_VALIDATE=off records none; use test" >&2; exit 2

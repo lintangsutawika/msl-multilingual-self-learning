@@ -128,7 +128,8 @@ LAB_AE = ("LAB_EXP_MAX_ITER", "LAB_CPUS", "LAB_MEMORY_MB", "LAB_VALIDATE", "LAB_
           "LAB_FINAL", "LAB_WORKFLOW", "LAB_CONTINUOUS", "LAB_PARALLEL", "LAB_TOTAL_SECONDS", "LAB_TOTAL_STEPS",
           "LAB_MIN_START_SECONDS", "LAB_MIN_START_STEPS", "LAB_THREADS", "LAB_START_STAGGER",
           "LAB_NUDGES", "LAB_NUDGE_MIN_SECONDS", "LAB_NUDGE_MIN_STEPS",
-          "LAB_SELECTOR", "LAB_SEL_MAX_ITER", "LAB_SEL_MAX_SECONDS", "LAB_SEL_TOP_M")
+          "LAB_SELECTOR", "LAB_SEL_MAX_ITER", "LAB_SEL_MAX_SECONDS", "LAB_SEL_TOP_M", "LAB_SEL_NUDGES",
+          "LAB_SEL_NUDGE_MIN_SECONDS", "LAB_SEL_NUDGE_MIN_STEPS")
 # DISPATCH_LAB_SCHED=0: plain task x rounds order (evals: one trial per task run) instead of the LabScheduler.
 LAB_SCHED = LAB and os.environ.get("DISPATCH_LAB_SCHED", "1") == "1"
 # LAB_SELECTOR=1 with the record and the scheduler (training, docs/labsel/DESIGN.md): when a task leaves the active set
