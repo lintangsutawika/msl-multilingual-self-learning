@@ -10,6 +10,7 @@
   experiments show ID                    one experiment in full, with the paths of its code and kept files
   experiments best                       the best finished experiment (validation score of its submission)
   experiments tags                       every tag with its number of experiments and their best score
+  experiments fork ID                    copy a finished experiment's code and kept files into your folder (fork_ID/)
   experiments candidates                 (selector) the top submitted experiments by validation score, in full
   experiments nominate ID --reason TEXT  (selector) nominate one candidate as the lab's final answer; ends the selection
 """
@@ -31,7 +32,7 @@ SIGNED = re.compile(r"score=(\S+)\s+sig=([0-9a-f]{16})")
 
 DEFAULTS = {"validate": True, "min_field_chars": 20, "validate_cap": 0, "code_file_max_mb": 2.0, "code_max_mb": 10.0,
             "keep_max_mb": 200.0, "submission_max_mb": 500.0, "lower_is_better": False, "list_limit": 20,
-            "sel_top_m": 5, "continuous": False}
+            "sel_top_m": 8, "continuous": False, "auto_submit": True, "sel_tagsets": False, "sel_field_chars": 400}
 # The selector (docs/labsel/DESIGN.md): a short separate episode that reads the record and nominates ONE of the top
 # submitted experiments (by validation score) as the lab's final answer. Its terminal has LAB_SEL_DIR (its own folder,
 # where `experiments nominate` writes the .nominated marker the runner watches) and no LAB_EXP / LAB_STAGE.
@@ -51,7 +52,7 @@ LIB_TAGS = {"lightgbm": "lightgbm", "xgboost": "xgboost", "catboost": "catboost"
             "nltk": "nltk", "spacy": "spacy", "gensim": "gensim", "albumentations": "albumentations",
             "librosa": "librosa", "networkx": "networkx", "skimage": "scikit-image", "implicit": "implicit"}
 GPU_HINT = re.compile(r"\bcuda\b|\.to\(['\"]cuda|gpu_hist|task_type\s*=\s*['\"]GPU|device\s*=\s*['\"](gpu|cuda)", re.I)
-PUBLIC = ("id", "seq", "status", "score", "self_score", "tags", "system_tags", "hypothesis", "summary", "details", "conclusion",
+PUBLIC = ("id", "seq", "status", "auto_submitted", "score", "self_score", "tags", "system_tags", "hypothesis", "summary", "details", "conclusion",
           "entry", "code", "code_truncated", "kept", "submission")
 
 
@@ -204,10 +205,44 @@ def system_tags(code_dir: Path) -> list[str]:
     return sorted({LIB_TAGS[m] for m in mods if m in LIB_TAGS}) + ["gpu" if (gpu and has_gpu) else "cpu"]
 
 
-def _size(p: Path) -> int:
+def _size(p: Path, skip: set | None = None) -> int:
     if p.is_file():
         return p.stat().st_size
-    return sum(q.stat().st_size for q in p.rglob("*") if q.is_file() and not q.is_symlink())
+    return sum(q.stat().st_size for q in p.rglob("*")
+               if q.is_file() and not q.is_symlink() and not (skip and q.resolve() in skip))
+
+
+def redundant_keeps(keeps: list[Path], sub: Path | None, code_file_max_mb: float) -> tuple[set, list[str]]:
+    """Files given to --keep that the record holds anyway: code (captured automatically: CODE_EXT files up to the
+    per-file code cap) and the submitted file (or a byte-identical copy of it). Returns (their resolved paths, one note
+    per skipped top-level entry or folder)."""
+    sub_r = sub.resolve() if sub is not None else None
+    sub_size = sub_r.stat().st_size if sub_r is not None else None
+    sub_sha = []
+
+    def why(f: Path) -> str | None:
+        r = f.resolve()
+        if sub_r is not None and (r == sub_r or (r.stat().st_size == sub_size
+                                                   and (sub_sha or sub_sha.append(sha256(sub_r)) or sub_sha)[0] == sha256(r))):
+            return "the submitted file (stored with the record already)"
+        if f.suffix.lower() in CODE_EXT and f.stat().st_size <= code_file_max_mb * 1e6:
+            return "code (all code in your folder is captured automatically)"
+        return None
+    skip, notes = set(), []
+    for k in keeps:
+        if k.is_file():
+            w = why(k)
+            if w:
+                skip.add(k.resolve())
+                notes.append(f"skipped {k.name}: {w}")
+        else:
+            n = 0
+            for f in k.rglob("*"):
+                if f.is_file() and not f.is_symlink() and why(f):
+                    skip.add(f.resolve()); n += 1
+            if n:
+                notes.append(f"skipped {n} file(s) in {k.name}/: code or the submitted file, which the record holds anyway")
+    return skip, notes
 
 
 def _inside(p: Path, d: Path) -> bool:
@@ -228,6 +263,20 @@ def sha256(f: Path) -> str:
         for b in iter(lambda: fh.read(1 << 20), b""):
             h.update(b)
     return h.hexdigest()
+
+
+def _copy(src: Path, dst: Path):
+    """Copy a file or folder cheaply: a reflink (copy-on-write clone) where the filesystem supports it, else a plain
+    copy. Never a hard link: a kept checkpoint that the experiment (or a fork) later rewrites in place would change the
+    record's copy too."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(["cp", "-R", "--reflink=auto", "--preserve=mode,timestamps", "--", str(src), str(dst)],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        if src.is_dir():
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
 
 
 FIELD_HINT = {"hypothesis": "the idea you tested and why you expected it to work",
@@ -300,12 +349,22 @@ def cmd_validate(a):
     if not f.is_file():
         print(f"validate: no such file: {a.submission}", file=sys.stderr)
         return 2
-    out, err, rc, score, _ = grade(f.resolve())
+    out, err, rc, score, signed = grade(f.resolve())
     sys.stdout.write(out); sys.stderr.write(err)
     if d is not None:
+        entry = {"t": round(time.time(), 1), "file": str(f.resolve()), "score": score}
+        if score is not None and signed is not None and c.get("auto_submit", True):
+            # v2 auto-submit: keep the exact bytes that got this signed score (the agent may overwrite the file later)
+            try:
+                snap = d / ".validated" / f"v{len(validations(d)) + 1}_{f.name}"
+                snap.parent.mkdir(parents=True, exist_ok=True)
+                _copy(f.resolve(), snap)
+                entry.update(signed=signed, sha256=sha256(snap), snap=str(snap))
+            except OSError:
+                pass
         try:
             with open(d / ".validations.jsonl", "a") as fh:
-                fh.write(json.dumps({"t": round(time.time(), 1), "file": str(f.resolve()), "score": score}) + "\n")
+                fh.write(json.dumps(entry) + "\n")
         except OSError:
             pass
     if cap > 0 and d is not None:
@@ -362,7 +421,7 @@ def cmd_submit(a):
                     "your folder, e.g. --entry train.py")
     elif not _inside(entry_abs, d):
         errs.append(f"--entry {a.entry} is outside your folder; give a script in {d}, relative to it, e.g. --entry train.py")
-    keeps = []
+    keeps, keep_notes, keep_skip = [], [], set()
     for k in a.keep or []:
         kp = Path(k)
         kp = kp if kp.is_absolute() else d / kp
@@ -373,7 +432,11 @@ def cmd_submit(a):
         else:
             keeps.append(kp)
     if keeps:
-        tot = sum(_size(k) for k in keeps)
+        # v2: --keep is for checkpoints, cached features/embeddings, out-of-fold predictions. Code is captured anyway
+        # and the submitted file is stored already: such files are skipped (and do not count toward the cap).
+        keep_skip, keep_notes = redundant_keeps(keeps, sub if sub.is_file() else None, float(c["code_file_max_mb"]))
+        keeps = [k for k in keeps if k.resolve() not in keep_skip]
+        tot = sum(_size(k, keep_skip) for k in keeps)
         if tot > float(c["keep_max_mb"]) * 1e6:
             errs.append(f"--keep: {tot / 1e6:.0f} MB in total; a record keeps at most {float(c['keep_max_mb']):g} MB: "
                         "keep fewer or smaller files")
@@ -404,9 +467,13 @@ def cmd_submit(a):
     for k in keeps:
         rel = str(k.resolve().relative_to(d.resolve()))
         dst = rd / "keep" / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        (shutil.copytree if k.is_dir() else shutil.copy2)(k, dst)
+        if k.is_dir() and keep_skip:
+            shutil.copytree(k, dst, ignore=lambda src, names: [n for n in names if (Path(src) / n).resolve() in keep_skip], dirs_exist_ok=True)
+        else:
+            _copy(k, dst)
         kept.append(rel)
+    for note in keep_notes:
+        print(f"--keep: {note}")
     shutil.copy2(sub, rd / sub.name)
     rec = {"id": rid, "status": "submitted", "experiment": os.environ.get("LAB_EXP"), "score": score,
            "signed": signed, "validated": bool(c.get("validate", True)),
@@ -445,6 +512,92 @@ def nosub_record(d: Path, stage: Path, calls: int, seconds: float) -> dict:
     return rec
 
 
+SCRIPT_EXT = {".py", ".ipynb", ".sh", ".r"}
+
+
+def best_validated(d: Path, lower: bool | None = None) -> dict | None:
+    """The experiment's best validated file (`.validations.jsonl`, metric direction from the lab config): an entry
+    with a signed score whose exact bytes are still available (the snapshot taken at validation, or the file itself if
+    unchanged). Ties: the latest."""
+    lower = lower_is_better() if lower is None else lower
+    best = None
+    for v in validations(d):
+        if v.get("score") is None or not v.get("signed"):
+            continue
+        src = None
+        for cand in (v.get("snap"), v.get("file")):
+            if cand and Path(cand).is_file():
+                try:
+                    if v.get("sha256") is None or sha256(Path(cand)) == v["sha256"]:
+                        src = Path(cand)
+                        break
+                except OSError:
+                    pass
+        if src is None:
+            continue
+        if best is None or (v["score"] <= best["score"] if lower else v["score"] >= best["score"]):
+            best = {**v, "src": str(src)}
+    return best
+
+
+def latest_script(d: Path) -> str | None:
+    """The most recently modified script in the experiment folder (not hidden), relative to it."""
+    best = None
+    for root, dirs, files in os.walk(d):
+        dirs[:] = [x for x in dirs if not x.startswith(".") and x not in SKIP_DIRS]
+        for name in files:
+            p = Path(root) / name
+            if name.startswith(".") or p.suffix.lower() not in SCRIPT_EXT or p.is_symlink():
+                continue
+            try:
+                m = p.stat().st_mtime
+            except OSError:
+                continue
+            if best is None or m > best[0]:
+                best = (m, str(p.relative_to(d)))
+    return best[1] if best else None
+
+
+def auto_submit_record(d: Path, stage: Path, calls: int, seconds: float, reason: str = "time cap",
+                       notes: str = "") -> dict | None:
+    """LAB_AUTO_SUBMIT (v2): the runner's record for an experiment that ended without `experiments submit` but
+    validated at least one file: its best validated file is submitted for it (status submitted, auto_submitted true,
+    the signed validation score of exactly those bytes). None if nothing usable was validated (the runner then writes
+    the no-submission record)."""
+    c = cfg()
+    if not c.get("validate", True):
+        return None
+    v = best_validated(d)
+    if v is None:
+        return None
+    src = Path(v["src"])
+    name = Path(v.get("file") or src.name).name
+    rid = new_id()
+    rd = stage / rid
+    rd.mkdir(parents=True, exist_ok=True)
+    entry = latest_script(d)
+    code, skipped = capture_code(d, rd / "code", float(c["code_file_max_mb"]), float(c["code_max_mb"]), entry=entry)
+    _copy(src, rd / name)
+    vals = [x for x in validations(d) if x.get("score") is not None]
+    hist = ", ".join(f"{Path(x.get('file') or '?').name}={x['score']}" for x in vals)[:600]
+    try:
+        sub_rel = str(Path(v["file"]).resolve().relative_to(d.resolve()))
+    except (KeyError, ValueError, OSError):
+        sub_rel = None
+    rec = {"id": rid, "status": "submitted", "auto_submitted": True, "auto_reason": reason, "experiment": d.name,
+           "score": v["score"], "signed": v["signed"], "validated": True, "submission": name,
+           "sha256": sha256(rd / name), "submission_path": sub_rel, "tags": [], "system_tags": system_tags(rd / "code"),
+           "hypothesis": "",
+           "summary": (f"Auto-submitted by the lab at the {reason}: the experiment did not run `experiments submit`, so "
+                       f"its best validated file ({name}, validation score {v['score']}) was submitted for it. No "
+                       "write-up by the experiment." + (f" Its last notes: {notes}" if notes else "")),
+           "details": f"{len(vals)} validation(s), in order: {hist}; {calls} model calls, {seconds / 60:.0f} minutes.",
+           "conclusion": "", "entry": entry, "code": code, "code_truncated": skipped, "kept": [],
+           "validations": len(validations(d)), "submitted_at": round(time.time(), 1)}
+    (rd / "record.json").write_text(json.dumps(rec, indent=1))
+    return rec
+
+
 def public(r: dict) -> dict:
     """What an experiment sees of a record: never its trial, index t, times, signature or test score."""
     return {k: r[k] for k in PUBLIC if k in r}
@@ -454,8 +607,10 @@ def _line(r: dict) -> str:
     seq = f"#{r['seq']}" if r.get("seq") else "#?"
     tags = ", ".join((r.get("tags") or []) + (r.get("system_tags") or []))
     st = "" if r.get("status") == "submitted" else f" [{r.get('status')}]"
+    if r.get("auto_submitted"):
+        st = " [auto-submitted]"
     text = (f"hypothesis: {str(r.get('hypothesis') or '')[:140]} | conclusion: {str(r.get('conclusion') or '')[:140]}"
-            if r.get("status") == "submitted" else str(r.get("summary") or "")[:200])
+            if r.get("status") == "submitted" and not r.get("auto_submitted") else str(r.get("summary") or "")[:200])
     lab = "score" if r.get("score") is not None or r.get("self_score") is None else "self-score"
     return f"{seq:>5}  {r['id']}  {lab}={shown(r)}{st}  tags: {tags or '-'}  | {text}"
 
@@ -531,7 +686,7 @@ def cmd_tags(a):
 
 
 def top_m() -> int:
-    return max(1, int(cfg().get("sel_top_m") or 5))
+    return max(1, int(cfg().get("sel_top_m") or 8))
 
 
 def candidates(rs: list[dict] | None = None, m: int | None = None) -> list[dict]:
@@ -540,17 +695,38 @@ def candidates(rs: list[dict] | None = None, m: int | None = None) -> list[dict]
     rs = records() if rs is None else rs
     sub = [r for r in rs if r.get("status") == "submitted" and shown(r) is not None]
     sub = sorted(sub, key=lambda r: r.get("seq") or 0)  # stable tie-break: earlier record first
-    return ranked(sub)[:m or top_m()]
+    rk = ranked(sub)
+    m = m or top_m()
+    top = rk[:m]
+    if cfg().get("sel_tagsets"):  # LAB_SEL_TAGSETS=1: also the best of every other approach (distinct tag set), <= m more
+        seen = {tag_key(r) for r in top}
+        for r in rk[m:]:
+            if len(top) >= 2 * m:
+                break
+            if tag_key(r) not in seen:
+                seen.add(tag_key(r))
+                top.append({**r, "_tagset_best": True})
+    return top
+
+
+def tag_key(r: dict) -> tuple:
+    """An experiment's approach for LAB_SEL_TAGSETS: its own tags, else its system tags (libraries, cpu/gpu)."""
+    return tuple(sorted(r.get("tags") or [])) or ("sys",) + tuple(sorted(r.get("system_tags") or []))
 
 
 def _cand_block(k: int, r: dict) -> str:
     p = public(r)
     d = Path(r["_dir"])
     lab = "validation score" if r.get("score") is not None else "self-reported validation score (unverified)"
-    out = [f"[{k}] {r['id']}  {lab}: {shown(r)}  (#{r.get('seq') or '?'})",
+    flags = (" [auto-submitted: no write-up]" if r.get("auto_submitted") else "") + (
+        " [best of its tag set]" if r.get("_tagset_best") else "")
+    out = [f"[{k}] {r['id']}  {lab}: {shown(r)}  (#{r.get('seq') or '?'}){flags}",
            f"    tags:       {', '.join((p.get('tags') or []) + (p.get('system_tags') or [])) or '-'}"]
+    n = int(cfg().get("sel_field_chars") or 400)  # concise: `experiments show ID` prints a record in full
     for f in ("hypothesis", "summary", "details", "conclusion"):
-        out.append(f"    {f + ':':<11} {str(p.get(f) or '').strip()}")
+        v = re.sub(r"\s+", " ", str(p.get(f) or "")).strip()
+        if v:
+            out.append(f"    {f + ':':<11} {v if len(v) <= n else v[:n] + ' …'}")
     if r.get("entry"):
         out.append(f"    entry:      {d / 'code' / r['entry']}")
     if r.get("code"):
@@ -569,10 +745,50 @@ def cmd_candidates(a):
         print("No submitted experiment with a score yet: there is nothing to nominate."); return 0
     low = lower_is_better()
     print(f"{len(cs)} candidate(s): the top {top_m()} of {n_sub} submitted experiment(s) by {score_label()} "
-          f"({'lower' if low else 'higher'} is better), best first. Nominate one with "
-          "`experiments nominate ID --reason \"...\"`; `experiments show ID` prints one in full.\n")
+          f"({'lower' if low else 'higher'} is better), best first"
+          + (", then the best experiment of each other tag set" if cfg().get("sel_tagsets") else "")
+          + ". Long fields are shortened (…): `experiments show ID` prints one in full. Nominate one with "
+          "`experiments nominate ID --reason \"...\"`.\n")
     print("\n\n".join(_cand_block(k, r) for k, r in enumerate(cs, 1)))
     return 0
+
+
+def cmd_fork(a):
+    """v2: copy a finished experiment's captured code and kept files (e.g. checkpoints) into fork_<ID>/ of the current
+    experiment's folder, keeping their relative paths, so this experiment can resume or extend it."""
+    d = exp_dir()
+    if SEL_DIR is not None or d is None or not os.environ.get("LAB_EXP"):
+        print("experiments fork: only an experiment can fork (it copies files into your experiment folder)", file=sys.stderr)
+        return 2
+    r = next((x for x in records() if x.get("id") == a.id), None)
+    if r is None:
+        print(f"experiments fork: no experiment {a.id}; ids are listed by `experiments list`", file=sys.stderr)
+        return 1
+    src = Path(r["_dir"])
+    dest = d / f"fork_{a.id}"
+    if dest.exists():
+        print(f"experiments fork: {dest} exists already (forked before); use it, or remove it to fork again", file=sys.stderr)
+        return 2
+    dest.mkdir(parents=True)
+    n_code = n_keep = 0
+    if (src / "code").is_dir():
+        _copy_contents(src / "code", dest)
+        n_code = len(r.get("code") or [])
+    if (src / "keep").is_dir():
+        _copy_contents(src / "keep", dest)
+        n_keep = len(r.get("kept") or [])
+    mb = _size(dest) / 1e6
+    print(f"Forked {a.id} into {dest}/ ({n_code} code file(s), {n_keep} kept file(s)/folder(s), {mb:.1f} MB), with "
+          f"the paths they had in {a.id}'s folder." + (f" Its entry point: {dest / r['entry']}." if r.get("entry") else "")
+          + f" Its {score_label()}: {shown(r)}. Scripts may refer to that experiment's own folder "
+          f"(/workspace/{r.get('experiment') or 'exp_...'}): point them at {dest} (or your folder) before running. "
+          "Your own experiment continues as usual: validate, then submit a file from your folder.")
+    return 0
+
+
+def _copy_contents(src: Path, dest: Path):
+    for x in sorted(src.iterdir()):
+        _copy(x, dest / x.name)
 
 
 def nominated() -> dict | None:
@@ -651,7 +867,11 @@ example:
     --summary "5-fold LightGBM with target encoding of the 6 categoricals; averaged fold models" \\
     --details "lr 0.03, 2000 rounds, early stopping 100, num_leaves 63; CV 0.871, validate 0.868" \\
     --conclusion "Target encoding +0.01 over one-hot; deeper trees overfit. Next: add count features" \\
-    --tags gbdt,lightgbm,target-encoding,cv5 --keep features.parquet"""
+    --tags gbdt,lightgbm,target-encoding,cv5 --keep features.parquet
+
+--keep is for what later experiments can reuse: model checkpoints, cached features/embeddings, out-of-fold
+predictions (they get them with `experiments fork ID`). Not scripts (all code in your folder is captured automatically)
+or the submitted file (stored already): those are skipped."""
 
 
 JUDGED = {False: "Your experiment is judged on the validation score of this file (the score `validate` reports).",
@@ -686,10 +906,12 @@ def build_parser():
   show      one experiment in full + paths of its code e.g. experiments show e3fa9c01d2
   best      the experiment with the best validation score   e.g. experiments best
   tags      every tag: how many experiments, best score       e.g. experiments tags
+  fork      copy an experiment's code + kept files (checkpoints) into your folder, to resume or extend it
+            e.g. experiments fork e3fa9c01d2   (-> fork_e3fa9c01d2/)
   validate  a validation score for a file; records nothing    e.g. experiments validate preds.csv  (= validate preds.csv)
   submit    record your experiment ONCE; ends it              e.g. experiments submit preds.csv --entry train.py ..."""
     if SEL_DIR is not None:  # the selector: candidates / nominate instead of validate / submit
-        lines = "\n".join(l for l in lines.splitlines() if not l.lstrip().startswith(("validate", "submit"))) + """
+        lines = "\n".join(l for l in lines.splitlines() if not l.lstrip().startswith(("validate", "submit", "fork", "e.g. experiments fork"))) + """
   candidates  the top submitted experiments, in full          e.g. experiments candidates
   nominate    nominate ONE candidate as the final answer; ends the selection
               e.g. experiments nominate e3fa9c01d2 --reason \"5-fold CV agrees with validate; ...\""""
@@ -719,8 +941,11 @@ def build_parser():
     p.add_argument("--tags", default="", metavar="A,B",
                    help="comma-separated tags for the approach (lowercased, spaces -> hyphens), e.g. --tags gbdt,nn,pretrained,feature-eng,cv5")
     p.add_argument("--keep", action="append", metavar="PATH",
-                   help=f"a file or folder in your experiment folder to keep with the record for later experiments "
-                        f"(e.g. cached features); repeatable; at most {keep:g} MB in total, e.g. --keep feats.parquet")
+                   help=f"a file or folder in your experiment folder to keep with the record for later experiments: "
+                        f"model checkpoints, cached features/embeddings, out-of-fold predictions (later experiments "
+                        f"get them with `experiments fork ID`). NOT scripts (all your code is captured automatically) "
+                        f"or the submitted file (stored already): those are skipped. Repeatable; at most {keep:g} MB "
+                        f"in total, e.g. --keep model.pt --keep feats.parquet")
     p.set_defaults(f=cmd_submit)
     p = (sp.add_parser if val else _hidden(sp))("validate", help="a validation score for FILE; records nothing (same as `validate FILE`)",
                       description="Score FILE on the validation set (hidden rows of the test set) and print score=...; "
@@ -756,6 +981,15 @@ def build_parser():
                   description="Every tag (yours and the system's: libraries used, cpu/gpu) with how many experiments "
                               "carry it and their best validation score.\n\nexample:\n  experiments tags",
                   formatter_class=argparse.RawDescriptionHelpFormatter).set_defaults(f=cmd_tags)
+    p = (sp.add_parser if SEL_DIR is None else _hidden(sp))(
+        "fork", help="copy an experiment's code and kept files into your folder (fork_ID/), to resume or extend it",
+        description="Copy a finished experiment's captured code and kept files (e.g. model checkpoints, cached "
+                    "features) into a new subfolder fork_ID/ of your experiment folder, with the paths they had, so you "
+                    "can resume or extend that experiment (e.g. continue training from its checkpoint). Its scripts may "
+                    "refer to its own folder: adjust paths. Your experiment continues as usual.\n\nexample:\n"
+                    "  experiments fork e3fa9c01d2", formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("id", metavar="ID", help="an experiment id from `experiments list`, e.g. e3fa9c01d2")
+    p.set_defaults(f=cmd_fork)
     m = top_m()
     add = sp.add_parser if SEL_DIR is not None else _hidden(sp)
     add("candidates", help=f"the top {m} submitted experiments by validation score, in full",

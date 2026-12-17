@@ -731,7 +731,11 @@ def _lab_best(records: list[dict], lower_is_better: bool, own: str | None = None
 # per team). A task is saturated if listed in SPOOL_SATURATED (json list / comma list / @file) or, online, once >= 20
 # experiments exist and more than 10% of them beat the leaderboard's #1. Switching is one-way. History is persisted.
 OWN_SCORES = Path(os.environ.get("SPOOL_OWN_SCORES", str(SPOOL_STATE.parent / "own_scores.json")))
-LAB_NOVAL_R = float(os.environ.get("SPOOL_LAB_NOVAL_R", "-0.1"))  # R of an experiment without a valid validate
+LAB_NOVAL_R = float(os.environ.get("SPOOL_LAB_NOVAL_R", "-0.1"))
+# Lab format v2: an experiment that ended without `experiments submit` but validated a file has its best validated file
+# auto-submitted by the runner (record auto_submitted: true). It is rewarded like a normal submission; its R is
+# multiplied by SPOOL_LAB_AUTO_SUBMIT_R_FACTOR (default 1.0 = no discount; applied to R above the no-submission value).
+LAB_AUTO_R_FACTOR = float(os.environ.get("SPOOL_LAB_AUTO_SUBMIT_R_FACTOR", "1.0"))  # R of an experiment without a valid validate
 # SPOOL_LAB_ADV_CENTER=batch: subtract the batch's mean advantage (each experiment counted once) before training. In
 # lab2 ~77% of the advantage was a common offset (follow-ups beat the phase-1 mean ~80% of the time), which pushes up
 # every follow-up alike; centring keeps the ordering within and across rounds and removes that shared push. Default:
@@ -1166,7 +1170,7 @@ def accum_raw(comp: str, traj: dict, grade: dict, private: dict, split: str | No
     tests = grade.get("experiments") or {}
     store = [r for r in traj.get("store") or [] if r.get("status") == "submitted"]
     rec = store[0] if store else None
-    out = {"test": None, "why": "", "snap_tests": [], "split": split}
+    out = {"test": None, "why": "", "snap_tests": [], "split": split, "auto": bool(rec and rec.get("auto_submitted"))}
     earlier = []
     for r in traj.get("archive") or []:
         p = private.get(r.get("id")) or {}
@@ -1441,6 +1445,8 @@ def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict],
     for e in exps:
         low, board = directions[e["task"]] == "lower", _leaderboard(e["task"])
         r = _task_reward(e["task"], e["test"], board, low)
+        if e.get("auto") and e["test"] is not None and LAB_AUTO_R_FACTOR != 1.0:
+            r = auto_discount(r, LAB_AUTO_R_FACTOR)
         snap = [_task_reward(e["task"], x, board, low) for x in e["snap_tests"]]
         if FRONTIER_BONUS and e["test"] is not None and snap and r > max(snap):
             r += FRONTIER_BONUS
@@ -1461,7 +1467,7 @@ def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict],
             continue  # no spool file, no calls, or the forwarder lost calls (capture_gap)
         meta, segs = got
         _STATS[meta["first"]] = {"reward": R[trial], "calls": meta["calls"], "partial": False, "case": case,
-                                 "frontier": FR[trial][1]}
+                                 "frontier": FR[trial][1], "auto": bool(by_trial[trial].get("auto"))}
         n = 0
         for seg in segs:
             _EPISODE_OF[seg[0]["id"]] = meta["first"]
@@ -1470,6 +1476,7 @@ def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict],
             n += 1
         e = by_trial[trial]
         line = (f"accum exp {trial} task {e['task']} t={e['t']} R={R[trial]:.3f}"
+                + (f" auto-submitted(xR {LAB_AUTO_R_FACTOR:g})" if e.get("auto") else "")
                 + (f" ({e['why']})" if e["why"] else f" {e.get('split', 'test')}={e['test']}")
                 + f" case={case} peers(t)={sorted(by_trial[p]['t'] for p in peers if p in by_trial)} A={a:+.3f}"
                 + (f" frontier[{FRONTIER_REF}{'' if FRONTIER_REF == 'best' else FRONTIER_K}]="
@@ -1482,7 +1489,8 @@ def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict],
                  f"R(test)={fr(mon['r_test'])}")
         if _LAB_LOGGED.get(trial) is None:
             _ACCUM_CASES[case] = _ACCUM_CASES.get(case, 0) + 1
-            line += f"  [cases so far: {dict(sorted(_ACCUM_CASES.items()))}]"
+            _ACCUM_AUTO[0] += int(bool(e.get("auto")))
+            line += f"  [cases so far: {dict(sorted(_ACCUM_CASES.items()))}; auto-submitted so far: {_ACCUM_AUTO[0]}]"
             _LAB_LOGGED[trial] = line
             _log(line)
     if SEL_ON:  # labsel: selector episodes, trainable as soon as they finish (docs/labsel/DESIGN.md)
@@ -1492,6 +1500,13 @@ def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict],
 
 
 _ACCUM_SEG_TRIAL: dict[str, str] = {}
+_ACCUM_AUTO = [0]  # auto-submitted experiments logged so far
+
+
+def auto_discount(r: float, factor: float) -> float:
+    """SPOOL_LAB_AUTO_SUBMIT_R_FACTOR: scale an auto-submitted experiment's R toward the no-submission value
+    (factor 1 = no change, 0 = rewarded as no submission). Pure."""
+    return LAB_NOVAL_R + factor * (r - LAB_NOVAL_R)
 
 
 # --- labsel: the selector's reward (SPOOL_LAB_SELECTOR=1; docs/labsel/DESIGN.md) -----------------------------------
@@ -1929,6 +1944,7 @@ def _accum_batch_metrics(st: list, n: int) -> dict:
             "batch/accum_frontier_fire_frac": sum(float((x.get("frontier") or 0) > 0) for x in st) / n,
             "batch/accum_frontier_F_mean": sum((x.get("frontier") or 0) for x in st) / n,
             "batch/accum_alpha": LAB_ALPHA,
+            "batch/accum_auto_frac": sum(bool(x.get("auto")) for x in st) / n,
             "batch/accum_normalize": float(LAB_NORMALIZE)}
 
 
