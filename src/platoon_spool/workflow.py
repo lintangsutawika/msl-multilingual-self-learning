@@ -1,7 +1,8 @@
 """SpoolWorkflow: platoon trains on MSL's spool (docs: the platoon port design study; C1).
 
-MSL's rollout side (dispatcher, lab scheduler, sandboxes, forwarder) keeps writing the spool; the trainer is a
-miles-tinker gateway driven by platoon. This workflow is platoon's way in: each draw (`arun_episode`) claims the next
+MSL's rollout side (dispatcher, lab scheduler, sandboxes, forwarder) keeps writing the spool; training runs on the
+miles-tinker BACKEND (Tinker API server + Megatron trainer + weight push to the lent engines), driven by platoon, the
+FRONTEND (trainer client). This workflow is the frontend's way in: each draw (`arun_episode`) claims the next
 ready SEGMENT of the lab's credit layer (src/lab_credit: same eligibility, order, advantages, staleness and freezing as
 the MILES adapter, src/trainer/spool_rollout.py) and returns it as ONE Tinker datum, built by platoon's own
 `trajectory_to_data` (the same prefix-merge rule as MSL's segments, so one segment = one datum). Group = one segment,
@@ -77,7 +78,7 @@ def segment_datum(seg: list[dict], advantage: float, checkpoint_version: int, ta
     trajectory step each). Exactly one datum: the calls extend each other."""
     import tinker
     from tinker_cookbook.completers import TokensWithLogprobs
-    from platoon.gateway.core import TinkerLLMInteraction
+    from platoon.gateway.core import TinkerLLMInteraction  # platoon's own module name (its rollout-side model proxy)
     from platoon.utils.tinker_data_processing import trajectory_to_data
 
     steps, interactions = [], {}
