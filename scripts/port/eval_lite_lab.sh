@@ -20,6 +20,12 @@
 # top LAB_SEL_TOP_M=5 submitted records, with LAB_SEL_MAX_SECONDS=900 / LAB_SEL_MAX_ITER=25 reserved from the run's
 # budgets; the best-validation pick is graded too, grade.json "bestval"; 0 = the old best-by-validation final),
 # IN_FLIGHT (default all), HOSTS = ceil(IN_FLIGHT / 8); EVAL_TASKS, POOL_TEMPLATE, FLEET_TEMPLATE, EVAL_WALLTIME, LLM_TIMEOUT.
+# Lab format v2 (docs/labsel/LAB_V2.md): LAB_PRESET=wide (default; = v1 budgets: 4 parallel, 60 min / 200 steps per
+# experiment, 5 threads) | deep (2 parallel, 150 min / 500 steps, 10 threads, GPU share text for 2 experiments); any
+# LAB_PARALLEL / LAB_EXP_MAX_SECONDS / LAB_EXP_MAX_ITER / LAB_THREADS set explicitly wins over the preset.
+# LAB_AUTO_SUBMIT=1 (best validated file submitted for an experiment that did not submit), LAB_TIME_WARN_SECONDS=600,
+# LAB_EXP_GRACE_SECONDS=300 (watchdog), LAB_ISOLATE=1 (PID namespace per experiment), LAB_KEEP_MAX_MB=2000,
+# LAB_SEL_TOP_M=8, LAB_SEL_MAX_ITER=40, LAB_SEL_TAGSETS=0, LAB_TEST_KILLALL (testing: e.g. exp02).
 # Score: python3 ~/wbq/lab/litescore.py <eval name>   (LAB_SELECTOR=1: one row for the selector's final answer, one for
 # the best-validation pick, "[bestval]")
 set -euo pipefail
@@ -34,9 +40,16 @@ if qstat -u "$USER" -f 2>/dev/null | grep -q "Job_Name = evlb-$NAME\$"; then ech
 RUN_DIR=/groups/gai51740/aci18914wh/msl/runs/$NAME
 [ -d "$RUN_DIR/trials" ] && { echo "$RUN_DIR/trials exists: pick a new eval name"; exit 1; }
 
-PAR=${LAB_PARALLEL:-4}; EXP_S=${LAB_EXP_MAX_SECONDS:-3600}; ITER=${LAB_EXP_MAX_ITER:-200}; CMDMIN=${CMD_MINUTES:-30}
+case "${LAB_PRESET:-wide}" in
+  wide) P_PAR=4; P_EXP_S=3600; P_ITER=200 ;;
+  deep) P_PAR=2; P_EXP_S=9000; P_ITER=500 ;;
+  *) echo "LAB_PRESET must be wide or deep"; exit 2 ;;
+esac
+PAR=${LAB_PARALLEL:-$P_PAR}; EXP_S=${LAB_EXP_MAX_SECONDS:-$P_EXP_S}; ITER=${LAB_EXP_MAX_ITER:-$P_ITER}; CMDMIN=${CMD_MINUTES:-30}
+THREADS=${LAB_THREADS:-$(( 20 / PAR ))}
 TOTAL_S=${LAB_TOTAL_SECONDS:-41400}; STEPS=${LAB_TOTAL_STEPS:-3000}; VCAP=${LAB_VALIDATE_CAP:-5}
-SEL=${LAB_SELECTOR:-1}; SEL_S=${LAB_SEL_MAX_SECONDS:-900}; SEL_IT=${LAB_SEL_MAX_ITER:-25}; SEL_M=${LAB_SEL_TOP_M:-5}
+SEL=${LAB_SELECTOR:-1}; SEL_S=${LAB_SEL_MAX_SECONDS:-900}; SEL_IT=${LAB_SEL_MAX_ITER:-40}; SEL_M=${LAB_SEL_TOP_M:-8}
+AUTO=${LAB_AUTO_SUBMIT:-1}; WARN_S=${LAB_TIME_WARN_SECONDS:-600}; GRACE_S=${LAB_EXP_GRACE_SECONDS:-300}; ISO=${LAB_ISOLATE:-1}; KEEP_MB=${LAB_KEEP_MAX_MB:-2000}
 TV=$(python3 scripts/port/make_lite_tasks.py --lab-format --parallel "$PAR" --max-steps "$ITER" --cmd-minutes "$CMDMIN" --gpu-stack "${GPU_STACK:-torch}" \
      $([ "$SEL" = 1 ] && echo --selector))
 TASKS=$(python3 - "$TV/variant.json" "${EVAL_TASKS:-}" <<'PY'
@@ -102,13 +115,16 @@ cat > "$SPEC/protocol.txt" <<EOT
 eval $NAME (lab format): $CKPT_LOG as v$VER; tasks $TV ($NT tasks) x $RUNS runs; validate ON (cap $VCAP), record starts empty
 continuous lab: up to $PAR experiments at once sharing the sandbox (1 GPU), ${EXP_S}s / $ITER steps per experiment, ${TOTAL_S}s and
   $STEPS steps per run; final = $([ "$SEL" = 1 ] && echo "the selector's nominee among the top $SEL_M submitted records (${SEL_S}s / $SEL_IT steps reserved from the run's budgets; fallback and grade.json bestval = best by validation score)" || echo "best submitted record by validation score"); harbor agent timeout ${AGENT_S}s (x$MULT), trial kill ${TRIAL_TO}s
-  terminal cap $(( CMDMIN * 60 ))s, llm timeout ${LLM_TO}s (0 = 60), condenser 120, 16-char dirs, $(( 20 / PAR )) threads per experiment, ${LAB_NUDGES:-2} not-submitted nudges per experiment
+  terminal cap $(( CMDMIN * 60 ))s, llm timeout ${LLM_TO}s (0 = 60), condenser 120, 16-char dirs, $THREADS threads per experiment, ${LAB_NUDGES:-2} not-submitted nudges per experiment
+  v2 (preset ${LAB_PRESET:-wide}): auto-submit $AUTO, time warning ${WARN_S}s, watchdog grace ${GRACE_S}s, isolation $ISO, keep cap ${KEEP_MB} MB${LAB_TEST_KILLALL:+, TEST broad kill in $LAB_TEST_KILLALL}
 sandboxes: fleet $SPEC/fleet.json ($HOSTS rt_HF hosts x $SLOTS, 1 GPU + 20 CPUs + 220 GB each), $INFLIGHT in flight; walltime $WALL
 EOT
 cat "$SPEC/protocol.txt"
 
 env SANDBOX=hpcsb DISPATCH_LAB=1 DISPATCH_LAB_RECORD=0 DISPATCH_LAB_SCHED=0 LAB_FINAL=best \
-  DISPATCH_ENV_BUILD_MULT="${DISPATCH_ENV_BUILD_MULT:-12}" LAB_CONTINUOUS=1 LAB_SELECTOR="$SEL" LAB_SEL_MAX_SECONDS="$SEL_S" LAB_SEL_MAX_ITER="$SEL_IT" LAB_SEL_TOP_M="$SEL_M" LAB_SEL_NUDGES="${LAB_SEL_NUDGES:-2}" LAB_NUDGES="${LAB_NUDGES:-2}" LAB_PARALLEL="$PAR" LAB_TOTAL_SECONDS="$TOTAL_S" LAB_TOTAL_STEPS="$STEPS" LAB_THREADS=$(( 20 / PAR )) \
+  DISPATCH_ENV_BUILD_MULT="${DISPATCH_ENV_BUILD_MULT:-12}" LAB_CONTINUOUS=1 LAB_SELECTOR="$SEL" LAB_SEL_MAX_SECONDS="$SEL_S" LAB_SEL_MAX_ITER="$SEL_IT" LAB_SEL_TOP_M="$SEL_M" LAB_SEL_NUDGES="${LAB_SEL_NUDGES:-2}" LAB_NUDGES="${LAB_NUDGES:-2}" LAB_PARALLEL="$PAR" LAB_TOTAL_SECONDS="$TOTAL_S" LAB_TOTAL_STEPS="$STEPS" LAB_THREADS="$THREADS" \
+  LAB_AUTO_SUBMIT="$AUTO" LAB_TIME_WARN_SECONDS="$WARN_S" LAB_EXP_GRACE_SECONDS="$GRACE_S" LAB_ISOLATE="$ISO" LAB_KEEP_MAX_MB="$KEEP_MB" \
+  LAB_SEL_TAGSETS="${LAB_SEL_TAGSETS:-0}" LAB_TEST_KILLALL="${LAB_TEST_KILLALL:-}" \
   LAB_EXP_MAX_ITER="$ITER" LAB_EXP_MAX_SECONDS="$EXP_S" LAB_MEMORY_MB=225280 LAB_VALIDATE=on LAB_VALIDATE_CAP="$VCAP" \
   LAB_MIN_FIELD_CHARS="${LAB_MIN_FIELD_CHARS:-20}" LAB_DIR_CODE_LEN="${LAB_DIR_CODE_LEN:-16}" \
   LAB_DIRECTIONS="$TV/metric_directions.json" RUN_NAME="$NAME" DISPATCH_STOP_AFTER_VALIDATES=0 \

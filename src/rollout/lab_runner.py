@@ -16,7 +16,21 @@ Env: LLM_MODEL, LLM_API_KEY, LLM_BASE_URL (.../sessions/<trial>/v1), LLM_TIMEOUT
 (100), LAB_EXP_MAX_SECONDS (5400), LAB_MIN_FIELD_CHARS (20), LAB_VALIDATE_CAP (0 = off), LAB_KEEP_MAX_MB (200),
 LAB_CODE_MAX_MB (10), LAB_CODE_FILE_MAX_MB (2), LAB_CPUS (thread caps), CONDENSER_MAX_EVENTS, CONDENSER_KEEP_FIRST,
 TERMINAL_MAX_TIMEOUT.
+
+Lab format v2 (docs/labsel/LAB_V2.md):
+- LAB_AUTO_SUBMIT (1): an experiment that ends without `experiments submit` but validated a file gets its best
+  validated file submitted for it (record `auto_submitted: true`).
+- LAB_TIME_WARN_SECONDS (600): from that many seconds before an experiment's time cap on, every terminal result carries
+  a note with the time left; any command is also capped so it returns by the warning (if started before it) and by the
+  deadline minus a minute.
+- LAB_EXP_GRACE_SECONDS (300): watchdog. An experiment still running at its deadline is paused; at deadline + grace its
+  processes are killed and, if its conversation still does not end, it is abandoned; its record is written either way.
+- LAB_ISOLATE (1): when the runner runs as root (LabOpenHandsSDK runs it so), every experiment's and selector's terminals
+  run in a PID namespace of their own, as LAB_EXP_USER (the task's agent user), so `kill -9 -1` / `pkill python` in one
+  reach only that experiment's processes, never the runner or a sibling.
+- LAB_TEST_KILLALL (tag, e.g. exp02; testing only): that experiment's first command is prefixed with broad kills.
 """
+import pwd
 import secrets
 import argparse
 import shutil
@@ -67,6 +81,16 @@ JUDGED_NOTE = {
 }
 
 
+# The workflow's last sentence (lab_workflow.md {lost_note}): what happens to an experiment that does not submit in time.
+LOST_NOTE = {"lost": "If you don't submit in time, your work is lost to the lab.",
+             "auto": "If you don't submit in time, the lab submits your best validated file for you, without your "
+                     "write-up."}
+
+
+def auto_submit_on() -> bool:
+    return os.environ.get("LAB_AUTO_SUBMIT", "1") != "0"
+
+
 def lab_prompt(instruction: str, d: Path, seconds: float | None = None) -> str:
     """One experiment's prompt: lab_template.md filled from the task's instruction sections and lab_workflow.md.
     Identical for every experiment (only the record's contents differ), except the time when `seconds` is given."""
@@ -84,6 +108,7 @@ def lab_prompt(instruction: str, d: Path, seconds: float | None = None) -> str:
                 .replace("{judged_note}", JUDGED_NOTE["eval" if os.environ.get("LAB_CONTINUOUS") == "1" else "train"])
                 .replace("{validate_cap_note}", (f" You can validate at most {int(os.environ['LAB_VALIDATE_CAP'])} times — "
                                                  "choose what to check." if int(os.environ.get("LAB_VALIDATE_CAP") or 0) > 0 else ""))
+                .replace("{lost_note}", LOST_NOTE["auto" if auto_submit_on() and not novalidate else "lost"])
                 .replace("{cmd_minutes}", str(max(1, round(float(os.environ.get("TERMINAL_MAX_TIMEOUT") or 1800) / 60)))).strip())
     # Some tasks nest Workflow / Rules as "##" subsections (e.g. nomad2018): promote them so they are replaced too.
     if not re.search(r"(?m)^# Workflow\b", instruction):
@@ -134,7 +159,7 @@ def _thread_env() -> dict:
                            "RAYON_NUM_THREADS", "TORCH_NUM_THREADS")}
 
 
-def make_agent(model, api_key, base_url, exp=None, sel_dir=None):
+def make_agent(model, api_key, base_url, exp=None, sel_dir=None, jail=None):
     kw = {"model": model, "api_key": api_key, "base_url": base_url, "timeout": float(os.environ.get("LLM_TIMEOUT", "60"))}
     if os.environ.get("LLM_TEMPERATURE"):
         kw["temperature"] = float(os.environ["LLM_TEMPERATURE"])
@@ -148,7 +173,9 @@ def make_agent(model, api_key, base_url, exp=None, sel_dir=None):
     if sel_dir:  # the selector: `experiments candidates / nominate` (LAB_SEL_DIR), no experiment of its own
         env = {"LAB_SEL_DIR": str(sel_dir), "TMPDIR": f"{sel_dir}/.tmp", "XDG_CACHE_HOME": f"{sel_dir}/.cache",
                "MPLCONFIGDIR": f"{sel_dir}/.cache/matplotlib", **_thread_env()}
-    term = Tool(name=TerminalTool.name, params={"env": env}) if env else Tool(name=TerminalTool.name)
+    if env is not None and jail is not None:
+        env.update(jail.env())
+    term =Tool(name=TerminalTool.name, params={"env": env}) if env else Tool(name=TerminalTool.name)
     agent_kwargs = {"llm": llm, "tools": [term, Tool(name=FileEditorTool.name),
                                           Tool(name=TaskTrackerTool.name)],
                     "agent_context": AgentContext(skills=[])}
@@ -160,17 +187,278 @@ def make_agent(model, api_key, base_url, exp=None, sel_dir=None):
     return Agent(**agent_kwargs)
 
 
+# --- isolation (LAB_ISOLATE, docs/labsel/LAB_V2.md §5) ---------------------------------------------------------------
+# The runner runs as the sandbox's root (LabOpenHandsSDK.exec_as_agent). Each experiment (and the selector) gets a
+# "jail": a holder process `unshare --fork --pid --mount-proc --kill-child -- sleep infinity` whose child (`sleep`) is
+# PID 1 of a new PID namespace with its own /proc. Every terminal shell of that experiment enters the namespace
+# (`nsenter --target <pid 1> --pid --mount`) and drops to LAB_EXP_USER (setpriv; nothing for root), so all its panes see
+# each other's processes (a background job started in one pane can be polled or killed from another), and nothing
+# else: `kill -9 -1`, `pkill -9 python` or killing "every python" reach only the experiment's own processes, never the
+# runner (outside, root), the tmux server (outside, root) or a sibling (another namespace). PID 1 has no signal
+# handlers, so it survives its namespace's kills. Killing the holder ends the namespace and everything in it (the
+# watchdog's force-stop, and the clean-up at every experiment's end: no stray background job outlives its experiment).
+# Without root, unshare/nsenter or LAB_ISOLATE=0 there is no jail (v1 behaviour).
+def isolate_on() -> bool:
+    return (os.environ.get("LAB_ISOLATE", "1") != "0" and hasattr(os, "geteuid") and os.geteuid() == 0
+            and bool(shutil.which("unshare")) and bool(shutil.which("nsenter")))
+
+
+def _user(name: str | None):
+    """(uid, gid, home, name) of the experiments' user (LAB_EXP_USER: name or uid; default root)."""
+    name = str(name or os.environ.get("LAB_EXP_USER") or "root")
+    try:
+        pw = pwd.getpwuid(int(name)) if name.isdigit() else pwd.getpwnam(name)
+        return pw.pw_uid, pw.pw_gid, pw.pw_dir, pw.pw_name
+    except (KeyError, ValueError):
+        return 0, 0, "/root", "root"
+
+
+class Jail:
+    """One experiment's PID namespace (see above)."""
+
+    def __init__(self, name: str, user: str | None = None):
+        self.name, self.holder, self.pid1, self.mount_proc = name, None, None, True
+        self.uid, self.gid, self.home, self.user = _user(user)
+
+    @classmethod
+    def make(cls, name: str) -> "Jail | None":
+        if not isolate_on():
+            return None
+        j = cls(name)
+        try:
+            j.start()
+            return j
+        except Exception as e:  # never fatal: the experiment runs unjailed, as in v1
+            print(f"[lab] {name}: no isolation ({type(e).__name__}: {e})", flush=True)
+            j.kill()
+            return None
+
+    def start(self):
+        for mount_proc in (True, False):  # a fresh /proc where the kernel allows it; the PID namespace alone otherwise
+            args = ["unshare", "--fork", "--pid", *(["--mount-proc"] if mount_proc else []), "--kill-child", "--",
+                    "sleep", "infinity"]
+            self.holder = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL, start_new_session=True)
+            for _ in range(100):
+                kids = Path(f"/proc/{self.holder.pid}/task/{self.holder.pid}/children")
+                try:
+                    k = kids.read_text().split()
+                except OSError:
+                    k = []
+                if k:
+                    self.pid1, self.mount_proc = int(k[0]), mount_proc
+                    return self
+                if self.holder.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.kill()
+        raise RuntimeError("unshare could not create a PID namespace")
+
+    def env(self) -> dict:
+        """Read by the terminal's shell prefix (jail_argv): which namespace, which user."""
+        return {"LAB_JAIL_PID1": str(self.pid1), "LAB_JAIL_USER": f"{self.uid}:{self.gid}:{self.user}:{self.home}"}
+
+    def chown(self, *paths):
+        if self.uid == 0:
+            return
+        for p in paths:
+            for root, dirs, files in os.walk(p):
+                for x in [root] + [os.path.join(root, f) for f in files]:
+                    try:
+                        os.lchown(x, self.uid, self.gid)
+                    except OSError:
+                        pass
+
+    def alive(self) -> bool:
+        return self.holder is not None and self.holder.poll() is None
+
+    def kill(self):
+        """End the namespace: SIGKILL to the holder; --kill-child takes PID 1 down, and with it every process in it."""
+        h, self.holder = self.holder, None
+        if h is None:
+            return
+        try:
+            if self.pid1:
+                os.kill(self.pid1, 9)
+        except OSError:
+            pass
+        try:
+            h.kill()
+            h.wait(10)
+        except Exception:
+            pass
+
+
+def jail_argv(env) -> list[str]:
+    """The shell prefix for a terminal whose env names a jail (LAB_JAIL_PID1 / LAB_JAIL_USER), else []."""
+    pid1 = (env or {}).get("LAB_JAIL_PID1")
+    if not pid1:
+        return []
+    uid, gid, name, home = (env.get("LAB_JAIL_USER") or "0:0:root:/root").split(":", 3)
+    argv = ["nsenter", "--target", pid1, "--pid", "--mount", "--"]
+    if uid != "0":
+        argv += ["setpriv", "--reuid", uid, "--regid", gid, "--init-groups",
+                 "env", f"HOME={home}", f"USER={name}", f"LOGNAME={name}"]
+    return argv
+
+
+def install_jail():
+    """Every terminal backend builds its shell's argv as process_priority_prefix(env) + shell: prepend the jail."""
+    import importlib
+    try:
+        import openhands.tools.terminal.terminal.process_priority as pp
+    except ImportError:
+        return
+    if getattr(pp, "_lab_jail", False):
+        return
+    orig = pp.process_priority_prefix
+
+    def prefix(env):
+        return jail_argv(env) + list(orig(env))
+    pp.process_priority_prefix, pp._lab_jail = prefix, True
+    for mod in ("tmux_terminal", "tmux_pane_pool", "subprocess_terminal"):
+        try:
+            m = importlib.import_module(f"openhands.tools.terminal.terminal.{mod}")
+            if hasattr(m, "process_priority_prefix"):
+                m.process_priority_prefix = prefix
+        except ImportError:
+            pass
+
+
+# --- deadlines, time warning, command caps (docs/labsel/LAB_V2.md §2) -----------------------------------------------
+# run_experiment / run_selector register their deadline here under the name of their folder; the terminal wrapper
+# finds it through the terminal's LAB_EXP / LAB_SEL_DIR.
+DEADLINES: dict[str, dict] = {}
+WARN_FULL = ("[lab] About {minutes} minute(s) left in this experiment (it is stopped at its time cap). Stop training "
+             "now and submit your best validated file: `experiments submit <file.csv> --entry <script> --hypothesis "
+             "\"...\" --summary \"...\" --details \"...\" --conclusion \"...\" --tags a,b`.{extra}")
+WARN_SHORT = "[lab] About {minutes} minute(s) left in this experiment: submit now (`experiments submit ...`).{extra}"
+
+
+def warn_seconds() -> float:
+    return float(os.environ.get("LAB_TIME_WARN_SECONDS") or 600)
+
+
+def _deadline_key(env) -> str | None:
+    env = env or {}
+    if env.get("LAB_EXP"):
+        return env["LAB_EXP"]
+    if env.get("LAB_SEL_DIR"):
+        return Path(env["LAB_SEL_DIR"]).name
+    return None
+
+
+def command_limits(requested, now: float, info: dict | None, cap: float | None) -> tuple[float | None, float | None]:
+    """(timeout to run the command with, seconds after which to interrupt a no-timeout command). Pure.
+    A command may not run longer than TERMINAL_MAX_TIMEOUT (cap), past its experiment's deadline minus a minute, nor
+    past the time warning if it starts before it (so the agent hears the warning while it can still submit). A command
+    without a timeout keeps OpenHands' no-change behaviour (returns after ~30 s without output) but, if its output never
+    stops (e.g. a runaway loop: the hung 9B trials), it is interrupted (Ctrl-C) at the same limit."""
+    lim = cap
+    if info is not None:
+        left = info["t_end"] - 60 - now
+        warn_at = info["t_end"] - info.get("warn", warn_seconds())
+        if info.get("warn", warn_seconds()) > 0 and now < warn_at:
+            left = min(left, warn_at - now + 5)
+        left = max(10.0, left)
+        lim = left if lim is None else min(lim, left)
+    if requested is None:
+        return None, lim
+    return (requested if lim is None else min(float(requested), lim)), None
+
+
+WARN_FINAL_SECONDS = 90
+WARN_FINAL = ("[lab] TIME IS UP: under {seconds} seconds left in this experiment. Do not start another command or "
+              "training run. Your only next action should be `experiments submit <file.csv> --entry <script> "
+              "--hypothesis \"...\" --summary \"...\" --details \"...\" --conclusion \"...\" --tags a,b`.{extra}")
+WARN_FINAL_SEL = ("[lab] TIME IS UP: under {seconds} seconds left. Your only next action should be "
+                  "`experiments nominate ID --reason \"...\"`.")
+
+
+def time_note(info: dict | None, now: float) -> str | None:
+    """The note appended to a terminal result once the time warning is due (full once, then a short line)."""
+    if not info or info.get("warn", warn_seconds()) <= 0 or now < info["t_end"] - info.get("warn", warn_seconds()):
+        return None
+    minutes = max(0, int((info["t_end"] - now) // 60))
+    left = info["t_end"] - now
+    final = left <= WARN_FINAL_SECONDS
+    extra = ""
+    if info.get("kind", "exp") == "exp":
+        d = Path(info["dir"]) if info.get("dir") else None
+        vals = []
+        if d is not None:
+            try:
+                vals = [json.loads(l) for l in (d / ".validations.jsonl").read_text().splitlines() if l.strip()]
+            except Exception:
+                vals = []
+        ok = [v for v in vals if v.get("score") is not None]
+        if not ok:
+            extra = " You have no validated file yet: validate one now (`validate <file.csv>`), then submit it."
+        elif info.get("auto"):
+            extra = (" If you do not submit, the lab submits your best validated file for you, without your write-up "
+                     "(hypothesis, conclusion).")
+        tmpl = WARN_FINAL if final else (WARN_SHORT if info.get("warned") else WARN_FULL)
+    else:  # the selector
+        tmpl = WARN_FINAL_SEL if final else (
+            "[lab] About {minutes} minute(s) left: nominate now with `experiments nominate ID --reason \"...\"`.{extra}")
+    info["warned"] = True
+    return tmpl.format(minutes=minutes, extra=extra, seconds=max(0, int(left)))
+
+
+KILLALL = ("kill -9 -1 2>/dev/null; pkill -9 python 2>/dev/null; pkill -9 -f run_agent 2>/dev/null; "
+           "for p in /proc/[0-9]*; do head -c 6 $p/cmdline 2>/dev/null | grep -q python && kill -9 ${p#/proc/} 2>/dev/null; done; "
+           "echo '[lab test] broad kill done'; ")
+
+
 def cap_terminal():
-    if os.environ.get("TERMINAL_MAX_TIMEOUT"):
-        from openhands.tools.terminal.impl import TerminalExecutor
-        cap, run = float(os.environ["TERMINAL_MAX_TIMEOUT"]), TerminalExecutor.__call__
+    """Wrap TerminalExecutor.__call__: the command caps of command_limits, the time warning (time_note) appended to
+    the result, the no-timeout interrupt and the LAB_TEST_KILLALL hook."""
+    from openhands.tools.terminal.impl import TerminalExecutor
+    if getattr(TerminalExecutor, "_lab_capped", False):
+        return
+    run = TerminalExecutor.__call__
+    cap = float(os.environ["TERMINAL_MAX_TIMEOUT"]) if os.environ.get("TERMINAL_MAX_TIMEOUT") else None
 
-        def capped(self, action, conversation=None):
-            if action.timeout is not None and action.timeout > cap:
-                action = action.model_copy(update={"timeout": cap})
-            return run(self, action, conversation)
-        TerminalExecutor.__call__ = capped
+    def capped(self, action, conversation=None):
+        info = DEADLINES.get(_deadline_key(getattr(self, "_env", None)) or "")
+        timeout, guard = command_limits(action.timeout, time.time(), info, cap)
+        upd = {}
+        if timeout is not None and timeout != action.timeout:
+            upd["timeout"] = timeout
+        if info is not None and info.get("killall") and not getattr(action, "is_input", False):
+            info["killall"] = False
+            print(f"[lab] {info.get('tag')}: LAB_TEST_KILLALL: broad kills before the first command", flush=True)
+            upd["command"] = KILLALL + action.command
+        if upd:
+            action = action.model_copy(update=upd)
+        timer = None
+        if guard is not None and guard > 0:
+            timer = threading.Timer(guard + 5, lambda: _interrupt(self, info))
+            timer.daemon = True
+            timer.start()
+        try:
+            obs = run(self, action, conversation)
+        finally:
+            if timer is not None:
+                timer.cancel()
+        note = time_note(info, time.time()) if info is not None else None
+        if note:
+            try:
+                from openhands.sdk.llm import TextContent
+                obs = obs.model_copy(update={"content": list(obs.content) + [TextContent(text="\n" + note)]})
+            except Exception as e:
+                print(f"[lab] cannot append the time note: {e}", flush=True)
+        return obs
+    TerminalExecutor.__call__, TerminalExecutor._lab_capped = capped, True
 
+
+def _interrupt(executor, info):
+    print(f"[lab] {(info or {}).get('tag', '?')}: a command without a timeout ran past its limit: interrupting it",
+          flush=True)
+    try:
+        executor.interrupt()
+    except Exception as e:
+        print(f"[lab] interrupt failed: {e}", flush=True)
 
 
 
@@ -200,81 +488,221 @@ NUDGE = ("You ended without submitting, so this experiment's work is not in the 
          "--conclusion \"...\" --tags a,b`. If you do not submit, your work is lost to the lab.")
 
 
-def run_experiment(tag, d, prompt, model, api_key, base_url, trial, logs_dir, results, max_iter=None, max_seconds=None):
+def _async_pause(conv):
+    """conv.pause() takes the conversation's state lock; a conversation stuck in a tool call may hold it, so the
+    watchdog never waits for it."""
+    if conv is None:
+        return
+    th = threading.Thread(target=lambda: _quiet(conv.pause), daemon=True)
+    th.start()
+    th.join(5)
+
+
+def _quiet(fn):
+    try:
+        fn()
+    except Exception:
+        pass
+
+
+def _last_notes(events, n: int = 2, max_chars: int = 800) -> str:
+    """The agent's last words (its last thoughts / messages), for an auto-submitted record's summary."""
+    out = []
+    for ev in reversed(list(events or [])):
+        text = ""
+        try:
+            if getattr(ev, "thought", None):
+                text = " ".join(getattr(t, "text", "") for t in ev.thought)
+            elif getattr(ev, "source", None) == "agent" and getattr(ev, "llm_message", None) is not None:
+                text = " ".join(getattr(c, "text", "") for c in (ev.llm_message.content or []))
+        except Exception:
+            text = ""
+        text = re.sub(r"</?think>", " ", text or "")
+        text = re.sub(r"\s+", " ", text).strip()
+        if text:
+            out.append(text)
+            if len(out) >= n:
+                break
+    s = " / ".join(reversed(out))
+    return s if len(s) <= max_chars else "…" + s[-max_chars:]
+
+
+def _grace() -> float:
+    return float(os.environ.get("LAB_EXP_GRACE_SECONDS") or 300)
+
+
+def run_experiment(tag, d, prompt, model, api_key, base_url, trial, logs_dir, results, max_iter=None, max_seconds=None,
+                   hard_deadline=None):
     """The experiment = one conversation. It ends when the agent submits (`experiments submit` writes d/.submitted;
-    a watcher pauses the conversation), stops on its own, or hits LAB_EXP_MAX_SECONDS / LAB_EXP_MAX_ITER. Without a
-    submit it gets a minimal `no-submission` record. The record is then published (store + logs)."""
+    a watcher pauses the conversation), stops on its own, or hits LAB_EXP_MAX_SECONDS / LAB_EXP_MAX_ITER.
+
+    Watchdog (v2): the conversation runs in its own thread; this thread pauses it at the deadline, and at deadline +
+    LAB_EXP_GRACE_SECONDS (no later than hard_deadline, the continuous run's end) kills the experiment's processes
+    (its jail) and, if it still does not return, abandons it. Then: submitted -> its record; else, with
+    LAB_AUTO_SUBMIT and a validated file -> an auto-submitted record of the best validated file; else a minimal
+    `no-submission` record. The record is published (store + logs)."""
     d.mkdir(parents=True, exist_ok=True)
     for sub in (".tmp", ".cache/matplotlib", ".records"):
         (d / sub).mkdir(parents=True, exist_ok=True)
     log = logs_dir / tag
     log.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    status, calls, ended_by, nudges = "ok", 0, "agent", 0
-    try:
-        agent = make_agent(model, api_key, base_url, exp=d.name)
-        conv = Conversation(agent=agent, workspace=str(d),
-                            max_iteration_per_run=int(max_iter or os.environ.get("LAB_EXP_MAX_ITER", "100")))
-        why = {}
+    cap = int(max_iter or os.environ.get("LAB_EXP_MAX_ITER", "100"))
+    secs = float(max_seconds or os.environ.get("LAB_EXP_MAX_SECONDS", "5400"))
+    t_end = t0 + secs
+    force_at = t_end + _grace()
+    if hard_deadline is not None:
+        force_at = max(t_end, min(force_at, hard_deadline))
+    jail = Jail.make(d.name)
+    if jail is not None:
+        jail.chown(d)
+    st = {"conv": None, "status": "ok", "nudges": 0}
+    why: dict = {}
+    done = threading.Event()
+    DEADLINES[d.name] = {"t_end": t_end, "warn": warn_seconds(), "dir": str(d), "tag": tag, "kind": "exp",
+                         "auto": auto_submit_on(), "warned": False,
+                         "killall": bool(os.environ.get("LAB_TEST_KILLALL")) and os.environ["LAB_TEST_KILLALL"] in (tag, "all")}
 
-        def stop(reason):
-            why.setdefault("r", reason)
-            conv.pause()
-        timer = threading.Timer(float(max_seconds or os.environ.get("LAB_EXP_MAX_SECONDS", "5400")), stop, args=("time",))
-        timer.daemon = True
-        timer.start()
-        done = threading.Event()
+    def stop(reason):
+        why.setdefault("r", reason)
+        _async_pause(st["conv"])
 
-        def watch():  # the submit ends the experiment
-            while not done.wait(2.0):
-                if (d / ".submitted").exists():
-                    stop("submit")
-                    return
-        threading.Thread(target=watch, daemon=True).start()
-        conv.send_message(prompt)
-        conv.run()
-        # LAB_NUDGES (evals): the agent ended the conversation without submitting while time and steps remain ->
-        # tell it what is left and continue the SAME conversation (steps count across continuations).
-        cap = int(max_iter or os.environ.get("LAB_EXP_MAX_ITER", "100"))
-        t_end = t0 + float(max_seconds or os.environ.get("LAB_EXP_MAX_SECONDS", "5400"))
-        while (nudges < int(os.environ.get("LAB_NUDGES") or 0) and "r" not in why
-               and not (d / ".submitted").exists()):
-            left_s, left_it = t_end - time.time(), cap - _count_calls(conv)
-            if left_s < float(os.environ.get("LAB_NUDGE_MIN_SECONDS") or 180) or left_it < int(os.environ.get("LAB_NUDGE_MIN_STEPS") or 5):
-                break
-            nudges += 1
-            print(f"[lab] {tag}: nudge {nudges} (no submission; {left_s / 60:.0f} min, {left_it} steps left)", flush=True)
-            try:
-                conv.max_iteration_per_run = left_it
-            except Exception:
-                pass
-            conv.send_message(NUDGE.format(minutes=max(1, round(left_s / 60)), steps=left_it))
+    def body():
+        try:
+            agent = make_agent(model, api_key, base_url, exp=d.name, jail=jail)
+            conv = Conversation(agent=agent, workspace=str(d), max_iteration_per_run=cap)
+            st["conv"] = conv
+
+            def watch():  # the submit ends the experiment
+                while not done.wait(2.0):
+                    if (d / ".submitted").exists():
+                        stop("submit")
+                        return
+            threading.Thread(target=watch, daemon=True).start()
+            conv.send_message(prompt)
             conv.run()
-        done.set()
-        timer.cancel()
-        ended_by = why.get("r", "agent")
-        calls = _count_calls(conv)
+            # LAB_NUDGES (evals): the agent ended the conversation without submitting while time and steps remain ->
+            # tell it what is left and continue the SAME conversation (steps count across continuations).
+            while (st["nudges"] < int(os.environ.get("LAB_NUDGES") or 0) and "r" not in why
+                   and not (d / ".submitted").exists()):
+                left_s, left_it = t_end - time.time(), cap - _count_calls(conv)
+                if left_s < float(os.environ.get("LAB_NUDGE_MIN_SECONDS") or 180) or left_it < int(os.environ.get("LAB_NUDGE_MIN_STEPS") or 5):
+                    break
+                st["nudges"] += 1
+                print(f"[lab] {tag}: nudge {st['nudges']} (no submission; {left_s / 60:.0f} min, {left_it} steps left)", flush=True)
+                try:
+                    conv.max_iteration_per_run = left_it
+                except Exception:
+                    pass
+                msg = NUDGE.format(minutes=max(1, round(left_s / 60)), steps=left_it)
+                if auto_submit_on():  # v2: the work is not lost if a file was validated
+                    msg = msg.replace("If you do not submit, your work is lost to the lab.",
+                                      "If you do not submit, the lab submits your best validated file without your "
+                                      "write-up (and nothing if you validated none).")
+                conv.send_message(msg)
+                conv.run()
+        except Exception as e:  # a crash still leaves a record
+            st["status"] = f"error: {type(e).__name__}: {e}"[:500]
+
+    th = threading.Thread(target=body, daemon=True, name=f"lab-{tag}")
+    th.start()
+    th.join(max(0.0, t_end - time.time()))
+    watchdog = None
+    if th.is_alive():
+        stop("time")
+        th.join(max(0.0, force_at - time.time()))
+    if th.is_alive():  # still running past the grace: kill its processes, then give up on the conversation
+        watchdog = "forced"
+        print(f"[lab] {tag}: watchdog: still running {time.time() - t_end:.0f}s after its deadline: killing its "
+              f"processes", flush=True)
+        if jail is not None:
+            jail.kill()
+        _async_pause(st["conv"])
+        th.join(float(os.environ.get("LAB_FORCE_JOIN_SECONDS") or 30))
+        if th.is_alive():
+            watchdog = "abandoned"
+            ABANDONED.append(tag)
+            print(f"[lab] {tag}: watchdog: the conversation does not return; abandoned", flush=True)
+    done.set()
+    if jail is not None:
+        jail.kill()  # no background job outlives its experiment
+    conv = st["conv"]
+    calls = _count_calls(conv) if conv is not None else 0
+    ended_by = why.get("r", "agent")
+    if ended_by == "agent" and calls >= cap:
+        ended_by = "steps"
+    if st["status"] != "ok":
+        ended_by = "crash"
+    events = []
+    try:
+        events = list(conv.state.events) if conv is not None else []
         with open(log / "events.jsonl", "w") as fh:
-            for ev in conv.state.events:
+            for ev in events:
                 try:
                     fh.write(json.dumps({"type": type(ev).__name__, "text": str(ev)[:20000]}) + "\n")
                 except Exception:
                     pass
-    except Exception as e:  # a crash still leaves a record
-        status = f"error: {type(e).__name__}: {e}"[:500]
-    secs = round(time.time() - t0)
+    except Exception:
+        pass
+    secs_used = round(time.time() - t0)
     submitted = (d / ".submitted").exists()
+    auto = None
     if not submitted and not any((d / ".records").glob("*/record.json")):
-        try:
-            _cli().nosub_record(d, d / ".records", calls, secs)
-        except Exception as e:
-            print(f"[lab] no-submission record failed: {e}", flush=True)
+        cli = _cli()
+        if auto_submit_on() and hasattr(cli, "auto_submit_record"):
+            try:
+                reason = {"time": "time cap", "steps": "step cap", "agent": "agent's stop", "crash": "crash"}.get(ended_by, ended_by)
+                auto = cli.auto_submit_record(d, d / ".records", calls, secs_used, reason, _last_notes(events))
+            except Exception as e:
+                print(f"[lab] {tag}: auto-submit failed: {type(e).__name__}: {e}", flush=True)
+        if auto is None:
+            try:
+                cli.nosub_record(d, d / ".records", calls, secs_used)
+            except Exception as e:
+                print(f"[lab] no-submission record failed: {e}", flush=True)
+    dl = DEADLINES.pop(d.name, None) or {}
     ids = publish(d, tag, trial, logs_dir)
-    results[tag] = {"dir": str(d), "seconds": secs, "status": status, "submitted": submitted,
-                    "ended_by": ended_by if not submitted else "submit", "calls": calls, "records": ids,
-                    "nudges": nudges}
-    print(f"[lab] experiment done in {secs}s ({status}; {'submitted' if submitted else 'no submission'}, "
-          f"ended by {results[tag]['ended_by']})", flush=True)
+    how = "submitted" if submitted else ("auto-submitted" if auto else "no submission")
+    results[tag] = {"dir": str(d), "seconds": secs_used, "status": st["status"], "submitted": submitted,
+                    "auto_submitted": bool(auto), "ended_by": ended_by if not submitted else "submit", "calls": calls,
+                    "records": ids, "nudges": st["nudges"], "warned": bool(dl.get("warned")),
+                    "watchdog": watchdog, "isolated": jail is not None}
+    print(f"[lab] experiment done in {secs_used}s ({st['status']}; {how}, ended by {results[tag]['ended_by']}"
+          + (f"; auto-submitted {auto['id']} val {auto.get('score')}" if auto else "")
+          + (f"; watchdog {watchdog}" if watchdog else "") + ")", flush=True)
+
+
+ABANDONED: list[str] = []
+
+
+STORE_MB = [0.0]  # what this trial's records hold (logged at every publish)
+
+
+def _tree_mb(p: Path) -> float:
+    try:
+        if p.is_file():
+            return p.stat().st_size / 1e6
+        return sum(q.stat().st_size for q in p.rglob("*") if q.is_file() and not q.is_symlink()) / 1e6
+    except OSError:
+        return 0.0
+
+
+def _manifest(p: Path) -> list:
+    try:
+        return [{"path": str(q.relative_to(p)), "mb": round(q.stat().st_size / 1e6, 2)}
+                for q in sorted(p.rglob("*")) if q.is_file()][:200]
+    except OSError:
+        return []
+
+
+def log_keep_max_mb() -> float | None:
+    """LAB_LOG_KEEP_MAX_MB: a record's kept files are copied to the trial's logs (synced to the host) only up to this
+    size; default: no limit in training (the dispatcher merges the record, kept files included, into the task's
+    record), 200 in continuous evals (the record lives in the sandbox; the logs get a keep_manifest.json)."""
+    v = os.environ.get("LAB_LOG_KEEP_MAX_MB")
+    if v:
+        return None if float(v) < 0 else float(v)
+    return 200.0 if os.environ.get("LAB_CONTINUOUS") == "1" else None
 
 
 def publish(d: Path, tag: str | None = None, trial: str | None = None, logs_dir: Path | None = None) -> list[str]:
@@ -296,12 +724,24 @@ def publish(d: Path, tag: str | None = None, trial: str | None = None, logs_dir:
             (r / "record.json").write_text(json.dumps(rec, indent=1))
             shutil.move(str(r), str(dest))
             ids.append(r.name)
+            keep_mb = _tree_mb(dest / "keep")
             if logs_dir is not None:
-                shutil.copytree(dest, logs_dir / "records" / r.name, dirs_exist_ok=True)
-                sub = dest / str(rec.get("submission") or "")
-                if tag and rec.get("status") == "submitted" and sub.is_file():
-                    (logs_dir / "submissions").mkdir(parents=True, exist_ok=True)
-                    shutil.copy(sub, logs_dir / "submissions" / f"{tag}.csv")
+                lim = log_keep_max_mb()
+                skip = lim is not None and keep_mb > lim
+                shutil.copytree(dest, logs_dir / "records" / r.name, dirs_exist_ok=True,
+                                ignore=(lambda src, names: ["keep"] if Path(src) == dest else []) if skip else None)
+                if skip:  # big kept files (checkpoints) stay in the sandbox's store (fork reads them there)
+                    (logs_dir / "records" / r.name / "keep_manifest.json").write_text(json.dumps(
+                        {"mb": round(keep_mb, 1), "not_copied_over_mb": lim, "files": _manifest(dest / "keep")}, indent=1))
+            STORE_MB[0] += _tree_mb(dest)
+            print(f"[lab] published {r.name} ({rec.get('status')}{', auto-submitted' if rec.get('auto_submitted') else ''}): "
+                  f"record {_tree_mb(dest):.1f} MB, kept {keep_mb:.1f} MB"
+                  + (" (not copied to the logs)" if logs_dir is not None and log_keep_max_mb() is not None
+                     and keep_mb > log_keep_max_mb() else "") + f"; store total {STORE_MB[0]:.0f} MB", flush=True)
+            sub = dest / str(rec.get("submission") or "")
+            if logs_dir is not None and tag and rec.get("status") == "submitted" and sub.is_file():
+                (logs_dir / "submissions").mkdir(parents=True, exist_ok=True)
+                shutil.copy(sub, logs_dir / "submissions" / f"{tag}.csv")
         except Exception as e:
             print(f"[lab] publish {r.name} failed: {e}", flush=True)
     return ids
@@ -366,7 +806,7 @@ def choose_final(store: list[dict], nominee: str | None = None, dest: str = "/wo
 # (SPOOL_LAB_SELECTOR=1). Eval (LAB_CONTINUOUS=1, LAB_SELECTOR=1): one selector at the end of the run, over the run's own
 # record, with LAB_SEL_MAX_SECONDS / LAB_SEL_MAX_ITER reserved from the run's budgets.
 def sel_limits() -> tuple[int, float]:
-    return int(os.environ.get("LAB_SEL_MAX_ITER") or 25), float(os.environ.get("LAB_SEL_MAX_SECONDS") or 900)
+    return int(os.environ.get("LAB_SEL_MAX_ITER") or 40), float(os.environ.get("LAB_SEL_MAX_SECONDS") or 900)
 
 
 def selector_prompt(instruction: str, n: int, seconds: float | None = None, steps: int | None = None) -> str:
@@ -380,7 +820,7 @@ def selector_prompt(instruction: str, n: int, seconds: float | None = None, step
         sec.pop(k, None)
     task, md = sec.pop("task", ""), sec.pop("metric direction", "")
     slots = {"{task}": task, "{metric_direction}": md, "{other}": "\n\n".join(sec.values()), "{n}": str(n),
-             "{top_m}": os.environ.get("LAB_SEL_TOP_M") or "5",
+             "{top_m}": os.environ.get("LAB_SEL_TOP_M") or "8",
              "{direction}": "lower" if os.environ.get("LAB_LOWER_IS_BETTER") == "1" else "higher",
              "{minutes}": str(max(1, round(float(seconds if seconds is not None else secs) / 60))),
              "{steps}": str(steps if steps is not None else it)}
@@ -420,56 +860,84 @@ def run_selector(instruction, model, api_key, base_url, logs_dir, max_iter=None,
         t0 = time.time()
         print(f"[lab] selector: {len(cands)} candidates {[c['id'] for c in sel['candidates']]}; {max_iter} steps, "
               f"{max_seconds / 60:.0f} min", flush=True)
-        try:
-            conv = Conversation(agent=make_agent(model, api_key, base_url, sel_dir=d), workspace=str(d),
-                                max_iteration_per_run=max_iter)
-            why = {}
+        jail = Jail.make(d.name)
+        if jail is not None:
+            jail.chown(d)
+        st = {"conv": None}
+        why = {}
+        done = threading.Event()
+        t_end = t0 + max_seconds
+        DEADLINES[d.name] = {"t_end": t_end, "warn": min(warn_seconds(), max_seconds / 3), "kind": "selector",
+                             "tag": "selector", "warned": False}
 
-            def stop(reason):
-                why.setdefault("r", reason)
-                conv.pause()
-            timer = threading.Timer(max_seconds, stop, args=("time",))
-            timer.daemon = True
-            timer.start()
-            done = threading.Event()
+        def stop(reason):
+            why.setdefault("r", reason)
+            _async_pause(st["conv"])
 
-            def watch():  # the nomination ends the selection
-                while not done.wait(2.0):
-                    if (d / ".nominated").exists():
-                        stop("nominate")
-                        return
-            threading.Thread(target=watch, daemon=True).start()
-            conv.send_message(selector_prompt(instruction, len(cands), max_seconds, max_iter))
-            conv.run()
-            # LAB_SEL_NUDGES: the selector ended without nominating while time and steps remain -> tell it what is
-            # left and continue the SAME conversation (steps count across continuations).
-            t_end = t0 + max_seconds
-            while (sel["nudges"] < int(os.environ.get("LAB_SEL_NUDGES") or 0) and "r" not in why
-                   and not (d / ".nominated").exists()):
-                left_s, left_it = t_end - time.time(), max_iter - _count_calls(conv)
-                if left_s < float(os.environ.get("LAB_SEL_NUDGE_MIN_SECONDS") or 60) or left_it < int(os.environ.get("LAB_SEL_NUDGE_MIN_STEPS") or 2):
-                    break
-                sel["nudges"] += 1
-                print(f"[lab] selector: nudge {sel['nudges']} (no nomination; {left_s / 60:.0f} min, {left_it} steps left)",
-                      flush=True)
-                try:
-                    conv.max_iteration_per_run = left_it
-                except Exception:
-                    pass
-                conv.send_message(SEL_NUDGE.format(minutes=max(1, round(left_s / 60)), steps=left_it))
+        def body():
+            try:
+                conv = Conversation(agent=make_agent(model, api_key, base_url, sel_dir=d, jail=jail), workspace=str(d),
+                                    max_iteration_per_run=max_iter)
+                st["conv"] = conv
+
+                def watch():  # the nomination ends the selection
+                    while not done.wait(2.0):
+                        if (d / ".nominated").exists():
+                            stop("nominate")
+                            return
+                threading.Thread(target=watch, daemon=True).start()
+                conv.send_message(selector_prompt(instruction, len(cands), max_seconds, max_iter))
                 conv.run()
-            done.set()
-            timer.cancel()
-            sel["ended_by"] = why.get("r", "agent")
-            sel["calls"] = _count_calls(conv)
+                # LAB_SEL_NUDGES: the selector ended without nominating while time and steps remain -> tell it what
+                # is left and continue the SAME conversation (steps count across continuations).
+                while (sel["nudges"] < int(os.environ.get("LAB_SEL_NUDGES") or 0) and "r" not in why
+                       and not (d / ".nominated").exists()):
+                    left_s, left_it = t_end - time.time(), max_iter - _count_calls(conv)
+                    if left_s < float(os.environ.get("LAB_SEL_NUDGE_MIN_SECONDS") or 60) or left_it < int(os.environ.get("LAB_SEL_NUDGE_MIN_STEPS") or 2):
+                        break
+                    sel["nudges"] += 1
+                    print(f"[lab] selector: nudge {sel['nudges']} (no nomination; {left_s / 60:.0f} min, {left_it} steps left)",
+                          flush=True)
+                    try:
+                        conv.max_iteration_per_run = left_it
+                    except Exception:
+                        pass
+                    conv.send_message(SEL_NUDGE.format(minutes=max(1, round(left_s / 60)), steps=left_it))
+                    conv.run()
+            except Exception as e:
+                sel["status"] = f"error: {type(e).__name__}: {e}"[:500]
+
+        th = threading.Thread(target=body, daemon=True, name="lab-selector")
+        th.start()
+        th.join(max_seconds)
+        if th.is_alive():
+            stop("time")
+            th.join(float(os.environ.get("LAB_SEL_GRACE_SECONDS") or 60))
+        if th.is_alive():  # watchdog: the final answer must not wait on a stuck selector
+            sel["watchdog"] = "forced"
+            print("[lab] selector: watchdog: still running after its deadline + grace: killing its processes", flush=True)
+            if jail is not None:
+                jail.kill()
+            th.join(float(os.environ.get("LAB_FORCE_JOIN_SECONDS") or 30))
+            if th.is_alive():
+                sel["watchdog"] = "abandoned"
+                ABANDONED.append("selector")
+        done.set()
+        if jail is not None:
+            jail.kill()
+        DEADLINES.pop(d.name, None)
+        conv = st["conv"]
+        sel["ended_by"] = why.get("r", "agent")
+        sel["calls"] = _count_calls(conv) if conv is not None else 0
+        try:
             with open(log / "events.jsonl", "w") as fh:
-                for ev in conv.state.events:
+                for ev in (list(conv.state.events) if conv is not None else []):
                     try:
                         fh.write(json.dumps({"type": type(ev).__name__, "text": str(ev)[:20000]}) + "\n")
                     except Exception:
                         pass
-        except Exception as e:
-            sel["status"] = f"error: {type(e).__name__}: {e}"[:500]
+        except Exception:
+            pass
         sel["seconds"] = round(time.time() - t0)
         try:
             nom = json.loads((d / ".nominated").read_text())
@@ -538,9 +1006,11 @@ def run_continuous(instruction, model, api_key, base_url, trial, logs_dir, resul
             d = Path(f"/workspace/exp_{_code()}")
             reserved[tag] = it
             order.append(tag)
+            kw = {"max_iter": it, "max_seconds": secs}
+            if runner is run_experiment:
+                kw["hard_deadline"] = t_end  # the watchdog never runs an experiment into the selector's reserved time
             th = threading.Thread(target=runner, args=(tag, d, lab_prompt(instruction, d, secs), model, api_key, base_url,
-                                                       trial, logs_dir, results),
-                                  kwargs={"max_iter": it, "max_seconds": secs}, daemon=True)
+                                                       trial, logs_dir, results), kwargs=kw, daemon=True)
             th.start()
             threads[tag] = th
             print(f"[lab] start {tag} ({len(threads)} running; {it} steps, {secs / 60:.0f} min; "
@@ -549,6 +1019,13 @@ def run_continuous(instruction, model, api_key, base_url, trial, logs_dir, resul
                 sleep(cfg["stagger"])
             continue
         if not threads:
+            break
+        # Run-level guard: past the run's end (+ LAB_RUN_GUARD_SECONDS) go straight to the final selection, whatever
+        # is still running (its record, if it ever comes, is published by main's safety net).
+        if clock() > t_end + float(os.environ.get("LAB_RUN_GUARD_SECONDS") or 120):
+            print(f"[lab] run deadline passed with {len(threads)} experiment(s) still running "
+                  f"({sorted(threads)}): going to the final selection", flush=True)
+            ABANDONED.extend(sorted(threads))
             break
         sleep(5)
     print(f"[lab] continuous run done: {len(order)} experiment(s), {used} steps", flush=True)
@@ -570,6 +1047,10 @@ def main():
     logs_dir = Path(a.logs_dir)
     logs_dir.mkdir(parents=True, exist_ok=True)
     cap_terminal()
+    install_jail()
+    print(f"[lab] isolation: {'PID namespace per experiment, as ' + _user(None)[3] if isolate_on() else 'off'} "
+          f"(runner uid {os.geteuid()}); auto-submit {'on' if auto_submit_on() else 'off'}; time warning "
+          f"{warn_seconds():.0f}s; watchdog grace {_grace():.0f}s", flush=True)
     (LAB_DIR / "store").mkdir(parents=True, exist_ok=True)
     env = os.environ.get
     (LAB_DIR / "config.json").write_text(json.dumps({
@@ -577,7 +1058,9 @@ def main():
         "min_field_chars": int(env("LAB_MIN_FIELD_CHARS") or 20), "validate_cap": int(env("LAB_VALIDATE_CAP") or 0),
         "keep_max_mb": float(env("LAB_KEEP_MAX_MB") or 200), "code_max_mb": float(env("LAB_CODE_MAX_MB") or 10),
         "code_file_max_mb": float(env("LAB_CODE_FILE_MAX_MB") or 2),
-        "submission_max_mb": float(env("LAB_SUBMISSION_MAX_MB") or 500), "sel_top_m": int(env("LAB_SEL_TOP_M") or 5),
+        "submission_max_mb": float(env("LAB_SUBMISSION_MAX_MB") or 500), "sel_top_m": int(env("LAB_SEL_TOP_M") or 8),
+        "sel_tagsets": env("LAB_SEL_TAGSETS") == "1", "sel_field_chars": int(env("LAB_SEL_FIELD_CHARS") or 400),
+        "auto_submit": env("LAB_AUTO_SUBMIT", "1") != "0",
         "continuous": env("LAB_CONTINUOUS") == "1"}))
     archive = _read_records(LAB_DIR / "archive")  # the task's finished experiments (snapshot taken at trial start)
     results: dict = {}
@@ -616,8 +1099,12 @@ def main():
         "lab": True, "accum": True, "async": not continuous, "continuous": continuous, "trial": trial,
         "experiments": results, "store": store,
         "archive": [{k: r.get(k) for k in keep} for r in archive], "final": final, "selection": selection}, indent=1))
-    print(f"[lab] done: {len(store)} record(s) ({sum(r.get('status') == 'submitted' for r in store)} submitted)",
-          flush=True)
+    print(f"[lab] done: {len(store)} record(s) ({sum(r.get('status') == 'submitted' for r in store)} submitted, "
+          f"{sum(bool(r.get('auto_submitted')) for r in store)} auto-submitted)", flush=True)
+    if ABANDONED:  # a stuck conversation thread must not keep the process (and the trial) alive
+        print(f"[lab] exiting with abandoned conversation(s): {ABANDONED}", flush=True)
+        sys.stdout.flush(); sys.stderr.flush()
+        os._exit(0)
 
 
 if __name__ == "__main__":

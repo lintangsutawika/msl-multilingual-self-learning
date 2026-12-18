@@ -259,6 +259,7 @@ def main() -> int:
     name = (("accum-" if a.accum else "lab-" if a.lab else "") + f"{'noval' if a.validate == 'off' else 'val'}-{a.agent_hours:g}h{'-torch' if a.gpu_stack == 'torch' else ''}"
             + (f"-{a.max_steps}steps" if a.max_steps != (375 if a.lab else 3000) else "") + (f"-cmd{a.cmd_minutes}m" if a.cmd_minutes != 30 else "")
             + (f"-{a.cpus}cpu-{a.memory_gb}gb" if (a.cpus, a.memory_gb) != (20, 220) else "")
+            + (f"-par{a.parallel}" if a.accum and a.parallel != 4 else "")
             + ("-sel" if a.selector else "") + ("-ownwork" if a.rules == "own-work" else ""))
     dst = Path(a.dst or src.parent / "mlebench-tasks-lite" / name)
     tiers = json.load(open(src / "tiers.json"))

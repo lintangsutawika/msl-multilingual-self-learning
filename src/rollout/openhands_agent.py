@@ -183,6 +183,18 @@ class LabOpenHandsSDK(CondensingOpenHandsSDK):
     runs/<run>/records/<task> taken when the trial started, mounted at ARCHIVE_MOUNT and copied there by
     root at install)."""
 
+    async def exec_as_agent(self, environment, command, env=None, cwd=None, timeout_sec=None):
+        """Lab format v2 isolation (LAB_ISOLATE, default 1; docs/labsel/LAB_V2.md §5): the runner runs as the sandbox's
+        root, and each experiment's terminals run as the task's agent user (LAB_EXP_USER = harbor's default user, e.g.
+        `agent` in training tasks, root in the Lite tasks) inside a PID namespace of their own, so an experiment's
+        `kill -9 -1` or `pkill python` cannot reach the runner or its siblings. LAB_ISOLATE=0: as before (the runner
+        and every experiment run as the agent user)."""
+        if os.environ.get("LAB_ISOLATE", "1") == "0":
+            return await super().exec_as_agent(environment, command, env=env, cwd=cwd, timeout_sec=timeout_sec)
+        user = getattr(environment, "default_user", None)
+        env = {**(env or {}), "LAB_EXP_USER": str(user if user is not None else "root")}
+        return await self._exec(environment, command, user="root", env=env, cwd=cwd, timeout_sec=timeout_sec)
+
     async def install(self, environment) -> None:
         await super().install(environment)
         here = Path(__file__).resolve().parent

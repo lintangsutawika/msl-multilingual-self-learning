@@ -141,7 +141,7 @@ def test_continuous_reserves_selector_budget(lr, monkeypatch):
     assert (c["total_seconds"], c["total_steps"]) == (2400.0, 300)
     monkeypatch.setenv("LAB_SELECTOR", "1")
     c = m.continuous_cfg()
-    assert (c["total_seconds"], c["total_steps"]) == (1500.0, 275)
+    assert (c["total_seconds"], c["total_steps"]) == (1500.0, 260)  # v2: LAB_SEL_MAX_ITER default 40
     monkeypatch.setenv("LAB_SEL_MAX_SECONDS", "600"); monkeypatch.setenv("LAB_SEL_MAX_ITER", "10")
     c = m.continuous_cfg()
     assert (c["total_seconds"], c["total_steps"]) == (1800.0, 290)

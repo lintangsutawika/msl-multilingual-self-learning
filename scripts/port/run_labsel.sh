@@ -55,7 +55,11 @@ export SPOOL_LAB_FRONTIER_BONUS=${SPOOL_LAB_FRONTIER_BONUS:-0} SPOOL_LAB_ALPHA=$
 # every submission is still graded on the TEST split host-side and logged (overfitting monitor; never shown to agents).
 export LAB_VALIDATE=${LAB_VALIDATE:-on} SPOOL_LAB_REWARD_SPLIT=${SPOOL_LAB_REWARD_SPLIT:-val}
 # The selector (dispatcher + runner: LAB_*; trainer: SPOOL_*).
-export LAB_SELECTOR=${LAB_SELECTOR:-1} LAB_SEL_TOP_M=${LAB_SEL_TOP_M:-5} LAB_SEL_MAX_ITER=${LAB_SEL_MAX_ITER:-25} LAB_SEL_MAX_SECONDS=${LAB_SEL_MAX_SECONDS:-900} LAB_SEL_NUDGES=${LAB_SEL_NUDGES:-2}
+export LAB_SELECTOR=${LAB_SELECTOR:-1} LAB_SEL_TOP_M=${LAB_SEL_TOP_M:-8} LAB_SEL_MAX_ITER=${LAB_SEL_MAX_ITER:-40} LAB_SEL_MAX_SECONDS=${LAB_SEL_MAX_SECONDS:-900} LAB_SEL_NUDGES=${LAB_SEL_NUDGES:-2}
+# Lab format v2 (docs/labsel/LAB_V2.md): auto-submit of the best validated file, time warning, watchdog, PID-namespace
+# isolation per experiment; SPOOL_LAB_AUTO_SUBMIT_R_FACTOR scales an auto-submitted experiment's R (1 = as submitted).
+export LAB_AUTO_SUBMIT=${LAB_AUTO_SUBMIT:-1} LAB_TIME_WARN_SECONDS=${LAB_TIME_WARN_SECONDS:-600} LAB_EXP_GRACE_SECONDS=${LAB_EXP_GRACE_SECONDS:-300}
+export LAB_ISOLATE=${LAB_ISOLATE:-1} LAB_SEL_TAGSETS=${LAB_SEL_TAGSETS:-0} SPOOL_LAB_AUTO_SUBMIT_R_FACTOR=${SPOOL_LAB_AUTO_SUBMIT_R_FACTOR:-1.0}
 export SPOOL_LAB_SELECTOR=${SPOOL_LAB_SELECTOR:-$LAB_SELECTOR} SPOOL_SEL_WEIGHT=${SPOOL_SEL_WEIGHT:-1} SPOOL_SEL_NONOM_A=${SPOOL_SEL_NONOM_A:--0.1}
 if [ "$LAB_VALIDATE" = off ] && [ "$SPOOL_LAB_REWARD_SPLIT" = val ]; then
   echo "run_accum.sh: SPOOL_LAB_REWARD_SPLIT=val needs validation scores, but LAB_VALIDATE=off records none; use test" >&2; exit 2

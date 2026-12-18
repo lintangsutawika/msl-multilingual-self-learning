@@ -129,7 +129,11 @@ LAB_AE = ("LAB_EXP_MAX_ITER", "LAB_CPUS", "LAB_MEMORY_MB", "LAB_VALIDATE", "LAB_
           "LAB_MIN_START_SECONDS", "LAB_MIN_START_STEPS", "LAB_THREADS", "LAB_START_STAGGER",
           "LAB_NUDGES", "LAB_NUDGE_MIN_SECONDS", "LAB_NUDGE_MIN_STEPS",
           "LAB_SELECTOR", "LAB_SEL_MAX_ITER", "LAB_SEL_MAX_SECONDS", "LAB_SEL_TOP_M", "LAB_SEL_NUDGES",
-          "LAB_SEL_NUDGE_MIN_SECONDS", "LAB_SEL_NUDGE_MIN_STEPS")
+          "LAB_SEL_NUDGE_MIN_SECONDS", "LAB_SEL_NUDGE_MIN_STEPS",
+          # lab format v2 (docs/labsel/LAB_V2.md)
+          "LAB_AUTO_SUBMIT", "LAB_TIME_WARN_SECONDS", "LAB_EXP_GRACE_SECONDS", "LAB_SEL_GRACE_SECONDS",
+          "LAB_FORCE_JOIN_SECONDS", "LAB_RUN_GUARD_SECONDS", "LAB_ISOLATE", "LAB_TEST_KILLALL", "LAB_LOG_KEEP_MAX_MB",
+          "LAB_SEL_TAGSETS", "LAB_SEL_FIELD_CHARS")
 # DISPATCH_LAB_SCHED=0: plain task x rounds order (evals: one trial per task run) instead of the LabScheduler.
 LAB_SCHED = LAB and os.environ.get("DISPATCH_LAB_SCHED", "1") == "1"
 # LAB_SELECTOR=1 with the record and the scheduler (training, docs/labsel/DESIGN.md): when a task leaves the active set
@@ -665,8 +669,8 @@ def main() -> int:
                 f"target {sched.gpu_target} of {sched.n_active} active tasks (LAB_GPU_TASK_FRAC {frac:g})")
         log(f"lab: {a.max_concurrent} experiments in flight, {sched.n_active} active tasks x {per}, quota "
             f"{sched.quota} per visit, {sched.gap:.0f}s between starts of a task"
-            + (f"; a selector per visit (top {os.environ.get('LAB_SEL_TOP_M') or 5}, "
-               f"{os.environ.get('LAB_SEL_MAX_ITER') or 25} steps, {os.environ.get('LAB_SEL_MAX_SECONDS') or 900}s)" if LAB_SEL else ""))
+            + (f"; a selector per visit (top {os.environ.get('LAB_SEL_TOP_M') or 8}, "
+               f"{os.environ.get('LAB_SEL_MAX_ITER') or 40} steps, {os.environ.get('LAB_SEL_MAX_SECONDS') or 900}s)" if LAB_SEL else ""))
 
     selq = SelectorQueue()  # tasks whose visit ended -> one selector trial once the visit's experiments finished
     n_sel = [0]
