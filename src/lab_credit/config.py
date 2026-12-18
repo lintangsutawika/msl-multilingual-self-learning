@@ -29,6 +29,7 @@ class LabConfig:
     max_tokens: int = 262144
     max_staleness: int | None = None
     critic_only_steps: int = 0
+    version_shift: int = 0           # SPOOL_VERSION_SHIFT: recorded engine label + shift = steps trained (miles-tinker: -1)
     reward_split: str = "test"       # which split's verifier reward an experiment earns: test | val
     validate: bool = True            # LAB_VALIDATE: records carry signed validation scores
     noval_r: float = -0.1            # no submission, unverified record, invalid file, copy
@@ -73,6 +74,7 @@ class LabConfig:
             max_tokens=int(env.get("SPOOL_MAX_TOKENS", "262144")),
             max_staleness=max_st,
             critic_only_steps=int(env.get("SPOOL_CRITIC_ONLY_STEPS") or 0),
+            version_shift=int(env.get("SPOOL_VERSION_SHIFT") or 0),
             reward_split=env.get("SPOOL_LAB_REWARD_SPLIT", "test"),
             validate=env.get("LAB_VALIDATE", "on") != "off",
             noval_r=float(env.get("SPOOL_LAB_NOVAL_R", "-0.1")),
@@ -109,5 +111,9 @@ class LabConfig:
                              "use SPOOL_LAB_REWARD_SPLIT=test")
 
     def eff_version(self, v: int) -> int:
-        """Critic warm-up: any version below SPOOL_CRITIC_ONLY_STEPS is the base policy as of that step."""
-        return max(v, self.critic_only_steps)
+        """A recorded weight_version as MSL's "steps trained" (base 0). SPOOL_VERSION_SHIFT maps the engines' labels:
+        0 for MSL's own pool (the weight watcher loads LATEST v = steps trained), -1 under the miles-tinker backend
+        (its disk-delta labels the launch push 1 and the weights after k steps k + 1; the base engines' "0" and the
+        launch push are the same weights, both 0 here). Critic warm-up: any version below SPOOL_CRITIC_ONLY_STEPS is the
+        base policy as of that step."""
+        return max(v + self.version_shift, self.critic_only_steps, 0)

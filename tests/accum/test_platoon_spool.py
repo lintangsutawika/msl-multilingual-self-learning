@@ -61,7 +61,7 @@ def test_datum_is_sample_shifted(sr, stub_miles):
         s = sr._to_sample(seg, 0.37, 0, 0)
         d = segment_datum_dict(seg, 0.37, segment_version(seg, sr.LAB_CFG, 99))
         check_datum_vs_sample(d, s, 0.37)
-    assert segment_version(segs[0], sr.LAB_CFG, 99) == 3                     # min known version 2, +1
+    assert segment_version(segs[0], sr.LAB_CFG, 99) == 2                     # min known version 2 (shift 0)
     assert segment_version([dict(segs[0][2])], sr.LAB_CFG, 99) == 99          # no version: the current one
     with pytest.raises(ValueError):
         segment_datum_dict([segs[0][0], segs[1][0]], 0.1, 1)                  # not a segment
@@ -80,10 +80,10 @@ def test_queue_claims_in_batch_order_and_freezes(sr, stub_miles):
     assert [c[1] for c in claims] == [a for _, a in batch]
     for (seg, adv, d) in claims:
         check_datum_vs_sample(d, sr._to_sample(seg, adv, 0, 0), adv)
-        assert d["loss_fn_inputs"]["checkpoint_version"] == [1]               # weight_version 0 -> policy v1
+        assert d["loss_fn_inputs"]["checkpoint_version"] == [0]               # weight_version 0 -> policy v0
     frozen = json.loads(sr.LAB_CFG.fixed_file.read_text())
     assert set(frozen) == {sr._ACCUM_SEG_TRIAL[c[0][0]["id"]] for c in claims}
-    wf.publish_model_binding(None, 9)                                         # policy v9 = weights after step 8
+    wf.publish_model_binding(None, 8)                                         # policy v8 = weights after 8 steps
     assert wf.step == 8
     monkey_stale = sr.LAB_CFG.max_staleness
     sr.LAB_CFG.max_staleness = 6
@@ -104,3 +104,22 @@ def test_platoon_datum_equals_dict_form():
         for k, v in b["loss_fn_inputs"].items():
             assert a["loss_fn_inputs"][k] == pytest.approx(v, abs=0, rel=1e-6) if k in ("logprobs", "advantages") \
                 else a["loss_fn_inputs"][k] == v
+
+
+def test_version_shift_maps_miles_tinker_labels(sr):
+    """miles-tinker engines label the launch push 1 and the weights after k steps k + 1: SPOOL_VERSION_SHIFT=-1 maps
+    them to steps trained (the base engines' 0 too), for the datum version and the lab's staleness alike."""
+    from dataclasses import replace
+    from src.platoon_spool.workflow import segment_version
+    cfg = replace(sr.LAB_CFG, version_shift=-1, max_staleness=6)
+    assert [cfg.eff_version(v) for v in (0, 1, 2, 9)] == [0, 0, 1, 8]
+    seg = [{"id": "a", "weight_version": 9}, {"id": "b", "weight_version": 3}]
+    assert segment_version(seg, cfg, 99) == 2
+    assert replace(sr.LAB_CFG, version_shift=0).eff_version(3) == 3
+
+
+def test_workflow_refuses_without_version_shift(monkeypatch):
+    from src.platoon_spool.workflow import SpoolWorkflow
+    monkeypatch.delenv("SPOOL_VERSION_SHIFT", raising=False)
+    with pytest.raises(RuntimeError, match="SPOOL_VERSION_SHIFT"):
+        SpoolWorkflow(persist=False)

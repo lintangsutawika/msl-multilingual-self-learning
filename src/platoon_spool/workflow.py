@@ -16,15 +16,19 @@ sequence S = c_n.prompt + c_n.response:
     logprobs      = the sampler's logprob on each call's response tokens, 0 elsewhere   (shifted by one)
     advantages    = A on the response tokens, 0 elsewhere                              (shifted by one)
     mask          = 1 on the response tokens (the model's own), 0 on prompts / tool output (shifted by one)
-    checkpoint_version = [min weight_version of the segment + VERSION_OFFSET]
+    checkpoint_version = [the segment's oldest weights, as steps trained (LabConfig.eff_version)]
 The MILES Sample of the same segment (spool_rollout._to_sample) has tokens = S, prompt = c_1.prompt and loss_mask /
 rollout_log_probs over S[len(c_1.prompt):]; the datum is that sequence shifted by one with the prompt's mask 0.
 
-Version map: the spool's weight_version is MSL's "steps trained" (base 0; LATEST v = step_{v-1}). platoon/miles-tinker
-count pushes: the launch push is policy version 1 and the weights after step k are version k+1. So a datum's
-checkpoint_version = weight_version + 1, and platoon's staleness (policy version - datum version) is MSL's
-(step - weight_version). A segment without any recorded version is stamped with the current policy version (MSL
-never drops it as stale either).
+Version map (checked on the C3 smoke). platoon's policy version counts optimizer steps: 0 at launch (its launch
+checkpoint publishes version 0), k after k steps (platoon/train/checkpoints/resume.py, step/publish.py), i.e. MSL's
+"steps trained" and the MILES adapter's rollout_id. The spool records the ENGINES' label: under the miles-tinker
+backend (disk-delta, --weight-version-offset 0/auto on a fresh stream) the launch push is labelled 1 and the weights
+after k steps k + 1, so the recorded version is steps trained + 1; SPOOL_VERSION_SHIFT=-1 (required here, set by
+scripts/port/backend.pbs) maps it back (LabConfig.eff_version, which the lab credit's staleness filter uses too). A
+datum's checkpoint_version = eff_version(min weight_version), and platoon's staleness (policy version - datum version)
+is MSL's (step - steps trained when sampled). A segment without any recorded version is stamped with the current
+policy version (MSL never drops it as stale either).
 
 Loss normalization (SPOOL_LOSS_NORM):
     platoon     (default) platoon scales each microbatch's advantages by 1 / its action tokens: a token mean per
@@ -51,7 +55,7 @@ from collections import deque
 from src.lab_credit import LabConfig, LabCredit
 from src.lab_credit.spool import load_consumed, min_version, save_consumed
 
-VERSION_OFFSET = 1
+VERSION_OFFSET = 0   # platoon policy version = MSL steps trained (the spool's labels are mapped by eff_version)
 LOSS_NORMS = ("platoon", "experiment")
 
 
@@ -121,7 +125,8 @@ def segment_datum_dict(seg: list[dict], advantage: float, checkpoint_version: in
                                "mask": mask[1:], "checkpoint_version": [checkpoint_version]}}
 
 
-def segment_datum(seg: list[dict], advantage: float, checkpoint_version: int, task_id: str = "", trajectory_id: str = ""):
+def segment_datum(seg: list[dict], advantage: float, checkpoint_version: int, task_id: str = "", trajectory_id: str = "",
+                  version_of=lambda v: v + VERSION_OFFSET):
     """The tinker.Datum platoon's trajectory_to_data builds for this segment (its calls as TinkerLLMInteractions, one
     trajectory step each). Exactly one datum: the calls extend each other."""
     import tinker
@@ -136,7 +141,7 @@ def segment_datum(seg: list[dict], advantage: float, checkpoint_version: int, ta
             obs=tinker.ModelInput.from_ints(list(c["prompt_token_ids"])),
             action=TokensWithLogprobs(tokens=list(c["response_token_ids"]),
                                       maybe_logprobs=[float(x) for x in c["response_logprobs"]]),
-            version=None if c.get("weight_version") is None else c["weight_version"] + VERSION_OFFSET)
+            version=None if c.get("weight_version") is None else version_of(c["weight_version"]))
     res = trajectory_to_data({"steps": steps}, interactions, task_id, trajectory_id,
                              trajectory_advantage=advantage, checkpoint_version=checkpoint_version)
     if len(res.datums) != 1:
@@ -201,7 +206,7 @@ class SpoolWorkflow:
     """platoon workflow over the spool (environments[].workflow: "src.platoon_spool.workflow:SpoolWorkflow").
 
     Each draw blocks until a segment is ready for the current policy version, then returns it as one datum. The trainer
-    publishes each new version with publish_model_binding; MSL step = version - VERSION_OFFSET."""
+    publishes each new version with publish_model_binding; MSL step = version - VERSION_OFFSET (= version)."""
 
     # platoon reads capabilities from class flags (platoon.train.workflow.protocol.capabilities_of): none of
     # GroupRolloutWorkflow's (no entry settings, verdicts, lease, workers, credit): its datums are final.
@@ -210,6 +215,10 @@ class SpoolWorkflow:
 
     def __init__(self, lab: LabCredit | None = None, poll_secs: float | None = None, persist: bool = True,
                  datum_form: str = "tinker", loss_norm: str | None = None, norm_batch: int | None = None, **_):
+        if lab is None and os.environ.get("SPOOL_VERSION_SHIFT") in (None, ""):
+            # the engines' label convention decides every staleness decision: never guess it
+            raise RuntimeError("SpoolWorkflow needs SPOOL_VERSION_SHIFT (-1 under the miles-tinker backend, whose "
+                               "engines label the weights after k steps k + 1; 0 for labels = steps trained)")
         self.lab = lab or LabCredit(LabConfig.from_env())
         self.loss_norm = loss_norm or os.environ.get("SPOOL_LOSS_NORM", "platoon")
         if self.loss_norm not in LOSS_NORMS:
@@ -221,7 +230,7 @@ class SpoolWorkflow:
         norm_batch = int(os.environ.get("SPOOL_NORM_BATCH", "128") if norm_batch is None else norm_batch)
         self.queue = SpoolQueue(self.lab, persist=persist, norm_batch=norm_batch)
         self.poll_secs = float(os.environ.get("SPOOL_POLL_SECS", "30") if poll_secs is None else poll_secs)
-        self.version = VERSION_OFFSET   # the launch push
+        self.version = VERSION_OFFSET   # platoon's launch publish is version 0
         self.datum_form = datum_form
 
     @classmethod
@@ -241,7 +250,8 @@ class SpoolWorkflow:
         if self.datum_form == "dict":
             datum = segment_datum_dict(seg, adv, v)
         else:
-            datum = segment_datum(seg, adv, v, task_id=self.lab.competition(trial), trajectory_id=trial)
+            datum = segment_datum(seg, adv, v, task_id=self.lab.competition(trial), trajectory_id=trial,
+                                  version_of=self.lab.cfg.eff_version)
         if self.loss_norm == "experiment":
             scale = self.queue.norm.pop(seg[0]["id"])
             datum = normalize_datum_dict(datum, scale) if self.datum_form == "dict" else normalize_datum(datum, scale)

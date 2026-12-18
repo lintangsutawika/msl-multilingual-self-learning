@@ -12,7 +12,7 @@ experiments (from the scan's facts), the batch's Samples (token / loss-mask / lo
 --new (the lab_credit refactor): rewards from the verifier's function (SPOOL_REWARD_BACKFILL=verifier: accum1 was
 graded before the verifier wrote rewards), and with --datums the SpoolWorkflow's claims of the same step are built as
 platoon datums and checked token for token against the Samples (claims = batch, same order and advantages; datum =
-Sample shifted by one, mask / logprobs / advantages on the model's tokens; checkpoint_version = min weight_version + 1);
+Sample shifted by one, mask / logprobs / advantages on the model's tokens; checkpoint_version = min weight_version, shift 0);
 the plain-list form is checked against platoon's datum too.
 
 State (consumed, fixed advantages, own scores, scan index) goes to a temp dir, never the run dir. Scores only are
@@ -131,9 +131,9 @@ def check_datum(d: dict, s, adv: float, step: int) -> list[str]:
         err.append("reward")
     vs = [v for v in s.metadata["weight_versions"] if v is not None]
     cv = li["checkpoint_version"][0]
-    if vs and cv != min(vs) + 1:
+    if vs and cv != min(vs):
         err.append(f"checkpoint_version {cv} vs min version {min(vs)}")
-    if vs and (step + 1) - cv > 6:
+    if vs and step - cv > 6:
         err.append("stale datum")
     return err
 
@@ -169,7 +169,7 @@ for i, spec in enumerate(a.polls.split(",")):
         if wf is not None:
             wf.queue.consumed = set(consumed)
             wf.queue.step = None
-            wf.publish_model_binding(None, step + 1)
+            wf.publish_model_binding(None, step)
             errs, dig, n_tok = [], [], 0
             with contextlib.redirect_stdout(io.StringIO()):
                 claims = [wf.claim_datum() for _ in range(len(batch))]
@@ -180,7 +180,7 @@ for i, spec in enumerate(a.polls.split(",")):
                 d = W.datum_to_dict(c[2]) if a.datums == "tinker" else c[2]
                 e = check_datum(d, s, adv, step)
                 if a.datums == "tinker":  # the plain-list form is platoon's datum too
-                    dd = W.segment_datum_dict(seg, adv, W.segment_version(seg, sr.LAB_CFG, step + 1))
+                    dd = W.segment_datum_dict(seg, adv, W.segment_version(seg, sr.LAB_CFG, step))
                     li, lj = d["loss_fn_inputs"], dd["loss_fn_inputs"]
                     if d["model_input"] != dd["model_input"] or any(
                             li[k] != ([f32(x) for x in lj[k]] if k in ("logprobs", "advantages") else lj[k])
@@ -196,7 +196,7 @@ for i, spec in enumerate(a.polls.split(",")):
                             sha(li["logprobs"]), repr(li["advantages"][li["mask"].index(1.0)] if 1.0 in li["mask"] else 0.0),
                             li["checkpoint_version"][0]])
             rec["datums"] = {"n": len(dig), "tokens": n_tok, "errors": errs[:20], "n_errors": len(errs),
-                             "digest": dig, "max_staleness": max(step + 1 - x[6] for x in dig) if dig else None}
+                             "digest": dig, "max_staleness": max(step - x[6] for x in dig) if dig else None}
         consumed.update(seg[0]["id"] for seg, _ in batch)
         with contextlib.redirect_stdout(io.StringIO()):
             sr.accum_fix_consumed(batch)
