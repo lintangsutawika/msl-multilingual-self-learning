@@ -59,6 +59,10 @@ log() { echo "[launch_lab $(date +%H:%M:%S)] $*"; }
 TRAINER_BACKEND="${TRAINER_BACKEND:-miles}"
 case "$TRAINER_BACKEND" in miles|platoon) ;; *) log "TRAINER_BACKEND must be miles or platoon (got $TRAINER_BACKEND)"; exit 2 ;; esac
 BACKEND_RUN_ID="${BACKEND_RUN_ID:-msl-backend-${NAME}}"
+# Longest trainable segment, the same on both backends (C4 A/B): the platoon backend trains at context parallel 1, so
+# 131072 tokens per GPU is its longest datum; the MILES trainer (CP2) could take 160000 (scripts/trainer.sh's own
+# default), but launch_lab caps it to the same 131072 so neither run sees segments the other drops.
+SPOOL_MAX_TOKENS_DEFAULT=131072
 
 # --- service controllers (other workstreams' interfaces) ----------------------------------------------------------
 # Fleet: the harnessforge sandboxhost controller named by the fleet spec ("python", "harnessforge_src").
@@ -98,7 +102,7 @@ submit_trainer() {
     ATTEMPTS="${ATTEMPTS:-3}" NUM_ROLLOUT="${NUM_ROLLOUT:-40}" SAVE_INTERVAL="${SAVE_INTERVAL:-2}" KEEP_CKPT="${KEEP_CKPT:-3}" \
     KEEP_HF_EVERY="${KEEP_HF_EVERY:-10}" ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-64}" GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-64}" \
     LR="${LR:-2e-6}" SPOOL_MAX_STALENESS="${SPOOL_MAX_STALENESS:-4}" SPOOL_REWARD="${SPOOL_REWARD:-lab}" SPOOL_TRUNC_REWARD=none SPOOL_EPISODE_BUDGET=0 \
-    ${SEED:+SEED="$SEED"} \
+    SPOOL_MAX_TOKENS="${SPOOL_MAX_TOKENS:-$SPOOL_MAX_TOKENS_DEFAULT}" ${SEED:+SEED="$SEED"} \
     qsub -N "$TRAINER_RUN" -j oe -o logs/ -P "$PROJECT" -q "$QUEUE" -V -v RTYPE=rt_HF -l select=1 -l walltime="$WALLTIME" scripts/trainer.sh)
   log "trainer ${TRAINER_JOB}"
 }
@@ -133,7 +137,7 @@ start_backend() {
     SPOOL_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" METRIC_DIRECTIONS="$D" \
     NUM_ROLLOUT="${NUM_ROLLOUT:-40}" ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-64}" GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-64}" \
     LR="${LR:-2e-6}" KL_COEF="${KL_COEF:-0.01}" SPOOL_MAX_STALENESS="${SPOOL_MAX_STALENESS:-4}" SPOOL_REWARD="${SPOOL_REWARD:-lab}" \
-    SPOOL_TRUNC_REWARD=none SPOOL_EPISODE_BUDGET=0 SPOOL_MAX_TOKENS="${SPOOL_MAX_TOKENS:-131072}" WALLTIME="$WALLTIME" \
+    SPOOL_TRUNC_REWARD=none SPOOL_EPISODE_BUDGET=0 SPOOL_MAX_TOKENS="${SPOOL_MAX_TOKENS:-$SPOOL_MAX_TOKENS_DEFAULT}" WALLTIME="$WALLTIME" \
     SPOOL_LOSS_NORM="${SPOOL_LOSS_NORM:-experiment}" SPOOL_VERSION_SHIFT="${SPOOL_VERSION_SHIFT:--1}" \
     ${SEED:+SEED="$SEED"} \
     qsub -N "$TRAINER_RUN" -j oe -o logs/ -P "$PROJECT" -q "$QUEUE" -V -v RTYPE=rt_HF -l select=1 -l walltime="$WALLTIME" "$script")
