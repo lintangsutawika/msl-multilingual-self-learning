@@ -146,7 +146,22 @@ it) before the stale filter can rely on it.
 - `stop` waits for the backend job to end (up to 10 min) and unlends; `status` shows `rollout.json` and the lent engines'
   versions. `TRAINER_BACKEND=miles` (the default) is unchanged.
 
-## Real 1-node test (2026-12-18)
+## Real 1-node test (2026-12-18, passed)
 
-See the commit message of the lend test / the C1b report: `configs/pool/msl-pool-9b-lendtest.json` (1 rt_HF node, 8
-TP1 Qwen3.5-9B engines, single key), driver `c1b_real_test.py` (kept in `/groups/gai51740/aci18914wh/msl/c1b/`).
+`scripts/port/lend_test.py` in an rt_HC job (3238209) against `configs/pool/msl-pool-9b-lendtest.json` (1 rt_HF node,
+8 TP1 Qwen3.5-9B engines on `miles.sif`, single key), the forwarder in local mode with `FWD_INCLUDE_LENT_TO`. No
+backend job: the version push is simulated with `/update_weight_version`. Log: `/groups/gai51740/aci18914wh/msl/c1b/real.log`.
+
+| step | result |
+|---|---|
+| keys | `/server_info` without a key -> 401 (what harnessforge's check gets); with the one key -> 200; `/update_weight_version` (admin route) with the same key -> 200 |
+| before lend | opt-in forwarder: `/health` upstream down, a call -> 502 "no ready engine lent to c1b-dummy-run" (no router fallback) |
+| lend node 0 | 12.4 s (router removal + drain + keyed checks); router workers 8 -> 0; router call -> 503; `rollout.json` lent, 8 engines, policy 0, `forward: true` |
+| forwarder | `/health` up within its 10 s refresh; 40 calls all served by lent engines, each recorded with the serving engine's version (`weight_version_source: engine`) |
+| pushed version | after `weight_version=1` on one engine, its 4 later calls recorded v1, its earlier ones v0, every other engine v0 |
+| admin route via forwarder | `/update_weights_from_disk` -> 403 |
+| unlend | 45.5 s (base reloaded into all 8 engines, all report 0); router back to 8 workers; router call -> 200; `rollout.json` returned; `lend_history` lend, unlend |
+| teardown | forwarder and pool stopped; no job left in qstat |
+
+Earlier attempts: one driver bug (connect error before the forwarder listened), one wrong assertion (an engine's calls
+from before the version change were v0, correctly); the lend path itself behaved the same in all three.
