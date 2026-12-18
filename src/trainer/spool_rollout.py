@@ -58,9 +58,14 @@ Env:
                          "rank" = like binary, but only a score that passes at least one more
                          leaderboard entry than the trial's best counts (needs a leaderboard)
                          "lab" = lab rounds (phase-2 advantage over phase 1, best validated score; _lab_eligible);
-                         "lab_accum" = accumulating lab (test-split score of each experiment's submitted file,
-                         leave-one-out advantage within its phase, all phases trained; _lab_accum_eligible,
-                         docs/accum/DESIGN.md; SPOOL_LAB_NOVAL_R, SPOOL_LAB_FRONTIER_BONUS, SPOOL_RECORDS_DIR)
+                         "lab_accum" = asynchronous accumulating lab (+ labsel selectors): the task verifier's reward
+                         of each experiment's submitted file, peer / frontier advantages computed by src/lab_credit
+                         (docs/accum/DESIGN.md, docs/labsel/DESIGN.md; SPOOL_LAB_*, SPOOL_SEL_*, SPOOL_RECORDS_DIR;
+                         SPOOL_REWARD_BACKFILL=verifier only to replay runs graded before the verifier wrote rewards).
+                         The other modes (percentile, sota, binary, rank, lab = lab ROUNDS, novelty, task baseline,
+                         regression baseline) are LEGACY: kept unchanged in this module, not used by the current
+                         launchers (run_labsel.sh, run_accum*.sh); the option-3 reward with own-run ranking of
+                         saturated tasks (_task_reward, own_scores.json) survives only inside SPOOL_REWARD=lab.
     SPOOL_TRUNC_REWARD   reward of an episode with a call that hit the generation cap (default -1);
                          "none": no truncation penalty, the episode keeps its ordinary reward
     SPOOL_MALFORMED_REWARD  if set: reward of an episode with a malformed tool call, i.e. a response
@@ -125,9 +130,10 @@ import re
 import csv
 import json
 import os
-import stat as stat_mod
 import time
 from pathlib import Path
+
+from src.lab_credit import spool as _lab_spool
 
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -544,27 +550,8 @@ def _returns(episodes: list[tuple[list[dict], float]], graded: bool) -> list[tup
     return out
 
 
-def _extends(prev: dict, nxt: dict) -> bool:
-    """True if nxt's prompt is prev's prompt + response + (tool output ...)."""
-    head = list(prev["prompt_token_ids"]) + list(prev["response_token_ids"])
-    return nxt["prompt_token_ids"][: len(head)] == head
-
-
-def _segments(calls: list[dict]) -> list[list[dict]]:
-    """Split an episode into runs of calls whose token streams extend each other. Each run
-    becomes one training sequence; a break (e.g. the agent condensed its history) starts
-    a new one."""
-    segs: list[list[dict]] = []
-    for c in calls:
-        if segs and _extends(segs[-1][-1], c):
-            segs[-1].append(c)
-        else:
-            segs.append([c])
-    return segs
-
-
-def _seq_len(seg: list[dict]) -> int:
-    return len(seg[-1]["prompt_token_ids"]) + len(seg[-1]["response_token_ids"])
+# Segments (runs of calls whose token streams extend each other; one training sequence each): src/lab_credit/spool.py.
+_extends, _segments, _seq_len = _lab_spool.extends, _lab_spool.segments, _lab_spool.seq_len
 
 
 def _eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float]]:
@@ -723,6 +710,9 @@ def _lab_best(records: list[dict], lower_is_better: bool, own: str | None = None
     return best
 
 
+# --- LEGACY (SPOOL_REWARD=lab, lab ROUNDS; untouched by the lab_credit refactor): everything from here to the lab_accum
+# section serves only the lab-round mode, including the option-3 reward below. lab_accum takes its rewards from the
+# task's verifier instead (src/lab_credit).
 # --- Reward scale per task (option 3): the Kaggle leaderboard percentile, except for SATURATED tasks, where agents'
 # validation scores often beat the leaderboard's #1 (MLE-Dojo/MLE-bench test sets are carved from Kaggle's training
 # data, and for some competitions that split is much easier than Kaggle's hidden test set), so the percentile pins at
@@ -1087,607 +1077,140 @@ def _lab_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float
     return out
 
 
-# --- SPOOL_REWARD=lab_accum: the asynchronous accumulating lab (docs/accum/DESIGN.md §3) ---------------------------
-# One trial = one experiment e on one task, started from a snapshot of the task's archive holding t(e) records
-# (runs/<rollout run>/lab_index/<trial>.json). R(e) = option-3 percentile (_task_reward) of e's SUBMITTED file graded
-# on the TEST split by its trial's verifier (grade.json "experiments"); no submission, an unverified record, an invalid
-# file or a copy -> SPOOL_LAB_NOVAL_R. Copy guard: sha256 equal to a record in e's snapshot, or validation AND test
-# score both equal to one (test scores of archived records: runs/<run>/records/<task>/private.json). Optional frontier
-# bonus (SPOOL_LAB_FRONTIER_BONUS) if R(e) beats the best R in e's snapshot.
-# Advantage: A(e) = R(e) - mean R of e's PEERS = the task's other FINISHED experiments with |t(e') - t(e)| <= W
-# (SPOOL_LAB_WINDOW, 4), earlier and later starters alike. e is trainable once it has >= SPOOL_LAB_MIN_PEERS (2) peers
-# ("peers"), or SPOOL_LAB_PEER_TIMEOUT seconds (3 h) after it finished with fewer ("fallback": baseline = mean R of the
-# task's last 8 other finished experiments; none -> 0, "fallback-empty"). The advantage is fixed per experiment once
-# its first segment is trained (later peers do not change what was trained). Staleness still applies per segment.
-FRONTIER_BONUS = float(os.environ.get("SPOOL_LAB_FRONTIER_BONUS", "0") or 0)
-RECORDS_DIR = Path(os.environ.get("SPOOL_RECORDS_DIR", str(SPOOL_DIR.parent / "records")))
-INDEX_DIR = Path(os.environ.get("SPOOL_LAB_INDEX_DIR", str(SPOOL_DIR.parent / "lab_index")))
-LAB_WINDOW = int(os.environ.get("SPOOL_LAB_WINDOW") or MAX_STALENESS or 4)  # default: +-SPOOL_MAX_STALENESS records
-# Frontier advantage (accum2): A(e) = (1 - ALPHA) * [R(e) - mean R(peers)] + ALPHA * max(0, R(e) - R_frontier(e)), where
-# R_frontier is computed from e's snapshot (the records e could see; their scores re-mapped with the current mapping):
-#   best  = the best R in the snapshot;  randk = the best of K records sampled from it (seeded by the trial name, so
-#   reproducible across restarts);  topk = the K-th best R (enter the record's top K; fewer than K -> its worst).
-# Empty snapshot, no submission, invalid or copy -> frontier term 0. ALPHA=0 is accum1 exactly.
-LAB_ALPHA = float(os.environ.get("SPOOL_LAB_ALPHA", "0") or 0)
-FRONTIER_REF = os.environ.get("SPOOL_LAB_FRONTIER_REF", "best")
-FRONTIER_K = int(os.environ.get("SPOOL_LAB_FRONTIER_K", "5"))
-# SPOOL_LAB_NORMALIZE=1 (default when ALPHA > 0): put both terms on fixed, comparable ranges so ALPHA is a real share:
-#   peer term / (R_MAX - R_MIN)  -> [-1, 1]   (R in [SPOOL_LAB_NOVAL_R, 1]);
-#   frontier term / (1 - R_frontier) -> [0, 1] (the share of the remaining headroom closed).
-LAB_NORMALIZE = os.environ.get("SPOOL_LAB_NORMALIZE", "1" if LAB_ALPHA > 0 else "0") not in ("0", "", "false")
-if not 0.0 <= LAB_ALPHA <= 1.0:
-    raise ValueError(f"SPOOL_LAB_ALPHA={LAB_ALPHA}: must be in [0, 1]")
-if FRONTIER_REF not in ("best", "randk", "topk"):
-    raise ValueError(f"SPOOL_LAB_FRONTIER_REF={FRONTIER_REF!r}: use best, randk or topk")
-if FRONTIER_K < 1:
-    raise ValueError(f"SPOOL_LAB_FRONTIER_K={FRONTIER_K}: must be >= 1")
-LAB_MIN_PEERS = int(os.environ.get("SPOOL_LAB_MIN_PEERS", "2"))
-LAB_PEER_TIMEOUT = float(os.environ.get("SPOOL_LAB_PEER_TIMEOUT", str(3 * 3600)))
-LAB_FALLBACK_N = int(os.environ.get("SPOOL_LAB_FALLBACK_N", "8"))
-EXP_TAG = "exp"
-# SPOOL_LAB_REWARD_SPLIT=test (default): R from the submitted file's TEST-split score; =val: from its signed VALIDATION
-# score recorded at submit (same option-3 mapping). LAB_VALIDATE=off (no validation oracle in the sandbox; records
-# carry no signed score): only the test split is possible, and the signature check / val part of the copy guard drop
-# out (copy guard = sha256 or equal test score).
-REWARD_SPLIT = os.environ.get("SPOOL_LAB_REWARD_SPLIT", "test")
-LAB_VALIDATE = os.environ.get("LAB_VALIDATE", "on") != "off"
-if REWARD == "lab_accum" and REWARD_SPLIT not in ("test", "val"):
-    raise ValueError(f"SPOOL_LAB_REWARD_SPLIT={REWARD_SPLIT!r}: use test or val")
-if REWARD == "lab_accum" and REWARD_SPLIT == "val" and not LAB_VALIDATE:
-    raise ValueError("SPOOL_LAB_REWARD_SPLIT=val needs validation scores, but LAB_VALIDATE=off records none: "
-                     "use SPOOL_LAB_REWARD_SPLIT=test")
-_ACCUM_RAW: dict[str, dict] = {}     # finished trial -> raw facts (never change once finished)
-_ACCUM_FIXED_FILE = Path(os.environ.get("SPOOL_LAB_FIXED", str(SPOOL_STATE.parent / "accum_fixed.json")))
-try:  # trial -> (advantage, case, peers) once its first segment was trained; persisted across trainer restarts
-    _ACCUM_FIXED: dict[str, tuple] = {k: tuple(v) for k, v in json.loads(_ACCUM_FIXED_FILE.read_text()).items()}
-except Exception:
-    _ACCUM_FIXED = {}
-_ACCUM_CASES: dict[str, int] = {}
+# --- SPOOL_REWARD=lab_accum (+ labsel selectors): the asynchronous accumulating lab ---------------------------------
+# The credit layer lives in src/lab_credit (no miles imports; shared with platoon's SpoolWorkflow): eligibility, peer /
+# frontier / alpha / normalized advantages, freezing (accum_fixed.json), selector advantages, copy guard, staleness,
+# the cached incremental spool scan, log lines and batch metrics. Rewards are the task verifier's (grade.json
+# "experiments" ... "reward"; src/rollout/accum_verifier/grade_experiments.py): nothing here maps a score to a reward
+# (the former option-3 _task_reward, own-run history and saturated-task ranking are not used by lab_accum; saturated
+# tasks are not dispatched for training: DISPATCH_EXCLUDE_SATURATED). This module only turns the layer's
+# (segment, advantage) pairs into MILES Samples (generate_rollout below). The names below keep the module's former
+# API (tests, scripts/port/replay_accum.py); assigning one of the settings (e.g. monkeypatch.setattr(sr,
+# "MAX_STALENESS", "2")) also sets it on the layer's config (_Adapter).
+import sys as _sys
+import types as _types
+
+from src.lab_credit import LabConfig, LabCredit
+from src.lab_credit import credit as _credit
+
+LAB_CFG = LabConfig.from_env(check_reward_split=REWARD == "lab_accum")
+LC = LabCredit(LAB_CFG, log=_log, stats=_STATS, episode_of=_EPISODE_OF)
+RECORDS_DIR, INDEX_DIR, SEL_DIR = LAB_CFG.records_dir, LAB_CFG.index_dir, LAB_CFG.sel_dir
+FRONTIER_BONUS, LAB_WINDOW, LAB_ALPHA = LAB_CFG.frontier_bonus, LAB_CFG.window, LAB_CFG.alpha
+FRONTIER_REF, FRONTIER_K, LAB_NORMALIZE = LAB_CFG.frontier_ref, LAB_CFG.frontier_k, LAB_CFG.normalize
+LAB_MIN_PEERS, LAB_PEER_TIMEOUT, LAB_FALLBACK_N = LAB_CFG.min_peers, LAB_CFG.peer_timeout, LAB_CFG.fallback_n
+REWARD_SPLIT, LAB_VALIDATE = LAB_CFG.reward_split, LAB_CFG.validate
+SEL_ON, SEL_WEIGHT, SEL_NONOM_A = LAB_CFG.sel_on, LAB_CFG.sel_weight, LAB_CFG.sel_nonom
+EXP_TAG = _credit.EXP_TAG
+_ACCUM_FIXED_FILE = LAB_CFG.fixed_file
+_ACCUM_FIXED = LC.fixed
+_ACCUM_SEG_TRIAL = LC.seg_trial
+_SEG_META = LC.scan.meta
+_SEG_RECS = LC.scan.recs
+_SEG_INDEX = LAB_CFG.seg_index
+_spool_facts = _lab_spool.spool_facts
+
+# module setting -> (object, attribute, converter): assignments are forwarded to the credit layer
+_FORWARD = {
+    "MAX_STALENESS": (lambda: LAB_CFG, "max_staleness", lambda v: None if v in (None, "") else int(v)),
+    "MAX_TOKENS": (lambda: LAB_CFG, "max_tokens", int),
+    "CRITIC_ONLY_STEPS": (lambda: LAB_CFG, "critic_only_steps", int),
+    "LAB_NOVAL_R": (lambda: LAB_CFG, "noval_r", float),
+    "LAB_AUTO_R_FACTOR": (lambda: LAB_CFG, "auto_r_factor", float),
+    "FRONTIER_BONUS": (lambda: LAB_CFG, "frontier_bonus", float),
+    "LAB_WINDOW": (lambda: LAB_CFG, "window", int),
+    "LAB_ALPHA": (lambda: LAB_CFG, "alpha", float),
+    "FRONTIER_REF": (lambda: LAB_CFG, "frontier_ref", str),
+    "FRONTIER_K": (lambda: LAB_CFG, "frontier_k", int),
+    "LAB_NORMALIZE": (lambda: LAB_CFG, "normalize", bool),
+    "LAB_MIN_PEERS": (lambda: LAB_CFG, "min_peers", int),
+    "LAB_PEER_TIMEOUT": (lambda: LAB_CFG, "peer_timeout", float),
+    "LAB_FALLBACK_N": (lambda: LAB_CFG, "fallback_n", int),
+    "REWARD_SPLIT": (lambda: LAB_CFG, "reward_split", str),
+    "LAB_VALIDATE": (lambda: LAB_CFG, "validate", bool),
+    "SEL_ON": (lambda: LAB_CFG, "sel_on", bool),
+    "SEL_WEIGHT": (lambda: LAB_CFG, "sel_weight", float),
+    "SEL_NONOM_A": (lambda: LAB_CFG, "sel_nonom", float),
+    "_accum_read": (lambda: LC.scan, "read", lambda f: f),
+}
+
+
+class _Adapter(_types.ModuleType):
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        fw = _FORWARD.get(name)
+        if fw is not None:
+            obj, attr, conv = fw
+            setattr(obj(), attr, conv(value))
+
+
+_sys.modules[__name__].__class__ = _Adapter
+
+
+_accum_read = LC.scan.read  # parse one spool file (tests wrap it to count reads)
 
 
 def _verify_signed(comp: str, line: str | None) -> float | None:
-    import hashlib, hmac
-    m = re.match(r"score=(\S+)\s+sig=([0-9a-f]{16})$", line or "")
-    if not m:
-        return None
-    key = None
-    for d in (os.environ.get("SCORE_KEYS_DIR"), str(TASKS_DIR)):
-        f = Path(d) / comp / "environment" / "score_key" if d else None
-        if f and f.is_file():
-            key = f.read_bytes().strip(); break
-    if key is None:
-        return None
-    want = hmac.new(key, f"{comp}:{m.group(1)}".encode(), hashlib.sha256).hexdigest()[:16]
-    return _to_score(m.group(1)) if hmac.compare_digest(m.group(2), want) else None
+    return LC.verify(comp, line)
 
 
 def accum_raw(comp: str, traj: dict, grade: dict, private: dict, split: str | None = None,
               validate: bool | None = None) -> dict:
-    """Facts about one finished experiment: its reward score on `split` (None if it earns the no-submission value)
-    and why, plus the scores of its snapshot's records on that split (frontier). Pure function of its inputs."""
-    split = split or REWARD_SPLIT
-    validate = LAB_VALIDATE if validate is None else validate
-    tests = grade.get("experiments") or {}
-    store = [r for r in traj.get("store") or [] if r.get("status") == "submitted"]
-    rec = store[0] if store else None
-    out = {"test": None, "why": "", "snap_tests": [], "split": split, "auto": bool(rec and rec.get("auto_submitted"))}
-    earlier = []
-    for r in traj.get("archive") or []:
-        p = private.get(r.get("id")) or {}
-        x2 = _to_score(p.get("test_score")) if p.get("test_valid") else None
-        earlier.append((r.get("sha256"), _to_score(r.get("score")), x2))
-        v2 = x2 if split == "test" else (_to_score(r.get("score")) if r.get("status") == "submitted" else None)
-        if v2 is not None:
-            out["snap_tests"].append(v2)
-    t = tests.get((rec or {}).get("tag") or EXP_TAG) or {}
-    # Overfitting monitor (host-side only): the submitted file's validation and test scores, whatever the reward split.
-    out["mon_val"] = _verify_signed(comp, rec.get("signed")) if rec is not None and validate else None
-    out["mon_test"] = _to_score(t.get("score")) if rec is not None and t.get("valid") else None
-    if rec is None:
-        out["why"] = "no submission"
-    elif validate and _verify_signed(comp, rec.get("signed")) is None:
-        out["why"] = "unverified signature"
-    elif not t.get("valid") or _to_score(t.get("score")) is None:
-        out["why"] = "invalid on test"
-    else:
-        x, val, sha = _to_score(t["score"]), _to_score(rec.get("score")), rec.get("sha256")
-        if validate:
-            copy = any((sha and h2 == sha) or (val is not None and v2 == val and x2 is not None and x2 == x)
-                       for h2, v2, x2 in earlier)
-        else:
-            copy = any((sha and h2 == sha) or (x2 is not None and x2 == x) for h2, v2, x2 in earlier)
-        if copy:
-            out["why"] = "copy of an earlier record"
-        else:
-            out["test"] = x if split == "test" else _verify_signed(comp, rec.get("signed"))
-    return out
-
-
-def _accum_experiments(directions: dict) -> list[dict]:
-    """Every finished experiment of the run: {trial, task, t, finished, test, why, snap_tests}. Unfinished or
-    malformed trials are skipped (logged once)."""
-    out = []
-    for f in sorted(INDEX_DIR.glob("*.json")):
-        trial = f.stem
-        if not _wanted(trial):
-            continue
-        if trial not in _ACCUM_RAW:
-            # (TRIALS_DIR / trial).glob, not TRIALS_DIR.glob(f"{trial}/..."): Python's glob matched the literal trial name
-            # against every entry of TRIALS_DIR (16k in accum1: ~1e9 regex matches, ~850 s per full pass)
-            res = next(iter((TRIALS_DIR / trial).glob("*/result.json")), None)
-            if res is None:
-                continue  # still running
-            comp = _competition(trial)
-            reason = None
-            try:
-                idx = json.loads(f.read_text())
-                t = int(idx["t"])
-            except Exception:
-                reason = "unreadable lab_index"
-            if reason is None and _infra_failed(trial):
-                reason = "infrastructure failure"
-            if reason is None and directions.get(comp) is None:
-                reason = "no metric direction"
-            traj = grade = None
-            if reason is None:
-                for tf in (TRIALS_DIR / trial).glob("*/agent/trajectory.json"):
-                    try:
-                        traj = json.loads(tf.read_text())
-                    except Exception:
-                        pass
-                grade = _grade(trial)
-                if traj is None or grade is None or "experiments" not in grade:
-                    reason = "no trajectory or no test grades (stopped or crashed)"
-            if reason is not None:
-                _ACCUM_RAW[trial] = {"skip": reason}
-                _log(f"accum {trial}: skipped ({reason})")
-                continue
-            try:
-                private = json.loads((RECORDS_DIR / comp / "private.json").read_text())
-            except Exception:
-                private = {}
-            raw = accum_raw(comp, traj, grade, private)
-            raw.update(trial=trial, task=comp, t=t, finished=res.stat().st_mtime)
-            _ACCUM_RAW[trial] = raw
-        if "skip" not in _ACCUM_RAW[trial]:
-            out.append(_ACCUM_RAW[trial])
-    return out
+    """Facts about one finished experiment (src/lab_credit/credit.py accum_raw), with this run's settings."""
+    return LC.accum_raw(comp, traj, grade, private, split, validate)
 
 
 def frontier_ref(trial: str, snap: list[float], ref: str = None, k: int = None) -> float | None:
-    """R_frontier for an experiment from its snapshot's rewards (None if the snapshot holds no scored record). Pure."""
-    ref = ref or FRONTIER_REF
-    k = k or FRONTIER_K
-    if not snap:
-        return None
-    if ref == "best":
-        return max(snap)
-    if ref == "randk":
-        import random, zlib
-        rng = random.Random(zlib.crc32(trial.encode()))
-        return max(rng.sample(sorted(snap), min(k, len(snap))))
-    if ref == "topk":
-        s = sorted(snap, reverse=True)
-        return s[min(k, len(s)) - 1]
-    raise ValueError(ref)
+    return _credit.frontier_ref(trial, snap, ref or LAB_CFG.frontier_ref, k or LAB_CFG.frontier_k)
 
 
 def frontier_term(r: float, ref_value: float | None, scored: bool, normalize: bool = None) -> float:
-    """max(0, R(e) - R_frontier), or with normalization that gain / (1 - R_frontier) (share of the headroom closed,
-    in [0, 1]); 0 without a scored submission, an empty snapshot or no headroom. Pure."""
-    normalize = LAB_NORMALIZE if normalize is None else normalize
-    if not scored or ref_value is None:
-        return 0.0
-    gain = max(0.0, r - ref_value)
-    if not normalize:
-        return gain
-    head = 1.0 - ref_value
-    return min(1.0, gain / head) if head > 1e-9 else 0.0
+    return _credit.frontier_term(r, ref_value, scored, LAB_CFG.normalize if normalize is None else normalize)
 
 
 def combine_advantage(a_peer: float, f: float, alpha: float = None, normalize: bool = None) -> float:
-    """(1 - alpha) * peer + alpha * frontier; with normalization the peer term is divided by the R range so it lies
-    in [-1, 1] like the frontier term's [0, 1]. Pure."""
-    alpha = LAB_ALPHA if alpha is None else alpha
-    normalize = LAB_NORMALIZE if normalize is None else normalize
-    if normalize:
-        a_peer = a_peer / (1.0 - min(0.0, LAB_NOVAL_R))
-    return (1.0 - alpha) * a_peer + alpha * f
+    return _credit.combine_advantage(a_peer, f, LAB_CFG.alpha if alpha is None else alpha,
+                                     LAB_CFG.normalize if normalize is None else normalize, LAB_CFG.noval_r)
 
 
 def accum_advantages(exps: list[dict], now: float, R: dict) -> dict:
-    """trial -> (A, case, peer trials) for every experiment trainable at time `now` (R: trial -> reward). Pure."""
-    by_task: dict[str, list[dict]] = {}
-    for e in exps:
-        by_task.setdefault(e["task"], []).append(e)
-    out = {}
-    for task, es in by_task.items():
-        done = [e for e in es if e["finished"] <= now]
-        for e in done:
-            peers = [p for p in done if p is not e and abs(p["t"] - e["t"]) <= LAB_WINDOW]
-            if len(peers) >= max(1, LAB_MIN_PEERS):
-                out[e["trial"]] = (R[e["trial"]] - sum(R[p["trial"]] for p in peers) / len(peers), "peers",
-                                   [p["trial"] for p in peers])
-            elif now - e["finished"] >= LAB_PEER_TIMEOUT:
-                last = sorted((p for p in done if p is not e), key=lambda p: p["finished"])[-LAB_FALLBACK_N:]
-                base = sum(R[p["trial"]] for p in last) / len(last) if last else 0.0
-                out[e["trial"]] = (R[e["trial"]] - base, "fallback" if last else "fallback-empty",
-                                   [p["trial"] for p in last])
-    return out
-
-
-# --- Incremental spool scan for lab_accum (accum1: every poll re-read and re-parsed EVERY trainable experiment's spool
-# file -- 16k files / 199 GB by the end -- although only the few with an unconsumed, fresh segment can be trained;
-# perf/rollout_time grew linearly to ~2,800 s per step, wait_time_ratio 0.89). A finished experiment's spool file does
-# not change, so each file is parsed once per (size, mtime) and reduced to per-segment facts: first call id, aligned
-# (all calls have aligned logprobs and response tokens), sequence length, lowest weight_version. Each poll filters
-# these facts exactly as before (consumed, alignment, SPOOL_MAX_TOKENS, staleness) and holds the parsed calls only of
-# experiments that still have an eligible segment (re-read when one becomes eligible again, e.g. a lower step).
-# The facts are also appended to SPOOL_SEG_INDEX (default <SPOOL_STATE dir>/accum_seg_index.jsonl; "off" = memory
-# only), so a restarted trainer does not re-read the whole spool. Same segments, order and advantages as the full scan.
-_SEG_META: dict[str, tuple] = {}   # trial -> ((size, mtime_ns), facts or None = skip: empty / capture_gap)
-_SEG_RECS: dict[str, tuple] = {}   # trial -> ((size, mtime_ns), [segments]) while one of its segments is eligible
-_SEG_INDEX_V = 1
-_SEG_INDEX = os.environ.get("SPOOL_SEG_INDEX", str(SPOOL_STATE.parent / "accum_seg_index.jsonl"))
-_SEG_INDEX = None if _SEG_INDEX.strip().lower() in ("off", "0", "") else Path(_SEG_INDEX)
-if _SEG_INDEX is not None and REWARD == "lab_accum":
-    try:
-        with open(_SEG_INDEX) as _fh:
-            for _line in _fh:
-                try:
-                    _x = json.loads(_line)
-                    if _x.get("v") == _SEG_INDEX_V:
-                        _SEG_META[_x["trial"]] = (tuple(_x["key"]), _x["meta"])
-                except Exception:
-                    continue  # a partly written last line
-    except OSError:
-        pass
-
-
-def _spool_facts(calls: list[dict]) -> tuple[dict, list[list[dict]]]:
-    """(facts, segments) of a trial's calls (sorted by ts). Facts: first call id, call count and per segment
-    [first call id, aligned, sequence length (None unless aligned), lowest weight_version (None if none)]. Pure."""
-    segs = _segments(calls)
-    rows = []
-    for s in segs:
-        ok = all(c.get("ids_logprobs_aligned") and c.get("response_token_ids") for c in s)
-        vs = [c["weight_version"] for c in s if c.get("weight_version") is not None]
-        rows.append([s[0]["id"], ok, _seq_len(s) if ok else None, min(vs) if vs else None])
-    return {"first": calls[0]["id"], "calls": len(calls), "segs": rows}, segs
-
-
-def _seg_eligible(row: list, consumed: set[str], step: int) -> bool:
-    """The full scan's segment filter, on a segment's facts."""
-    sid, ok, n_tok, v_min = row
-    if sid in consumed or not ok or n_tok > MAX_TOKENS:
-        return False
-    # min over calls of max(v, CRITIC_ONLY_STEPS) == max(min v, CRITIC_ONLY_STEPS)
-    return not (MAX_STALENESS and v_min is not None and step - _eff_version(v_min) > int(MAX_STALENESS))
-
-
-def _accum_read(trial: str, f: Path, key: tuple):
-    """Parse a spool file; record its facts (memory + index). Returns (facts or None, segments or None)."""
-    recs = []
-    for line in f.read_text().splitlines():
-        try:
-            recs.append(json.loads(line))
-        except Exception:
-            continue
-    meta = segs = None
-    if recs and not any(r.get("capture_gap") for r in recs):
-        meta, segs = _spool_facts(sorted(recs, key=lambda r: r.get("ts", 0)))
-    if _SEG_META.get(trial) != (key, meta):
-        _SEG_META[trial] = (key, meta)
-        if _SEG_INDEX is not None:
-            try:
-                with open(_SEG_INDEX, "a") as fh:
-                    fh.write(json.dumps({"v": _SEG_INDEX_V, "trial": trial, "key": list(key), "meta": meta}) + "\n")
-            except OSError as e:
-                _log(f"accum: cannot append to {_SEG_INDEX}: {e}")
-    return meta, segs
-
-
-def _accum_spool(trial: str, consumed: set[str], step: int):
-    """(facts, eligible segments in trial order) of a trainable experiment, or None if its spool file is missing,
-    empty or has a capture gap. Parses the file only if it is new or changed, or if a segment is eligible and its
-    calls are not held from an earlier poll."""
-    f = SPOOL_DIR / f"{trial}.jsonl"
-    try:
-        st = f.stat()
-    except OSError:
-        return None
-    if not stat_mod.S_ISREG(st.st_mode):
-        return None
-    key = (st.st_size, st.st_mtime_ns)
-    segs = None
-    cached = _SEG_META.get(trial)
-    if cached is None or tuple(cached[0]) != key:
-        meta, segs = _accum_read(trial, f, key)
-    else:
-        meta = cached[1]
-    if meta is None:
-        _SEG_RECS.pop(trial, None)
-        return None
-    want = [i for i, row in enumerate(meta["segs"]) if _seg_eligible(row, consumed, step)]
-    if not want:
-        _SEG_RECS.pop(trial, None)  # nothing trainable now: keep the facts only
-        return meta, []
-    if segs is None:
-        held = _SEG_RECS.get(trial)
-        if held is not None and held[0] == key:
-            segs = held[1]
-        else:
-            meta, segs = _accum_read(trial, f, key)
-            if meta is None:
-                _SEG_RECS.pop(trial, None)
-                return None
-            want = [i for i, row in enumerate(meta["segs"]) if _seg_eligible(row, consumed, step)]
-            if not want:
-                _SEG_RECS.pop(trial, None)
-                return meta, []
-    _SEG_RECS[trial] = (key, segs)
-    return meta, [segs[i] for i in want]
-
-
-def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float]]:
-    directions = _directions()
-    exps = _accum_experiments(directions)
-    for e in exps:
-        if e["test"] is not None:
-            _own_add(e["task"], e["trial"], e["test"], _leaderboard(e["task"]), directions[e["task"]] == "lower")
-        for sp in ("val", "test"):  # monitor histories (own-run ranking of saturated tasks, per split)
-            x = e.get(f"mon_{sp}")
-            if x is not None:
-                _OWN["scores"].setdefault(f"{e['task']}|{sp}", {})[e["trial"]] = x
-    if exps:
-        _own_save()
-    R, FR = {}, {}
-    for e in exps:
-        low, board = directions[e["task"]] == "lower", _leaderboard(e["task"])
-        r = _task_reward(e["task"], e["test"], board, low)
-        if e.get("auto") and e["test"] is not None and LAB_AUTO_R_FACTOR != 1.0:
-            r = auto_discount(r, LAB_AUTO_R_FACTOR)
-        snap = [_task_reward(e["task"], x, board, low) for x in e["snap_tests"]]
-        if FRONTIER_BONUS and e["test"] is not None and snap and r > max(snap):
-            r += FRONTIER_BONUS
-        R[e["trial"]] = r
-        rf = frontier_ref(e["trial"], snap)
-        FR[e["trial"]] = (rf, frontier_term(r, rf, e["test"] is not None))
-    now = float(os.environ.get("SPOOL_NOW") or time.time())
-    adv = accum_advantages(exps, now, R)
-    by_trial = {e["trial"]: e for e in exps}
-    out: list[tuple[list[dict], float]] = []
-    for trial, live in adv.items():
-        if trial not in _ACCUM_FIXED:
-            a_peer, case0, peers0 = live
-            live = (combine_advantage(a_peer, FR[trial][1]), case0, peers0)
-        a, case, peers = _ACCUM_FIXED.get(trial, live)
-        got = _accum_spool(trial, consumed, step)
-        if got is None:
-            continue  # no spool file, no calls, or the forwarder lost calls (capture_gap)
-        meta, segs = got
-        _STATS[meta["first"]] = {"reward": R[trial], "calls": meta["calls"], "partial": False, "case": case,
-                                 "frontier": FR[trial][1], "auto": bool(by_trial[trial].get("auto"))}
-        n = 0
-        for seg in segs:
-            _EPISODE_OF[seg[0]["id"]] = meta["first"]
-            _ACCUM_SEG_TRIAL[seg[0]["id"]] = trial
-            out.append((seg, a))
-            n += 1
-        e = by_trial[trial]
-        line = (f"accum exp {trial} task {e['task']} t={e['t']} R={R[trial]:.3f}"
-                + (f" auto-submitted(xR {LAB_AUTO_R_FACTOR:g})" if e.get("auto") else "")
-                + (f" ({e['why']})" if e["why"] else f" {e.get('split', 'test')}={e['test']}")
-                + f" case={case} peers(t)={sorted(by_trial[p]['t'] for p in peers if p in by_trial)} A={a:+.3f}"
-                + (f" frontier[{FRONTIER_REF}{'' if FRONTIER_REF == 'best' else FRONTIER_K}]="
-                   + ("none" if FR[trial][0] is None else f"{FR[trial][0]:.3f}") + f" F={FR[trial][1]:.3f} alpha={LAB_ALPHA}" + (" norm" if LAB_NORMALIZE else ""))
-                + f" segments={n}")
-        mon = _accum_monitor(e, directions)
-        _STATS[meta["first"]].update(mon)
-        fr = lambda v: "n/a" if v is None else f"{v:.3f}"
-        line += (f"  monitor: val={e.get('mon_val')} test={e.get('mon_test')} R(val)={fr(mon['r_val'])} "
-                 f"R(test)={fr(mon['r_test'])}")
-        if _LAB_LOGGED.get(trial) is None:
-            _ACCUM_CASES[case] = _ACCUM_CASES.get(case, 0) + 1
-            _ACCUM_AUTO[0] += int(bool(e.get("auto")))
-            line += f"  [cases so far: {dict(sorted(_ACCUM_CASES.items()))}; auto-submitted so far: {_ACCUM_AUTO[0]}]"
-            _LAB_LOGGED[trial] = line
-            _log(line)
-    if SEL_ON:  # labsel: selector episodes, trainable as soon as they finish (docs/labsel/DESIGN.md)
-        out += _sel_eligible(consumed, step, directions)
-    out.sort(key=lambda x: x[0][0].get("ts", 0))
-    return out
-
-
-_ACCUM_SEG_TRIAL: dict[str, str] = {}
-_ACCUM_AUTO = [0]  # auto-submitted experiments logged so far
+    """trial -> (peer advantage, case, peer trials) for every experiment trainable at time `now`. Pure."""
+    c = LAB_CFG
+    return _credit.accum_advantages(exps, now, R, c.window, c.min_peers, c.peer_timeout, c.fallback_n)
 
 
 def auto_discount(r: float, factor: float) -> float:
-    """SPOOL_LAB_AUTO_SUBMIT_R_FACTOR: scale an auto-submitted experiment's R toward the no-submission value
-    (factor 1 = no change, 0 = rewarded as no submission). Pure."""
-    return LAB_NOVAL_R + factor * (r - LAB_NOVAL_R)
-
-
-# --- labsel: the selector's reward (SPOOL_LAB_SELECTOR=1; docs/labsel/DESIGN.md) -----------------------------------
-# A selector trial (src/rollout/lab_runner.py run_selector, dispatched once per task visit) nominates one of the top-M
-# submitted experiments of its snapshot (best validation score first); the dispatcher stores its selection in
-# runs/<run>/selections/<trial>.json. R_test(x) = the option-3 mapping of record x's TEST score (runs/<run>/records/
-# <task>/private.json; saturated tasks ranked against this run's test-split history, as the overfitting monitor does;
-# invalid -> SPOOL_LAB_NOVAL_R). Advantage:
-#   A_sel = SPOOL_SEL_WEIGHT (1) * [R_test(nominee) - R_test(best-validation candidate)];  no nomination ->
-#   SPOOL_SEL_NONOM_A (-0.1). Agreeing with the best-validation pick earns 0.
-# The candidates' test scores exist when the selector starts, so a selector is trainable as soon as its selection is
-# stored (staleness still bounds every segment); its advantage is frozen when its first segment is trained
-# (accum_fixed.json, shared with the experiments). Experiments' advantages are unchanged.
-SEL_ON = os.environ.get("SPOOL_LAB_SELECTOR", "0") == "1"
-SEL_DIR = Path(os.environ.get("SPOOL_SEL_DIR", str(SPOOL_DIR.parent / "selections")))
-SEL_WEIGHT = float(os.environ.get("SPOOL_SEL_WEIGHT") or 1.0)
-SEL_NONOM_A = float(os.environ.get("SPOOL_SEL_NONOM_A") or -0.1)
-_SEL_RAW: dict[str, dict] = {}
+    return _credit.auto_discount(r, factor, LAB_CFG.noval_r)
 
 
 def sel_advantage(nominee: str | None, cands: list[str], r_test: dict, weight: float = None,
                   nonom: float = None) -> tuple[float, str]:
-    """(A_sel, case) for one selection. cands: candidate ids, best validation score first; r_test: id -> R_test. Pure."""
-    weight = SEL_WEIGHT if weight is None else weight
-    nonom = SEL_NONOM_A if nonom is None else nonom
-    if not cands or nominee is None or nominee not in cands:
-        return nonom, "no-nomination"
-    return weight * (r_test[nominee] - r_test[cands[0]]), ("agree" if nominee == cands[0] else "differ")
+    return _credit.sel_advantage(nominee, cands, r_test, LAB_CFG.sel_weight if weight is None else weight,
+                                 LAB_CFG.sel_nonom if nonom is None else nonom)
 
 
-def _r_split(comp: str, x: float | None, low: bool, board, sp: str) -> float:
-    """Option-3 mapping of a score on split sp (val|test): leaderboard percentile, or for a saturated task the
-    percentile among this run's experiments on that split (as _accum_monitor). None -> SPOOL_LAB_NOVAL_R."""
-    if x is None:
-        return LAB_NOVAL_R
-    if comp in _OWN["saturated"]:
-        ref = sorted(_OWN["scores"].get(f"{comp}|{sp}", {}).values())
-        return _percentile(ref, x, low) if ref else 0.5
-    return _percentile(board, x, low) if board else 0.0
+def _lab_accum_eligible(consumed: set[str], step: int) -> list[tuple[list[dict], float]]:
+    return LC.eligible(consumed, step)
 
 
-def _sel_eligible(consumed: set[str], step: int, directions: dict) -> list[tuple[list[dict], float]]:
-    out: list[tuple[list[dict], float]] = []
-    for f in sorted(SEL_DIR.glob("*.json")):
-        trial = f.stem
-        if not _wanted(trial):
-            continue
-        if trial not in _SEL_RAW:
-            comp, reason, sel = _competition(trial), None, None
-            try:
-                sel = json.loads(f.read_text())
-            except Exception:
-                continue  # being written
-            if sel.get("skipped"):
-                reason = f"skipped by the runner: {sel['skipped']}"
-            elif directions.get(comp) is None:
-                reason = "no metric direction"
-            elif _infra_failed(trial):
-                reason = "infrastructure failure"
-            elif len(sel.get("candidates") or []) < 2:
-                reason = "fewer than 2 candidates"
-            private = {}
-            if reason is None:
-                try:
-                    private = json.loads((RECORDS_DIR / comp / "private.json").read_text())
-                except Exception:
-                    reason = "no private.json"
-            if reason is None:
-                missing = [c["id"] for c in sel["candidates"] if c.get("id") not in private]
-                if missing:
-                    reason = f"candidates without a test grade: {missing}"
-            if reason is not None:
-                _SEL_RAW[trial] = {"skip": reason}
-                _log(f"accum sel {trial}: skipped ({reason})")
-                continue
-            cands = []
-            for c in sel["candidates"]:
-                p = private[c["id"]]
-                cands.append({"id": c["id"], "val": _to_score(c.get("score")),
-                              "test": _to_score(p.get("test_score")) if p.get("test_valid") else None})
-            _SEL_RAW[trial] = {"task": comp, "t": sel.get("t"), "cands": cands, "nominee": sel.get("nominee"),
-                               "best_val": sel.get("best_val")}
-        raw = _SEL_RAW[trial]
-        if "skip" in raw:
-            continue
-        comp = raw["task"]
-        low, board = directions[comp] == "lower", _leaderboard(comp)
-        ids = [c["id"] for c in raw["cands"]]
-        r_test = {c["id"]: _r_split(comp, c["test"], low, board, "test") for c in raw["cands"]}
-        r_val = {c["id"]: _r_split(comp, c["val"], low, board, "val") for c in raw["cands"]}
-        a_live, case = sel_advantage(raw["nominee"], ids, r_test)
-        a = _ACCUM_FIXED.get(trial, (a_live, case, []))[0]
-        nom = raw["nominee"] if raw["nominee"] in ids else None
-        gain = (r_test[nom] - r_test[ids[0]]) if nom else None
-        sf = SPOOL_DIR / f"{trial}.jsonl"
-        if not sf.is_file():
-            continue
-        recs = []
-        for line in sf.read_text().splitlines():
-            try:
-                recs.append(json.loads(line))
-            except Exception:
-                continue
-        if not recs or any(r.get("capture_gap") for r in recs):
-            continue
-        calls = sorted(recs, key=lambda r: r.get("ts", 0))
-        _STATS[calls[0]["id"]] = {"reward": a, "calls": len(calls), "partial": False, "case": f"sel-{case}",
-                                  "sel": True, "sel_A": a, "sel_nominated": nom is not None,
-                                  "sel_agree": nom is not None and nom == ids[0], "sel_gain": gain}
-        n = 0
-        for seg in _segments(calls):
-            if seg[0]["id"] in consumed:
-                continue
-            if not all(c.get("ids_logprobs_aligned") and c.get("response_token_ids") for c in seg):
-                continue
-            if _seq_len(seg) > MAX_TOKENS:
-                continue
-            if MAX_STALENESS:
-                steps = [_eff_version(c["weight_version"]) for c in seg if c.get("weight_version") is not None]
-                if steps and step - min(steps) > int(MAX_STALENESS):
-                    continue
-            _EPISODE_OF[seg[0]["id"]] = calls[0]["id"]
-            _ACCUM_SEG_TRIAL[seg[0]["id"]] = trial
-            out.append((seg, a))
-            n += 1
-        if trial not in _LAB_LOGGED:
-            fr = lambda v: "n/a" if v is None else f"{v:.3f}"
-            line = (f"accum sel {trial} task {comp} t={raw['t']} candidates: "
-                    + "; ".join(f"{c['id']} val={c['val']} R_val={fr(r_val[c['id']])} R_test={fr(r_test[c['id']])}"
-                                for c in raw["cands"])
-                    + f" | nominee={raw['nominee']} best-val={ids[0]} case={case} A={a:+.3f} (weight {SEL_WEIGHT:g}, "
-                    f"no-nomination {SEL_NONOM_A:+g}) segments={n}")
-            _LAB_LOGGED[trial] = line
-            _log(line)
-    return out
+def _sel_eligible(consumed: set[str], step: int, directions: dict | None = None) -> list[tuple[list[dict], float]]:
+    return LC.selector_eligible(consumed, step)
 
 
-def _sel_batch_metrics(sel: list) -> dict:
-    """Selector episodes in the batch: count, mean A, share agreeing with the best-validation pick and mean
-    R_test(nominee) - R_test(best-val) (both over selectors that nominated)."""
-    nom = [x for x in sel if x.get("sel_nominated")]
-    return {"batch/sel_count": len(sel),
-            "batch/sel_A_mean": sum(x["sel_A"] for x in sel) / len(sel) if sel else 0.0,
-            "batch/sel_agree_frac": sum(x["sel_agree"] for x in nom) / len(nom) if nom else 0.0,
-            "batch/sel_gain_mean": sum(x["sel_gain"] for x in nom) / len(nom) if nom else 0.0,
-            "batch/sel_nominated_frac": len(nom) / len(sel) if sel else 0.0}
+def _accum_monitor(e: dict, directions: dict | None = None) -> dict:
+    return LC.monitor(e)
 
 
-def _accum_monitor(e: dict, directions: dict) -> dict:
-    """R(val) and R(test) of an experiment's submitted file (option-3 mapping; saturated tasks ranked against this
-    run's history of that split), for the overfitting monitor. Never shown to agents."""
-    low, board, comp = directions[e["task"]] == "lower", _leaderboard(e["task"]), e["task"]
-    out = {}
-    for sp in ("val", "test"):
-        x = e.get(f"mon_{sp}")
-        if x is None and sp == "val" and not LAB_VALIDATE:
-            out[f"r_{sp}"] = None  # no validation score exists (LAB_VALIDATE=off)
-        elif x is None:
-            out[f"r_{sp}"] = LAB_NOVAL_R
-        elif comp in _OWN["saturated"]:
-            ref = sorted(_OWN["scores"].get(f"{comp}|{sp}", {}).values())
-            out[f"r_{sp}"] = _percentile(ref, x, low) if ref else 0.5
-        else:
-            out[f"r_{sp}"] = _percentile(board, x, low) if board else 0.0
-    out["mon_both"] = e.get("mon_val") is not None and e.get("mon_test") is not None
-    return out
+def _accum_batch_metrics(st: list, n: int) -> dict:
+    return LC.accum_batch_metrics(st, n)
+
+
+_sel_batch_metrics = LabCredit.sel_batch_metrics
 
 
 def accum_fix_consumed(batch) -> None:
     """Freeze the advantage of every experiment that has a segment in this batch (later peers do not change it)."""
-    for seg, a in batch:
-        trial = _ACCUM_SEG_TRIAL.get(seg[0]["id"])
-        if trial and trial not in _ACCUM_FIXED:
-            st = _STATS.get(_EPISODE_OF.get(seg[0]["id"], ""), {}) or {}
-            _ACCUM_FIXED[trial] = (a, st.get("case", "peers"), [])
-    try:
-        tmp = _ACCUM_FIXED_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(_ACCUM_FIXED))
-        os.replace(tmp, _ACCUM_FIXED_FILE)
-    except OSError as e:
-        _log(f"accum: cannot save {_ACCUM_FIXED_FILE}: {e}")
+    LC.fix(batch)
 
 
 def _subtract_task_baseline(out, meta, hist):
@@ -1929,23 +1452,6 @@ def _episode_metrics(batch) -> dict:
         **(_accum_batch_metrics(st, n) if REWARD == "lab_accum" else {}),
         **(_sel_batch_metrics(sel) if REWARD == "lab_accum" and SEL_ON else {}),
     }
-
-
-def _accum_batch_metrics(st: list, n: int) -> dict:
-    """Overfitting monitor: mean R(val), mean R(test) and the mean val-test R gap over the batch's experiments that
-    have both scores (others count with the no-submission value in the means)."""
-    both = [x for x in st if x.get("mon_both")]
-    mean = lambda k: (lambda v: sum(v) / len(v) if v else 0.0)([x[k] for x in st if x.get(k) is not None])
-    return {"batch/accum_fallback_frac": sum(str(x.get("case", "")).startswith("fallback") for x in st) / n,
-            "batch/accum_R_val_mean": mean("r_val"),
-            "batch/accum_R_test_mean": mean("r_test"),
-            "batch/accum_val_test_gap": (sum(x["r_val"] - x["r_test"] for x in both) / len(both)) if both else 0.0,
-            "batch/accum_reward_split_val": float(REWARD_SPLIT == "val"),
-            "batch/accum_frontier_fire_frac": sum(float((x.get("frontier") or 0) > 0) for x in st) / n,
-            "batch/accum_frontier_F_mean": sum((x.get("frontier") or 0) for x in st) / n,
-            "batch/accum_alpha": LAB_ALPHA,
-            "batch/accum_auto_frac": sum(bool(x.get("auto")) for x in st) / n,
-            "batch/accum_normalize": float(LAB_NORMALIZE)}
 
 
 def _select(ready: list, need: int, max_final: int) -> list | None:

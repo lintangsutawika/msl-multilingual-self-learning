@@ -27,7 +27,7 @@ if [ "$LAB_MIXED" = 1 ]; then
   export HPCSB_FLEET_SPEC_GPU=${HPCSB_FLEET_SPEC_GPU:-$PWD/configs/sandboxhost/msl-fleet-labsel1-gpu.json}
   export LAB_GPU_TASKS=${LAB_GPU_TASKS:-/groups/gai51740/aci18914wh/msl/base/gpu_tasks_dojo.json}
   # GPU-pool variant of TASKS (scripts/port/make_gpu_tasks.py; prepared image: scripts/port/build_lite_image.sh TV=<it>)
-  export DISPATCH_TASKS_DIR_GPU=${DISPATCH_TASKS_DIR_GPU:-/groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-gpu/tasks}
+  export DISPATCH_TASKS_DIR_GPU=${DISPATCH_TASKS_DIR_GPU:-/groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward-gpu/tasks}
   export LAB_GPU_TASK_FRAC=${LAB_GPU_TASK_FRAC:-0.4} LAB_GPU_CPUS=${LAB_GPU_CPUS:-5} LAB_GPU_MEMORY_MB=${LAB_GPU_MEMORY_MB:-56320} LAB_GPU_THREADS=${LAB_GPU_THREADS:-5}
   export LAB_INFLIGHT_GPU=${LAB_INFLIGHT_GPU:-64} LAB_INFLIGHT_CPU=${LAB_INFLIGHT_CPU:-96}
 else
@@ -35,8 +35,12 @@ else
 fi
 export NAME=${NAME:-labsel1} POOL_SPEC=${POOL_SPEC:-$PWD/configs/pool/msl-pool-labsel1.json}
 # Task copies whose verifier also grades the experiment's submission on the test split (scripts/port/make_accum_tasks.py).
-export TASKS=${TASKS:-/groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum/tasks}
+# The verifier also writes each experiment's REWARD per split (task-owned rewards; the trainer skips grades without them).
+export TASKS=${TASKS:-/groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward/tasks}
 export SATURATED=${SATURATED:-/groups/gai51740/aci18914wh/msl/base/saturated_tasks_dojo_accum.json}
+# Saturated tasks (agents beat the leaderboard's #1: the percentile reward pins at 1, no advantage) are not trained on:
+# the dispatcher never schedules them (src/rollout/dispatch.py saturated_tasks).
+export DISPATCH_EXCLUDE_SATURATED=${DISPATCH_EXCLUDE_SATURATED:-1}
 export LAB_INFLIGHT=${LAB_INFLIGHT:-160} LAB_PER_TASK=${LAB_PER_TASK:-4} LAB_TASK_QUOTA=${LAB_TASK_QUOTA:-8}
 export ROUNDS_IN_FLIGHT=$LAB_INFLIGHT DISPATCH_LAUNCH_BATCH=${DISPATCH_LAUNCH_BATCH:-16}
 export LAB_CPUS=${LAB_CPUS:-2} LAB_MEMORY_MB=${LAB_MEMORY_MB:-16384}

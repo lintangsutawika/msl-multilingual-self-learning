@@ -5,7 +5,7 @@ import importlib, json, sys
 
 import pytest
 
-from tests.accum.test_spool_accum import COMP, COMP2, KEY, BOARD, make_exp, _calls, q  # noqa: F401
+from tests.accum.test_spool_accum import COMP, COMP2, KEY, BOARD, make_exp, _calls, q, vpriv  # noqa: F401
 
 
 def make_sr(tmp_path, monkeypatch):
@@ -61,8 +61,7 @@ def write_sel(root, trial, cands, nominee, private, skipped=None):
             fh.write(json.dumps(c) + "\n")
 
 
-PRIV = {"ea": {"test_score": 0.45, "test_valid": True}, "eb": {"test_score": 0.75, "test_valid": True},
-        "ec": {"test_score": None, "test_valid": False}}
+PRIV = {"ea": vpriv(0.45, 0.9), "eb": vpriv(0.75, 0.8), "ec": vpriv(None, 0.7)}  # with the verifier's rewards
 CANDS = [("ea", 0.9), ("eb", 0.8), ("ec", 0.7)]
 
 
