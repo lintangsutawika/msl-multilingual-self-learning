@@ -43,6 +43,7 @@ def platoon_config(run_dir: Path, url: str) -> dict:
             "batch_size": batch,
             "max_training_steps": steps,
             "num_minibatches": 1,
+            "num_microbatches": 1,                 # the one microbatch is the step's batch (PLATOON_EXPERIMENT_NORM)
             "context_window_length": max_tok,
             "max_staleness": int(env("SPOOL_MAX_STALENESS", "6")),
             "stale_filter": "datum",
@@ -55,7 +56,8 @@ def platoon_config(run_dir: Path, url: str) -> dict:
             "loss_fn_config": {"clip_low_threshold": 0.8, "clip_high_threshold": 1.28},
             "optimizer": {"learning_rate": float(env("LR", "2e-6")), "beta1": 0.9, "beta2": 0.98, "eps": 1e-8,
                           "weight_decay": 0.1, "grad_clip_norm": 1.0},
-            "workflow_config": {"group_size": 1},
+            # MILES trains zero-advantage segments too (their KL term, and they count in G)
+            "workflow_config": {"group_size": 1, "filter_zero_advantage_datums": False},
         },
         "checkpoint": {"every": int(env("SAVE_INTERVAL_PLATOON", "1000000")),
                        "recovery_every": int(env("RECOVERY_INTERVAL", "1000000"))},
@@ -88,10 +90,7 @@ def main(argv=None) -> int:
         if os.environ.get(k) in (None, ""):
             raise SystemExit(f"{k} must be set for the platoon frontend")
     if os.environ["SPOOL_LOSS_NORM"] == "experiment":
-        os.environ.setdefault("SPOOL_NORM_BATCH", env("GLOBAL_BATCH_SIZE", "128"))
-        if os.environ["SPOOL_NORM_BATCH"] != env("GLOBAL_BATCH_SIZE", "128"):
-            raise SystemExit("SPOOL_NORM_BATCH must equal GLOBAL_BATCH_SIZE (platoon's batch_size)")
-        os.environ["PLATOON_PRENORMALIZED_DATUMS"] = "1"
+        os.environ["PLATOON_EXPERIMENT_NORM"] = "1"   # platoon weights the trained batch per experiment
     cfg = platoon_config(run_dir, g["url"])
     path = run_dir / "platoon-train.json"
     path.write_text(json.dumps(cfg, indent=1) + "\n")

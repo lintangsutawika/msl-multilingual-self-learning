@@ -6,6 +6,7 @@ miles-tinker backend's Tinker API, for the same steps as the MILES run (scripts/
   logprobs of the current weights), forward_backward(ppo 0.8/1.28; the backend adds 0.01 * low_var_kl), optim_step
   (Adam 0.9/0.98, eps 1e-8, wd 0.1, clip 1.0, lr = LR) -> grad_norm.
 
+The weights are platoon's own (msl_experiment_norm of the patched platoon, over the step's batch).
 Also probes the engines' weight-version labels around save_weights_for_sampler (the version map). Writes OUT
 (json: metrics, datum digests) and OUT.npz (per datum: the trained tokens' logprobs, the rollout logprobs).
 Run with the platoon venv's python, MSL repo on PYTHONPATH, after the backend is ready (backend.pbs FRONTEND_CMD).
@@ -27,6 +28,7 @@ ap.add_argument("--lr", type=float, default=2e-6)
 a = ap.parse_args()
 
 from src.platoon_spool.workflow import SpoolWorkflow  # noqa: E402
+from platoon.train.step.step import msl_experiment_norm  # noqa: E402  (platoon-loss-weights.patch)
 
 g = json.loads((Path(a.run_dir) / "gateway.json").read_text())
 run = json.loads((Path(a.run_dir) / "run.json").read_text())
@@ -46,7 +48,7 @@ def engine_versions():
     return sorted(set(map(str, out.values())))
 
 
-SIDE = {"mask", "checkpoint_version", "traj_depth", "traj_start"}
+SIDE = {"mask", "checkpoint_version", "traj_depth", "traj_start", "norm_group"}
 
 
 def sendable(d):
@@ -81,9 +83,10 @@ try:
             m = d.loss_fn_inputs["mask"].to_torch().numpy() > 0
             arrays[f"s{step}_{c[0][0]['id']}_train"] = np.asarray(o["logprobs"].tolist(), dtype=np.float32)[m]
             arrays[f"s{step}_{c[0][0]['id']}_rollout"] = d.loss_fn_inputs["logprobs"].to_torch().numpy()[m]
-            arrays[f"s{step}_{c[0][0]['id']}_weights"] = d.loss_fn_inputs["weights"].to_torch().numpy()[m]
         t0 = time.time()
-        fb = tc.forward_backward([sendable(d) for d in datums], loss_fn="ppo",
+        sent = [sendable(d) for d in datums]
+        msl_experiment_norm(datums, sent)            # what the patched platoon does to the step's trained batch
+        fb = tc.forward_backward(sent, loss_fn="ppo",
                                  loss_fn_config={"clip_low_threshold": 0.8, "clip_high_threshold": 1.28}).result()
         rec["fb_s"] = round(time.time() - t0, 1)
         op = tc.optim_step(adam).result()
@@ -93,7 +96,7 @@ try:
         rec["kl"] = fm.get("kl:sum")
         rec["pg_loss"] = fm.get("loss:sum", 0.0) - float(os.environ.get("KL_COEF", "0.01")) * (fm.get("kl:sum") or 0.0)
         rec["grad_norm"] = rec["optim_metrics"].get("grad_norm")
-        rec["weights_sum"] = float(sum(d.loss_fn_inputs["weights"].to_torch().sum().item() for d in datums))
+        rec["weights_sum"] = float(sum(d.loss_fn_inputs["weights"].to_torch().sum().item() for d in sent))
         res["steps"].append(rec)
         print(json.dumps({k: v for k, v in rec.items() if k not in ("ids", "adv")}), flush=True)
         sv = tc.save_weights_for_sampler(name=f"parity-step{step}").result()
