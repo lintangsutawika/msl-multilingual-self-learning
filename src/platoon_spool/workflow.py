@@ -26,6 +26,19 @@ checkpoint_version = weight_version + 1, and platoon's staleness (policy version
 (step - weight_version). A segment without any recorded version is stamped with the current policy version (MSL
 never drops it as stale either).
 
+Loss normalization (SPOOL_LOSS_NORM):
+    platoon     (default) platoon scales each microbatch's advantages by 1 / its action tokens: a token mean per
+                microbatch. Not MSL's reduction.
+    experiment  MSL's: miles divides each segment's token sum by its EXPERIMENT's action tokens over the batch
+                (rollout_id = experiment, rollout_mask_sums) and the batch by the global batch size G, for the
+                policy-gradient term and the KL term alike. The datum then carries that normalization itself:
+                    weights    = mask / (G * N_e)      (N_e: experiment e's action tokens in this step's batch)
+                    advantages = A * weights
+                and platoon must send it as is (PLATOON_PRENORMALIZED_DATUMS=1, docs/port/platoon-loss-weights.patch:
+                no microbatch rescaling; the backend's KL term reads the same weights). G = SPOOL_NORM_BATCH
+                (default 128, MSL's GLOBAL_BATCH_SIZE), and a step's batch is the first G claims of its ready list,
+                which is MSL's batch when platoon trains exactly G datums per step (batch_size: G).
+
 Without platoon / tinker importable (e.g. on the login node), `segment_datum_dict` builds the same datum as plain
 lists (a faithful re-implementation of trajectory_to_data for one segment), used for parity off-node.
 """
@@ -39,6 +52,41 @@ from src.lab_credit import LabConfig, LabCredit
 from src.lab_credit.spool import load_consumed, min_version, save_consumed
 
 VERSION_OFFSET = 1
+LOSS_NORMS = ("platoon", "experiment")
+
+
+def action_tokens(seg: list[dict]) -> int:
+    """The segment's trained tokens: the model's own response tokens (MILES Sample loss_mask sum)."""
+    return sum(len(c["response_token_ids"]) for c in seg)
+
+
+def experiment_norms(batch: list[list[dict]], episode_of, divisor: int) -> dict[str, float]:
+    """segment first id -> 1 / (G * N_e): MILES' per-rollout token mean (rollout_mask_sums) over one batch, with
+    ``divisor`` G the global batch size."""
+    totals: dict[str, int] = {}
+    for seg in batch:
+        e = episode_of(seg)
+        totals[e] = totals.get(e, 0) + action_tokens(seg)
+    return {seg[0]["id"]: 1.0 / (divisor * max(totals[episode_of(seg)], 1)) for seg in batch}
+
+
+def normalize_datum_dict(d: dict, scale: float) -> dict:
+    """A dict-form datum with the per-experiment normalization: weights = mask * scale, advantages * scale."""
+    li = d["loss_fn_inputs"]
+    li["weights"] = [m * scale for m in li["mask"]]
+    li["advantages"] = [a * scale for a in li["advantages"]]
+    return d
+
+
+def normalize_datum(datum, scale: float):
+    """The same for a tinker.Datum."""
+    import tinker
+
+    li = datum.loss_fn_inputs
+    mask = li["mask"].to_torch().float()
+    li["weights"] = tinker.TensorData.from_torch(mask * scale)
+    li["advantages"] = tinker.TensorData.from_torch(li["advantages"].to_torch().float() * scale)
+    return datum
 
 
 def segment_version(seg: list[dict], cfg: LabConfig, current_version: int, offset: int = VERSION_OFFSET) -> int:
@@ -108,15 +156,25 @@ class SpoolQueue:
     (accum_fixed.json), as the MILES adapter does when it forms a batch. The ready list is taken once per step (when
     the step changes or it runs out), so the claims of one step are the MILES adapter's batch of that step."""
 
-    def __init__(self, lab: LabCredit, persist: bool = True):
+    def __init__(self, lab: LabCredit, persist: bool = True, norm_batch: int = 128):
         self.lab, self.persist = lab, persist
         self.consumed = load_consumed(lab.cfg.state_file) if persist else set()
         self.step: int | None = None
         self.ready: deque = deque()
+        self.norm_batch = int(norm_batch)
+        self.norm: dict[str, float] = {}   # segment first id -> 1 / (G * N_e) of the batch it was claimed in
+
+    def episode(self, seg: list[dict]) -> str:
+        return self.lab.episode_of.get(seg[0]["id"], seg[0]["id"])
 
     def refresh(self, step: int) -> int:
         self.step = step
         self.ready = deque(u for u in self.lab.eligible(self.consumed, step) if u[0][0]["id"] not in self.consumed)
+        # the step's batches: consecutive runs of G claims, each normalized over its own experiments' tokens
+        segs = [seg for seg, _ in self.ready]
+        self.norm = {}
+        for i in range(0, len(segs), self.norm_batch):
+            self.norm.update(experiment_norms(segs[i:i + self.norm_batch], self.episode, self.norm_batch))
         return len(self.ready)
 
     def claim(self, step: int):
@@ -151,9 +209,17 @@ class SpoolWorkflow:
     stale_filter = "datum"
 
     def __init__(self, lab: LabCredit | None = None, poll_secs: float | None = None, persist: bool = True,
-                 datum_form: str = "tinker", **_):
+                 datum_form: str = "tinker", loss_norm: str | None = None, norm_batch: int | None = None, **_):
         self.lab = lab or LabCredit(LabConfig.from_env())
-        self.queue = SpoolQueue(self.lab, persist=persist)
+        self.loss_norm = loss_norm or os.environ.get("SPOOL_LOSS_NORM", "platoon")
+        if self.loss_norm not in LOSS_NORMS:
+            raise ValueError(f"SPOOL_LOSS_NORM={self.loss_norm!r}: expected one of {LOSS_NORMS}")
+        if self.loss_norm == "experiment" and os.environ.get("PLATOON_PRENORMALIZED_DATUMS") != "1":
+            # an unpatched platoon would rescale the advantages per microbatch on top of this normalization
+            raise RuntimeError("SPOOL_LOSS_NORM=experiment needs platoon with docs/port/platoon-loss-weights.patch "
+                               "and PLATOON_PRENORMALIZED_DATUMS=1")
+        norm_batch = int(os.environ.get("SPOOL_NORM_BATCH", "128") if norm_batch is None else norm_batch)
+        self.queue = SpoolQueue(self.lab, persist=persist, norm_batch=norm_batch)
         self.poll_secs = float(os.environ.get("SPOOL_POLL_SECS", "30") if poll_secs is None else poll_secs)
         self.version = VERSION_OFFSET   # the launch push
         self.datum_form = datum_form
@@ -173,8 +239,13 @@ class SpoolWorkflow:
         v = segment_version(seg, self.lab.cfg, self.version)
         trial = self.lab.seg_trial.get(seg[0]["id"], seg[0].get("trial", ""))
         if self.datum_form == "dict":
-            return segment_datum_dict(seg, adv, v)
-        return segment_datum(seg, adv, v, task_id=self.lab.competition(trial), trajectory_id=trial)
+            datum = segment_datum_dict(seg, adv, v)
+        else:
+            datum = segment_datum(seg, adv, v, task_id=self.lab.competition(trial), trajectory_id=trial)
+        if self.loss_norm == "experiment":
+            scale = self.queue.norm.pop(seg[0]["id"])
+            datum = normalize_datum_dict(datum, scale) if self.datum_form == "dict" else normalize_datum(datum, scale)
+        return datum
 
     def claim_datum(self):
         """(segment, advantage, datum) of the next ready segment, or None."""

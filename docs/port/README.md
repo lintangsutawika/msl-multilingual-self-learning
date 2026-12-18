@@ -140,3 +140,22 @@ Open: lab store records are attributed by location (cwd or the submission's dire
 ran the command, so a phase-2 experiment validating a phase-1 directory's file creates a record tagged `p1e<k>`
 (seen in the smoke); and a phase-2 session's forwarder-observed score of a copied phase-1 file counts toward its R
 (only store records drop phase-2 scores equal to phase-1 ones).
+
+## Loss normalization parity (frontend, `SPOOL_LOSS_NORM`)
+
+MSL's miles trainer reduces the loss per experiment: each segment's token sum is divided by its experiment's
+trained tokens in the batch (`rollout_id` = experiment, miles' `rollout_mask_sums`) and the batch by the global
+batch size G, for the policy-gradient and KL terms alike. platoon by default divides each microbatch by its own
+action tokens instead.
+
+- `SPOOL_LOSS_NORM=experiment` (`src/platoon_spool/workflow.py`): each datum carries `weights = mask / (G * N_e)`
+  and `advantages = A * weights`. G = `SPOOL_NORM_BATCH` (default 128, MSL's `GLOBAL_BATCH_SIZE`); a step's
+  batch is the first G claims of its ready list, i.e. MSL's batch when platoon trains `batch_size: G` datums per
+  step.
+- The frontend must send the datums as they are: apply `platoon-loss-weights.patch` and set
+  `PLATOON_PRENORMALIZED_DATUMS=1` (the workflow refuses to start otherwise). The backend's KL term
+  (`--tinker-kl-coef`) reads the same weights. The patch also keeps `PLATOON_SEND_LOSS_WEIGHTS=1` (platoon's own
+  normalization, sent as weights for the KL term) and supersedes `platoon-kl-weights.patch`.
+- Parity: `tests/accum/test_platoon_norm.py` (weights against the MILES adapter's batch and rollout ids) and, in
+  miles-tinker-msl, `test_per_experiment_normalization_matches_miles_rollout_means` (loss and gradient equal to
+  miles' reducer, PPO + KL, several segments per experiment).

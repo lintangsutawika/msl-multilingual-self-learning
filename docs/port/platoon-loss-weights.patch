@@ -1,0 +1,35 @@
+--- a/platoon/train/step/step.py
++++ b/platoon/train/step/step.py
+@@ -21,6 +21,7 @@
+ 
+ import asyncio
+ import logging
++import os
+ import time
+ from collections.abc import Awaitable, Callable, Mapping, Sequence
+ from dataclasses import dataclass
+@@ -545,7 +546,23 @@
+         # sum-reduced objective behaves like a mean reduction and
+         # grad_norm is not sensitive to batch size.
+         weight = self.counting.short_microbatch_weight(microbatch_num, fill.places, self.geometry.groups_per_microbatch)
+-        scale_advantages(filtered_datums, advantage_scale(microbatch_datums, weight))
++        if os.environ.get("PLATOON_PRENORMALIZED_DATUMS") == "1":
++            # The workflow normalized each datum itself (MSL's per-experiment token mean: weights = mask / (G * N_e),
++            # advantages = A * weights): send advantages and weights as they are, no per-microbatch rescaling.
++            for datum in filtered_datums:
++                if "weights" not in datum.loss_fn_inputs:
++                    raise ValueError("PLATOON_PRENORMALIZED_DATUMS=1: every datum must carry loss_fn_inputs['weights']")
++            return filtered_datums
++        scale = advantage_scale(microbatch_datums, weight)
++        scale_advantages(filtered_datums, scale)
++        if os.environ.get("PLATOON_SEND_LOSS_WEIGHTS") == "1":
++            # miles-tinker --tinker-kl-coef: the backend reduces its KL-to-reference penalty with the datum's
++            # loss_fn_inputs["weights"], so send the normalization the advantages carry, on the action tokens
++            # (0 elsewhere). Batch transforms that reweight advantages per datum (depth weighting) are not
++            # reflected here.
++            for original, datum in zip(microbatch_datums, filtered_datums, strict=True):
++                mask = (original.loss_fn_inputs["mask"].to_torch() > 0).float()
++                datum.loss_fn_inputs["weights"] = tinker.TensorData.from_torch(mask * scale)
+         return filtered_datums
+ 
+     # --- update, commit, then the step's end: the step hooks, the publication, the advance ---------------------------
