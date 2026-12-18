@@ -584,7 +584,12 @@ def run_experiment(tag, d, prompt, model, api_key, base_url, trial, logs_dir, re
                     conv.max_iteration_per_run = left_it
                 except Exception:
                     pass
-                conv.send_message(NUDGE.format(minutes=max(1, round(left_s / 60)), steps=left_it))
+                msg = NUDGE.format(minutes=max(1, round(left_s / 60)), steps=left_it)
+                if auto_submit_on():  # v2: the work is not lost if a file was validated
+                    msg = msg.replace("If you do not submit, your work is lost to the lab.",
+                                      "If you do not submit, the lab submits your best validated file without your "
+                                      "write-up (and nothing if you validated none).")
+                conv.send_message(msg)
                 conv.run()
         except Exception as e:  # a crash still leaves a record
             st["status"] = f"error: {type(e).__name__}: {e}"[:500]
