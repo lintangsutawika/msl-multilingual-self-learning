@@ -141,6 +141,27 @@ ran the command, so a phase-2 experiment validating a phase-1 directory's file c
 (seen in the smoke); and a phase-2 session's forwarder-observed score of a copied phase-1 file counts toward its R
 (only store records drop phase-2 scores equal to phase-1 ones).
 
+## KL to the reference on the platoon port (C2)
+
+MSL's miles trainer adds `--use-kl-loss --kl-loss-coef 0.01 --kl-loss-type low_var_kl` (9B, `KL_COEF` in
+`scripts/trainer.sh`). On the platoon port the **backend** (miles-tinker: Tinker API server + Megatron trainer +
+weight push) provides it in full fine-tuning mode, and the **frontend** (platoon) supplies the per-token weights:
+
+- Backend: `~/hf-dev/train/miles-tinker-msl`, branch `msl-kl` (the deployed `miles-tinker-dppo` tree + KL).
+  Flags `--tinker-kl-coef 0.01 --tinker-kl-type low_var_kl` (through MHO's harnessforge, `gateway.extra_args`;
+  "gateway" is MHO's name for the backend job). The starting weights stay in pinned CPU memory and are swapped in for
+  one forward-only pass per `forward_backward`; each loss but `cross_entropy` adds
+  `coef * sum_t w_t * low_var_kl_t`, with `w_t` = the datum's `loss_fn_inputs["weights"]`. Metrics: `kl:sum`,
+  `kl_token_sum:sum`, `kl_tokens:sum` per request, `kl_ref/{passes,time_s,swap_time_s}` per optim step.
+- Frontend: platoon does not send `weights` with policy-gradient losses, and the backend refuses a KL request
+  without them. `platoon-kl-weights.patch` (superseded by `platoon-loss-weights.patch`, see below) sends
+  `weights = action mask * advantage scale` when `PLATOON_SEND_LOSS_WEIGHTS=1`, so the penalty is normalized like the
+  policy-gradient term, as miles reduces both with the same `sum_of_sample_mean`. Depth-weighting transforms are not
+  reflected in the weights.
+- Checked 2026-12-18: on the Qwen3.5-4B smoke, KL was 0 at step 0 and > 0 after updates. The ref pass added about 30-45 %
+  to the backend's fwd/bwd time on the 9B. Qwen3.5-9B with KL on fits 128k tokens at TP4, CP1 (4 GPUs, DP1, peak
+  about 131 GB per GPU). TP2 fits 64k but not 128k.
+
 ## Loss normalization parity (frontend, `SPOOL_LOSS_NORM`)
 
 MSL's miles trainer reduces the loss per experiment: each segment's token sum is divided by its experiment's
