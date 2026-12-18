@@ -69,8 +69,9 @@ you submit, on test rows you never see") was false in training.
 - The selector trial's verifier runs as usual (nothing to grade: no predictions.csv).
 
 ## 4. Selector reward (trainer, src/trainer/spool_rollout.py, `SPOOL_LAB_SELECTOR=1`)
-- R_test(x) = the option-3 mapping of record x's TEST score (private.json; leaderboard percentile, or for saturated
-  tasks the percentile among this run's test-split scores, as the overfitting monitor); invalid → SPOOL_LAB_NOVAL_R.
+- R_test(x) = the task verifier's test-split reward of record x (private.json "reward"; leaderboard percentile;
+  invalid → −0.1). (Before port/platoon-c0: the option-3 mapping, with own-run ranking for saturated tasks; those are
+  no longer trained, see docs/accum/DESIGN.md §3.)
 - A_sel = `SPOOL_SEL_WEIGHT` (1) × [R_test(nominee) − R_test(best-validation candidate)]; nominee = best-val → 0;
   no nomination → `SPOOL_SEL_NONOM_A` (−0.1). (`sel_advantage`, pure.)
 - Trainable as soon as the selection is stored (the candidates' test scores already exist); same batches as

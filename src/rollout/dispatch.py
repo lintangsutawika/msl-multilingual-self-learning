@@ -27,7 +27,8 @@ Env (service port, docs/port/README.md): MSL_VENV (python env whose bin/harbor r
 DISPATCH_HARBOR (the harbor executable itself, e.g. a fake one for load tests), MSL_DOTENV (the .env with the verifier
 keys; default <repo>/.env), DISPATCH_LAUNCH_BATCH (at most this many launches per tick, 0 = no limit: a burst of
 hundreds of harbor starts at once is CPU-bound on the client node), DISPATCH_TICK (seconds per loop, default 15),
-DISPATCH_STATUS_SECS (a status line every this many seconds, default 300).
+DISPATCH_STATUS_SECS (a status line every this many seconds, default 300), DISPATCH_EXCLUDE (tasks never dispatched),
+DISPATCH_EXCLUDE_SATURATED=1 (training: never dispatch the tasks of DISPATCH_SATURATED / SATURATED, the saturated list).
 """
 import argparse
 import hashlib
@@ -228,6 +229,21 @@ MSL_IMAGES = "/groups/gai51740/aci18914wh/msl/hpc-sandbox-images"
 GRADER_PY = os.environ.get("MSL_GRADER_PY") or str(Path.home() / "msl-mlebench/src/benchmarks/mlebench/prepare/.venv/bin/python")
 VALIDATE_HOST = os.environ.get("MSL_VALIDATE_HOST") or str(Path.home() / "msl-mlebench/src/benchmarks/mlebench/validate_host.py")
 HELPERS: dict[str, list[subprocess.Popen]] = {}  # trial -> its host grader + socket forwarder
+
+
+SATURATED_DEFAULT = "/groups/gai51740/aci18914wh/msl/base/saturated_tasks_dojo_accum.json"
+
+
+def saturated_tasks(env=os.environ) -> set[str] | None:
+    """DISPATCH_EXCLUDE_SATURATED=1 (training): the tasks of the saturated list (DISPATCH_SATURATED, else SATURATED,
+    else SATURATED_DEFAULT; a JSON list or {task: why}), which are never dispatched: agents' scores beat the
+    leaderboard's #1 there, so the verifier's leaderboard-percentile reward pins at 1 and gives no advantage. None when
+    the flag is off. A missing or unreadable list is an error (training would silently include them)."""
+    if env.get("DISPATCH_EXCLUDE_SATURATED", "0") != "1":
+        return None
+    path = env.get("DISPATCH_SATURATED") or env.get("SATURATED") or SATURATED_DEFAULT
+    raw = json.loads(Path(path.lstrip("@")).read_text())
+    return {t for t in (raw if isinstance(raw, list) else raw) if not str(t).startswith("_")}
 
 
 def task_meta(tdir: Path) -> dict:
@@ -606,6 +622,11 @@ def main() -> int:
     # comparable to their Kaggle leaderboard, so leaderboard percentiles saturate).
     _excl = {x for x in os.environ.get("DISPATCH_EXCLUDE", "").split(",") if x}
     names = [t for t in names if t not in _excl]
+    # DISPATCH_EXCLUDE_SATURATED=1 (training launchers): skip the saturated tasks (saturated_tasks()).
+    _sat = saturated_tasks()
+    if _sat is not None:
+        log(f"saturated tasks excluded (DISPATCH_EXCLUDE_SATURATED=1): {sorted(set(names) & _sat)}")
+        names = [t for t in names if t not in _sat]
     gpu_tasks = Pools.load_tasks(os.environ["LAB_GPU_TASKS"]) if os.environ.get("LAB_GPU_TASKS") else {}
     pools = a.pools = Pools(os.environ, a.tasks_dir, gpu_tasks)
     if pools.gpu_fleet:

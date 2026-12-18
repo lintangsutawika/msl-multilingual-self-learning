@@ -60,6 +60,17 @@ Status: approved direction (user, 2026-12-12); OpenHands harness. Supersedes lab
   `experiments tags` (tag -> count, best score). Default limit 20. The record is just "finished experiments".
 
 ## 3. Reward and advantage
+**Since port/platoon-c0 (2026-12-18) the task owns the reward (Harbor design).** The verifier
+(src/rollout/accum_verifier/grade_experiments.py, in the `-accum-reward` task trees built by
+scripts/port/make_accum_tasks.py) grades every submitted file on the test AND validation splits and writes, per
+experiment, validity, the raw scores and the reward of each split (leaderboard percentile in the task's direction from
+tests/reward.json; -0.1 invalid; 0.0 without a leaderboard) into grade.json; lab_record copies them into private.json.
+The trainer's credit layer (src/lab_credit) computes advantages only (peers, frontier, alpha, normalization, freezing,
+staleness, selector, copy guard, no-submission value). The own-run ranking of saturated tasks is gone: saturated tasks
+are not dispatched for training (`DISPATCH_EXCLUDE_SATURATED=1`, default in run_labsel.sh / run_accum*.sh). Grades
+without rewards (older trees) are skipped; replays of old runs use `SPOOL_REWARD_BACKFILL=verifier`. The text below
+is the original design (its "option-3" = the verifier's percentile for non-saturated tasks).
+
 - R(e) = leaderboard percentile (option-3 own-run ranking for saturated tasks) of the experiment's **submitted file
   graded on the TEST split** by its trial's verifier (tests/test.sh as root; grades logs/agent/submissions/exp.csv into
   grade.json "experiments"). No submission / invalid / unverified / copy -> SPOOL_LAB_NOVAL_R (−0.1). Saturated seed

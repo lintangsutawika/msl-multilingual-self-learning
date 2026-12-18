@@ -1,5 +1,6 @@
-"""SPOOL_REWARD=lab_accum (asynchronous): per-experiment R from the test grade, copy guard, window peers (edges,
-late peers), min peers, timeout fallback, malformed trials, staleness, frozen advantages, end to end from files."""
+"""SPOOL_REWARD=lab_accum (asynchronous): per-experiment R from the verifier's reward, copy guard, window peers (edges,
+late peers), min peers, timeout fallback, malformed trials, staleness, frozen advantages, end to end from files.
+The task's verifier owns the reward (grade_experiments.py): fixtures write grade.json / private.json as it does."""
 import hashlib, hmac, importlib, json, os, sys
 from pathlib import Path
 
@@ -40,6 +41,24 @@ def sr(tmp_path, monkeypatch):
 
 def q(s):
     return sum(b < s for b in BOARD) / len(BOARD) + 0.5 * sum(b == s for b in BOARD) / len(BOARD)
+
+
+def ventry(test, val):
+    """An experiment's grade.json entry as the task's verifier writes it (rewards per split; BOARD, higher is better)."""
+    from src.rollout.accum_verifier.grade_experiments import experiment_entry
+    return experiment_entry({"score": test, "valid": test is not None}, {"score": val, "valid": val is not None},
+                            BOARD, False)
+
+
+def vgrade(entries: dict) -> dict:
+    from src.rollout.accum_verifier.grade_experiments import reward_spec
+    return {"experiments": entries, "reward_spec": reward_spec(BOARD, False, -0.1)}
+
+
+def vpriv(test, val=None, **kw):
+    """A private.json record entry with the verifier's rewards (src/rollout/lab_record.py merge)."""
+    e = ventry(test, val)
+    return {"test_score": test, "test_valid": test is not None, "reward": e["reward"], **kw}
 
 
 # --- accum_raw ---------------------------------------------------------------------------------------------------
@@ -124,7 +143,7 @@ def make_exp(root, trial, t, test, val=0.5, sha=None, finished=True, v=0, grade=
     (d / "agent" / "trajectory.json").write_text(json.dumps({"store": [rec], "archive": []}))
     if grade:
         (d / "verifier" / "grade.json").write_text(json.dumps(
-            {"experiments": {"exp": {"score": test, "valid": test is not None}} if test is not None else {}}))
+            vgrade({"exp": ventry(test, val)} if test is not None else {})))
     if finished:
         (d / "result.json").write_text("{}")
     if index is True:
@@ -204,7 +223,7 @@ def test_val_split_refused_when_validate_off(tmp_path, monkeypatch):
 
 
 def test_overfitting_monitor(sr, capsys):
-    g = {"experiments": {"exp": {"score": 0.35, "valid": True}}}
+    g = vgrade({"exp": ventry(0.35, 0.75)})
     raw = sr.accum_raw(COMP, traj(val=0.75), g, {}, split="val", validate=True)
     assert raw["test"] == 0.75 and raw["mon_val"] == 0.75 and raw["mon_test"] == 0.35
     e = {**raw, "task": COMP}
@@ -280,7 +299,7 @@ def test_frontier_end_to_end(sr, monkeypatch, capsys):
     tr = json.loads(tf.read_text()); tr["archive"] = [{"id": "old", "sha256": "hold", "score": 0.4, "status": "submitted"}]
     tf.write_text(json.dumps(tr))
     (root / "records" / COMP).mkdir(parents=True, exist_ok=True)
-    (root / "records" / COMP / "private.json").write_text(json.dumps({"old": {"test_score": 0.40, "test_valid": True}}))
+    (root / "records" / COMP / "private.json").write_text(json.dumps({"old": vpriv(0.40, 0.4)}))
     monkeypatch.setattr(sr, "LAB_ALPHA", 0.5)
     by = {seg[0]["trial"]: a for seg, a in sr._lab_accum_eligible(set(), 0)}
     peer3 = q(.85) - (q(.55) + q(.25)) / 2
