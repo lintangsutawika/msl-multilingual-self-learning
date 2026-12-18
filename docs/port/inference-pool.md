@@ -64,7 +64,8 @@ Unchanged without `POOL_SPEC`/`UPSTREAM_URL` (single node: `VLLM_LOCAL_URL`, ver
 
 With `POOL_SPEC`:
 - routing (`POOL_ROUTING`, default `engine`): the forwarder sends each call **directly to a pool engine**, read
-  from `nodes/<i>.json` (ready engines of fresh, ready, not-lent nodes, same rule as harnessforge), re-read
+  from `nodes/<i>.json` (ready engines of fresh, ready, not-lent nodes, same rule as harnessforge; nodes lent to
+  this run's miles-tinker backend with `FWD_INCLUDE_LENT_TO`, see `docs/port/platoon-lend.md`), re-read
   every 10 s. A trial sticks to one engine (its prefix cache); a new trial goes to the engine with the fewest
   calls in flight, then the fewest active trials. On a connection error the engine is skipped for 30 s, the
   trial moves and the call is retried once. **Why not the router:** sglang-router 0.3.2 drops

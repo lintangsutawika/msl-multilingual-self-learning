@@ -12,6 +12,15 @@
 #
 # Only qsub, file writes and HTTP status calls: fine from the login node.
 #
+# Trainer backend: TRAINER_BACKEND=miles (default: scripts/trainer.sh, MILES; the client's weight watcher swaps each
+# LATEST into the pool) or platoon (docs/port/platoon-lend.md: the pool's LEND_NODES (default: all) are lent to the run
+# id BACKEND_RUN_ID (default msl-backend-$NAME) with `pool.sh lend`; a miles-tinker backend in external mode trains and
+# pushes disk-delta weights into those engines; the client runs NO weight watcher and its forwarder routes to the lent
+# engines only (FWD_INCLUDE_LENT_TO). The pool spec needs "msl": {"single_key": true}. The backend job itself is C2/C3:
+# BACKEND_SCRIPT=<pbs script> is qsub'd with ROLLOUT_JSON=<trainer run>/rollout.json, else it is a stub (lend
+# and client only). `stop` returns the lent nodes (unlend: base policy reloaded and verified). A trainer run dir is
+# tied to one backend (<trainer run>/BACKEND): switching backends on one run is refused.
+#
 # Required:  POOL_SPEC=<pool.json> (port/pool)   Optional: HPCSB_FLEET_SPEC=<fleet.json> (port/sandbox; unset = the
 # client node's own pods, i.e. at most ~ its 32 cores of sandboxes)
 # Optional:  HPCSB_FLEET_SPEC_GPU=<fleet.json>: a second, shared-GPU fleet (mixed pools, docs/labsel/DESIGN.md §8); it is
@@ -47,6 +56,9 @@ STATE="${S}/${ROLLOUT_RUN}/port-launch.env"   # job ids + specs of this launch (
 EXCLUDE="${EXCLUDE:-covid19-global-forecasting-week-2,covid19-global-forecasting-week-3,covid19-global-forecasting-week-4,demand-forecasting-kernels-only,rossmann-store-sales,walmart-recruiting-store-sales-forecasting,bike-sharing-demand,loan-default-prediction,novozymes-enzyme-stability-prediction}"
 QUEUE="${QUEUE:-R9920261300}"; PROJECT="${PROJECT:-gai51740}"; WALLTIME="${WALLTIME:-72:00:00}"
 log() { echo "[launch_lab $(date +%H:%M:%S)] $*"; }
+TRAINER_BACKEND="${TRAINER_BACKEND:-miles}"
+case "$TRAINER_BACKEND" in miles|platoon) ;; *) log "TRAINER_BACKEND must be miles or platoon (got $TRAINER_BACKEND)"; exit 2 ;; esac
+BACKEND_RUN_ID="${BACKEND_RUN_ID:-msl-backend-${NAME}}"
 
 # --- service controllers (other workstreams' interfaces) ----------------------------------------------------------
 # Fleet: the harnessforge sandboxhost controller named by the fleet spec ("python", "harnessforge_src").
@@ -91,17 +103,58 @@ submit_trainer() {
   log "trainer ${TRAINER_JOB}"
 }
 
+# --- TRAINER_BACKEND=platoon (docs/port/platoon-lend.md) -----------------------------------------------------------
+# lend_nodes: LEND_NODES (space-separated node indices; default every node of the pool spec) -> BACKEND_RUN_ID.
+lend_nodes() {
+  local nodes args=()
+  nodes="${LEND_NODES:-$(python3 -c 'import json,sys; print(*range(int(json.load(open(sys.argv[1]))["spec"]["nodes"])))' "$POOL_SPEC")}"
+  for n in $nodes; do args+=(--node "$n"); done
+  log "lend: pool nodes ${nodes} -> ${BACKEND_RUN_ID} (rollout.json in ${S}/${TRAINER_RUN})"
+  pool_ctl lend --to "$BACKEND_RUN_ID" "${args[@]}" --run-dir "${S}/${TRAINER_RUN}" --on-restart latest >/dev/null
+}
+unlend_nodes() {
+  log "unlend: nodes lent to ${BACKEND_RUN_ID} back to the pool (base policy reloaded + verified)"
+  pool_ctl unlend --to "$BACKEND_RUN_ID" --run-dir "${S}/${TRAINER_RUN}" >/dev/null
+}
+# The miles-tinker backend (C2/C3). Stub until it exists: without BACKEND_SCRIPT no trainer job is submitted.
+start_backend() {
+  if [ -z "${BACKEND_SCRIPT:-}" ]; then
+    TRAINER_JOB=""
+    log "platoon: no BACKEND_SCRIPT (the miles-tinker backend is C2/C3): STUB, no trainer job; the lent engines serve the base"
+    return 0
+  fi
+  [ -f "$BACKEND_SCRIPT" ] || { log "BACKEND_SCRIPT $BACKEND_SCRIPT not found"; return 1; }
+  TRAINER_JOB=$(env ROLLOUT_JSON="${S}/${TRAINER_RUN}/rollout.json" BACKEND_RUN_ID="$BACKEND_RUN_ID" RUN_NAME="$TRAINER_RUN" \
+    TRAINER_DIR="${S}/${TRAINER_RUN}" SPOOL_DIR="${S}/${ROLLOUT_RUN}/spool" POOL_SPEC="$POOL_SPEC" \
+    qsub -N "$TRAINER_RUN" -j oe -o logs/ -P "$PROJECT" -q "$QUEUE" -V -v RTYPE=rt_HF -l select=1 -l walltime="$WALLTIME" "$BACKEND_SCRIPT")
+  log "trainer (miles-tinker backend) ${TRAINER_JOB}"
+}
+check_backend_marker() {
+  local m="${S}/${TRAINER_RUN}/BACKEND"
+  if [ -s "$m" ] && [ "$(cat "$m")" != "$TRAINER_BACKEND" ]; then
+    log "${S}/${TRAINER_RUN} belongs to TRAINER_BACKEND=$(cat "$m"), not $TRAINER_BACKEND: one run never has two trainers (use another NAME)"
+    return 1
+  fi
+}
+
 start() {
   : "${POOL_SPEC:?set POOL_SPEC=<pool.json> (scripts/port/pool.sh)}"
   [ -f "$POOL_SPEC" ] || { log "POOL_SPEC $POOL_SPEC not found"; exit 1; }
+  check_backend_marker || exit 1
+  if [ "$TRAINER_BACKEND" = platoon ]; then
+    python3 -c 'import json,sys; sys.exit(0 if (json.load(open(sys.argv[1])).get("msl") or {}).get("single_key") else 1)' "$POOL_SPEC" \
+      || { log "TRAINER_BACKEND=platoon needs a pool spec with \"msl\": {\"single_key\": true} (miles sends one key)"; exit 1; }
+  fi
   # A "local" launcher starts the engines where the controller runs: only inside a GPU job (smoke_pool.sh), never
   # from the login node, which is where this launcher usually runs. Use a PBS spec (msl-pool.json, msl-pool-1node-smoke.json).
   if [ -z "${PBS_JOBID:-}" ] && python3 -c 'import json,sys; sys.exit(0 if (json.load(open(sys.argv[1]))["spec"].get("launcher") or {}).get("kind") == "local" else 1)' "$POOL_SPEC"; then
     log "POOL_SPEC $POOL_SPEC uses the local launcher (engines on this node); outside a job use a PBS pool spec"; exit 1
   fi
   if [ -f "$STATE" ]; then
+    local want_backend="$TRAINER_BACKEND" want_run="$BACKEND_RUN_ID"
     # shellcheck disable=SC1090
     . "$STATE"
+    TRAINER_BACKEND="$want_backend"; BACKEND_RUN_ID="$want_run"   # this start's choice, not the previous launch's
     for j in ${CLIENT_JOB:-} ${TRAINER_JOB:-}; do
       qstat "$j" >/dev/null 2>&1 && { log "$NAME already running (job $j); stop it first or set NAME"; exit 1; }
     done
@@ -118,8 +171,9 @@ start() {
     FLEET_SPEC="$HPCSB_FLEET_SPEC_GPU" fleet_ctl start --no-wait
   fi
   # A resumed run must serve the trainer's latest weights, not the base as v0 (pool.sh start --from-latest).
+  # (platoon: the engines start on the base; the backend replays its own deltas)
   local from=()
-  [ -s "$S/trainer-$NAME/LATEST" ] && from=(--from-latest "$S/trainer-$NAME/LATEST")
+  [ "$TRAINER_BACKEND" = miles ] && [ -s "$S/trainer-$NAME/LATEST" ] && from=(--from-latest "$S/trainer-$NAME/LATEST")
   log "pool: start ${POOL_SPEC} ${from[*]}"
   # An already running pool (e.g. shared with an eval) is used as is: start refuses an existing pool.
   pool_ctl start --no-wait "${from[@]}" || log "pool start refused (already running?); waiting for the running pool"
@@ -134,15 +188,24 @@ start() {
     wait_fleet "$HPCSB_FLEET_SPEC_GPU" "${FLEET_MIN_HOSTS_GPU:-1}" || exit 1
   fi
   mkdir -p "${S}/${ROLLOUT_RUN}" "${S}/${TRAINER_RUN}" logs
-  # 2. Trainer (unchanged scripts/trainer.sh): reads the client's spool, publishes LATEST.
-  submit_trainer
+  echo "$TRAINER_BACKEND" > "${S}/${TRAINER_RUN}/BACKEND"
+  # 2. Trainer. miles: unchanged scripts/trainer.sh (reads the client's spool, publishes LATEST). platoon: lend the
+  #    pool nodes first (out of the router, drained, checked), then the backend attaches to them.
+  local watch_env=(LATEST_FILE="${S}/${TRAINER_RUN}/LATEST")
+  if [ "$TRAINER_BACKEND" = platoon ]; then
+    lend_nodes || { log "lend failed; see ${S}/${TRAINER_RUN}/rollout.json"; exit 1; }
+    start_backend || { unlend_nodes || true; exit 1; }
+    watch_env=(FWD_INCLUDE_LENT_TO="$BACKEND_RUN_ID")
+  else
+    submit_trainer
+  fi
   # 3. Client (CPU): forwarder -> pool, weight watcher (LATEST -> pool), dispatcher (lab rounds) -> fleet.
   CLIENT_JOB=$(env DISPATCH_EXCLUDE="$EXCLUDE" SANDBOX=hpcsb DISPATCH_LAB=1 LAB_K="${LAB_K:-4}" LAB_M="${LAB_M:-4}" \
     LAB_EXP_MAX_ITER="${LAB_EXP_MAX_ITER:-200}" LAB_EXP_MAX_SECONDS="${LAB_EXP_MAX_SECONDS:-3600}" LAB_MEMORY_MB="${LAB_MEMORY_MB:-65536}" LAB_DIRECTIONS="$D" \
     RUN_NAME="$ROLLOUT_RUN" DISPATCH_STOP_AFTER_VALIDATES=0 DISPATCH_TASKS="${DISPATCH_TASKS:-all}" DISPATCH_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" DISPATCH_SHUFFLE=1 \
     AGENT_TIMEOUT_MULTIPLIER="${AGENT_TIMEOUT_MULTIPLIER:-2}" TRIAL_MAX_SECONDS="${TRIAL_MAX_SECONDS:-18000}" EPISODE_BUDGET=0 MAX_ITERATIONS=500 TRIAL_MAX_STEPS=500 \
     DISPATCH_TRIAL_TIMEOUT="${DISPATCH_TRIAL_TIMEOUT:-21600}" DISPATCH_ROUNDS=0 DISPATCH_MAX_CONCURRENT="${ROUNDS_IN_FLIGHT:-8}" DISPATCH_LAUNCH_BATCH="${DISPATCH_LAUNCH_BATCH:-16}" \
-    CONDENSER_MAX_EVENTS=120 MAX_GEN_TOKENS=16384 TERMINAL_MAX_TIMEOUT="${TERMINAL_MAX_TIMEOUT:-600}" LATEST_FILE="${S}/${TRAINER_RUN}/LATEST" \
+    CONDENSER_MAX_EVENTS=120 MAX_GEN_TOKENS=16384 TERMINAL_MAX_TIMEOUT="${TERMINAL_MAX_TIMEOUT:-600}" "${watch_env[@]}" \
     POOL_SPEC="$POOL_SPEC" ${HPCSB_FLEET_SPEC:+HPCSB_FLEET_SPEC="$HPCSB_FLEET_SPEC"} ${HPCSB_LOCAL_SLOTS:+HPCSB_LOCAL_SLOTS="$HPCSB_LOCAL_SLOTS"} \
     ${HPCSB_FLEET_SPEC_GPU:+HPCSB_FLEET_SPEC_GPU="$HPCSB_FLEET_SPEC_GPU"} \
     ${SEED:+SEED="$SEED"} \
@@ -152,6 +215,8 @@ start() {
   cat > "$STATE" <<EOS
 CLIENT_JOB=${CLIENT_JOB%%.*}
 TRAINER_JOB=${TRAINER_JOB%%.*}
+TRAINER_BACKEND=${TRAINER_BACKEND}
+BACKEND_RUN_ID=${BACKEND_RUN_ID}
 POOL_SPEC=${POOL_SPEC}
 HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-}
 HPCSB_FLEET_SPEC_GPU=${HPCSB_FLEET_SPEC_GPU:-}
@@ -159,7 +224,9 @@ STARTED=$(date -Is)
 EOS
   # Auto-stop (default on, AUTO_STOP=0 to keep the services): when the trainer job ends, stop the client, the pool
   # and the fleet, so 3 GPU nodes and the CPU hosts do not idle after training (lab run 1 idled ~10 h).
-  if [ "${AUTO_STOP:-1}" = 1 ]; then
+  if [ "${AUTO_STOP:-1}" = 1 ] && [ -z "${TRAINER_JOB:-}" ]; then
+    log "auto-stop off: no trainer job (platoon stub); stop with: NAME=$NAME TRAINER_BACKEND=platoon $0 stop --services"
+  elif [ "${AUTO_STOP:-1}" = 1 ]; then
     (setsid nohup env NAME="$NAME" POOL_SPEC="$POOL_SPEC" HPCSB_FLEET_SPEC="${HPCSB_FLEET_SPEC:-}" HPCSB_FLEET_SPEC_GPU="${HPCSB_FLEET_SPEC_GPU:-}" bash "$0" _autostop        >> "${S}/${ROLLOUT_RUN}/autostop.log" 2>&1 < /dev/null &)
     log "auto-stop: services stop when trainer ${TRAINER_JOB} ends (log ${S}/${ROLLOUT_RUN}/autostop.log)"
   fi
@@ -174,7 +241,16 @@ load_state() {
 
 status() {
   load_state
-  qstat "$CLIENT_JOB" "$TRAINER_JOB" 2>&1 | tail -n +3 || true
+  qstat "$CLIENT_JOB" ${TRAINER_JOB:+"$TRAINER_JOB"} 2>&1 | tail -n +3 || true
+  if [ "${TRAINER_BACKEND:-miles}" = platoon ]; then
+    echo "-- platoon: run ${BACKEND_RUN_ID}, rollout.json: $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("status"), "nodes", d.get("nodes"), len(d.get("engines") or []), "engines")' "${S}/${TRAINER_RUN}/rollout.json" 2>/dev/null)"
+    echo "-- lent engines (weight_version):"; pool_ctl lent 2>/dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print("   pool policy", d["pool_policy"], "| router workers", len(d["router_workers"]))
+for n, v in d["lent"].items():
+    print("   node", n, "to=%s forward=%s held=%s" % (v.get("to"), v.get("forward"), v.get("held")), v.get("engines"))' || true
+  fi
   local R="${S}/${ROLLOUT_RUN}"
   echo "-- client (logs/rollout-${CLIENT_JOB}):"
   local DL; DL=$(ls -d "$REPO"/logs/rollout-"$CLIENT_JOB" 2>/dev/null || true)
@@ -199,7 +275,16 @@ stop() {
   else
     qdel "$CLIENT_JOB" 2>/dev/null && log "qdel client ${CLIENT_JOB} (SIGTERM: trials stop their sandboxes)" || log "client ${CLIENT_JOB} not running"
   fi
-  qdel "$TRAINER_JOB" 2>/dev/null && log "qdel trainer ${TRAINER_JOB}" || log "trainer ${TRAINER_JOB} not running"
+  if [ -n "${TRAINER_JOB:-}" ]; then
+    qdel "$TRAINER_JOB" 2>/dev/null && log "qdel trainer ${TRAINER_JOB}" || log "trainer ${TRAINER_JOB} not running"
+  fi
+  if [ "${TRAINER_BACKEND:-miles}" = platoon ]; then
+    # return the lent nodes (the backend's teardown may have done it already: then this is a no-op)
+    if [ -n "${TRAINER_JOB:-}" ]; then
+      local w=0; while qstat "$TRAINER_JOB" >/dev/null 2>&1 && [ "$w" -lt 600 ]; do sleep 10; w=$((w + 10)); done
+    fi
+    unlend_nodes || log "unlend failed: the nodes stay lent (see ${S}/${TRAINER_RUN}/rollout.json); retry: POOL_SPEC=$POOL_SPEC scripts/port/pool.sh unlend --to $BACKEND_RUN_ID"
+  fi
   if [ "$services" = 1 ]; then
     pool_ctl stop || true
     [ -n "${HPCSB_FLEET_SPEC:-}" ] && { fleet_ctl stop || true; }
@@ -218,7 +303,9 @@ case "${1:-}" in
              load_state
              qstat "$TRAINER_JOB" >/dev/null 2>&1 && qstat -x -f "$TRAINER_JOB" | grep -q "job_state = [RQH]" && { log "trainer $TRAINER_JOB still running"; exit 1; }
              mkdir -p "${S}/${TRAINER_RUN}" logs
-             submit_trainer
+             TRAINER_BACKEND="${TRAINER_BACKEND:-miles}"
+             if [ "$TRAINER_BACKEND" = platoon ]; then start_backend; else submit_trainer; fi
+             [ -n "${TRAINER_JOB:-}" ] || exit 0
              sed -i "s/^TRAINER_JOB=.*/TRAINER_JOB=${TRAINER_JOB%%.*}/" "$STATE"
              if [ "${AUTO_STOP:-1}" = 1 ]; then
                (setsid nohup env NAME="$NAME" POOL_SPEC="$POOL_SPEC" HPCSB_FLEET_SPEC="${HPCSB_FLEET_SPEC:-}" HPCSB_FLEET_SPEC_GPU="${HPCSB_FLEET_SPEC_GPU:-}" bash "$0" _autostop >> "${S}/${ROLLOUT_RUN}/autostop.log" 2>&1 < /dev/null &)
@@ -236,5 +323,5 @@ case "${1:-}" in
                sleep 300
              done
              log "trainer $TRAINER_JOB ended: stopping client, pool and fleet"; stop --services ;;
-  *) echo "usage: $0 start|status|stop [--drain] [--services]|restart-trainer   (env: NAME, POOL_SPEC, HPCSB_FLEET_SPEC, ROUNDS_IN_FLIGHT, ...)"; exit 2 ;;
+  *) echo "usage: $0 start|status|stop [--drain] [--services]|restart-trainer   (env: NAME, POOL_SPEC, HPCSB_FLEET_SPEC, ROUNDS_IN_FLIGHT, TRAINER_BACKEND, ...)"; exit 2 ;;
 esac
