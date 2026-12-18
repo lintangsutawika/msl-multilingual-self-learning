@@ -16,7 +16,10 @@ This module only adds:
 
 Spec file (JSON): harnessforge's pool spec (pool_id, state_root, sif, binds, router_args, python,
 policy {id, path, base_model}, spec {nodes, gpus_per_node, tp, served_name, max_context, engine_args,
-launcher}) plus optional "msl": {"router_api_key": false}. See configs/pool/msl-pool.json.
+launcher}) plus optional "msl": {"router_api_key": false, "lora": false, "single_key": false}. See configs/pool/msl-pool.json.
+"single_key": true writes ONE secret to both key files (api_key == admin_api_key): a client holding one key (miles'
+--sglang-api-key, for a pool lent to a miles-tinker backend) can then call both /v1/* and the admin routes. The
+forwarder never forwards admin routes, so agents still cannot reach them (docs/port/platoon-lend.md).
 
 CLI (stdlib only; run with python >= 3.10, e.g. ~/.local/bin/python3.12; scripts/port/pool.sh wraps it):
     msl_pool.py start   <spec> [--no-wait] [--from-latest <trainer run>/LATEST]
@@ -27,6 +30,9 @@ CLI (stdlib only; run with python >= 3.10, e.g. ~/.local/bin/python3.12; scripts
     msl_pool.py load-adapter <spec> <adapter_dir> <version>   # LoRA pools ("msl": {"lora": true})
     msl_pool.py endpoint <spec>
     msl_pool.py stop    <spec>
+    msl_pool.py lend    <spec> --to RUN --node N [--node M] [--run-dir DIR] [--on-restart latest|down]   # src/pool/msl_lend.py
+    msl_pool.py unlend  <spec> [--to RUN] [--node N] [--run-dir DIR]
+    msl_pool.py lent    <spec>
 """
 from __future__ import annotations
 
@@ -57,7 +63,10 @@ ADMIN_PATHS = ("/update_weights_from_disk", "/update_weights_from_tensor", "/upd
                "/init_weights_update_group", "/release_memory_occupation", "/resume_memory_occupation",
                "/flush_cache", "/abort_request", "/pause_generation", "/continue_generation",
                "/update_weight_version", "/get_weights_by_name", "/weights_checker", "/set_internal_state",
-               "/load_lora_adapter", "/unload_lora_adapter")
+               "/load_lora_adapter", "/unload_lora_adapter",
+               # SGLang ADMIN_OPTIONAL routes the miles-tinker backend uses on lent engines (disk-delta weight sync)
+               "/pull_weights", "/pause_generation", "/continue_generation", "/begin_weight_update",
+               "/end_weight_update", "/update_weights_from_ipc", "/register_lora_adapter", "/parallelism_config")
 
 
 def log(msg: str) -> None:
@@ -132,10 +141,12 @@ def _make_keys(cfg: dict[str, Any]) -> None:
     if kd.exists():
         shutil.rmtree(kd)
     old = os.umask(0o077)
+    single = bool((cfg.get("msl") or {}).get("single_key"))
     try:
         kd.mkdir()
+        key = secrets.token_hex(32)
         for name in ("api_key", "admin_api_key"):
-            (kd / name).write_text(secrets.token_hex(32))
+            (kd / name).write_text(key if single else secrets.token_hex(32))
     finally:
         os.umask(old)
 
@@ -467,7 +478,8 @@ def stop(cfg: dict[str, Any]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["start", "wait", "status", "versions", "load", "load-adapter", "resync", "endpoint", "stop"])
+    ap.add_argument("cmd", choices=["start", "wait", "status", "versions", "load", "load-adapter", "resync", "endpoint", "stop",
+                                    "lend", "unlend", "lent"])
     ap.add_argument("spec")
     ap.add_argument("args", nargs="*")
     ap.add_argument("--no-wait", action="store_true")
@@ -477,6 +489,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--version-file", action="append", default=[],
                     help="load/resync: also write the floor version here (e.g. <run>/weight_version)")
+    ap.add_argument("--to", help="lend/unlend: the borrowing run id")
+    ap.add_argument("--node", type=int, action="append", help="lend/unlend: node index (repeatable)")
+    ap.add_argument("--run-dir", help="lend/unlend: where rollout.json and engine_restart_policy.json go")
+    ap.add_argument("--on-restart", choices=["latest", "down"], default="latest",
+                    help="lend: a lent engine that dies restarts on the base (the policy file; the trainer replays "
+                         "its deltas) or stays down")
+    ap.add_argument("--hf-checkpoint", help="lend: the trainer's starting checkpoint (must be the pool's policy path)")
+    ap.add_argument("--drain-timeout", type=float, default=1800)
+    ap.add_argument("--engine-local-dir", help="lend: host-local dir for disk-delta (default /dev/shm/<user>-mslbackend-<run>-<ts>)")
     a = ap.parse_args(argv)
     cfg = read_spec(a.spec)
     try:
@@ -522,6 +543,19 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "stop":
             stop(cfg)
             print("stopped")
+        elif a.cmd in ("lend", "unlend", "lent"):
+            import msl_lend
+            if a.cmd == "lend":
+                if not a.to or not a.node or not a.run_dir:
+                    ap.error("lend needs --to, --node and --run-dir")
+                print(json.dumps(msl_lend.lend(cfg, a.node, to=a.to, run_dir=a.run_dir, on_restart=a.on_restart,
+                                               hf_checkpoint=a.hf_checkpoint, drain_timeout=a.drain_timeout,
+                                               engine_local_dir=a.engine_local_dir,
+                                               spec_path=str(Path(a.spec).resolve())), indent=1))
+            elif a.cmd == "unlend":
+                print(json.dumps(msl_lend.unlend(cfg, to=a.to, nodes=a.node, run_dir=a.run_dir), indent=1))
+            else:
+                print(json.dumps(msl_lend.lent_status(cfg), indent=1))
     except PoolError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
@@ -529,4 +563,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    sys.modules.setdefault("msl_pool", sys.modules["__main__"])  # msl_lend imports this module: one copy, one _AUTH
     sys.exit(main())

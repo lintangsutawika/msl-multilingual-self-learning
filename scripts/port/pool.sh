@@ -8,6 +8,9 @@
 #   scripts/port/pool.sh load-adapter <adapter_dir> <version>   # LoRA pools ("msl": {"lora": true})
 #   scripts/port/pool.sh resync                   # swap engines lagging behind the pool's version
 #   scripts/port/pool.sh endpoint | wait | stop
+#   scripts/port/pool.sh lend --to <run id> --node N [--node M] --run-dir <dir> [--on-restart latest|down]
+#   scripts/port/pool.sh unlend [--to <run id>] [--node N] [--run-dir <dir>]
+#   scripts/port/pool.sh lent                     # nodes lent to a trainer (miles-tinker backend; docs/port/platoon-lend.md)
 #
 # POOL_SPEC defaults to configs/pool/msl-pool.json. The controller only submits jobs (qsub) and makes
 # HTTP control calls, so it may run on the login node or in any job; it needs python >= 3.10 (stdlib only):
@@ -22,7 +25,7 @@ fi
 export PATH="/opt/pbs/bin:$PATH"   # batch jobs lack the PBS clients on PATH
 cmd="${1:-}"; shift || true
 case "$cmd" in
-  start|wait|status|versions|load|load-adapter|resync|endpoint|stop) ;;
-  *) sed -n '2,13p' "$0"; exit 2 ;;
+  start|wait|status|versions|load|load-adapter|resync|endpoint|stop|lend|unlend|lent) ;;
+  *) sed -n '2,16p' "$0"; exit 2 ;;
 esac
 exec "$PY" "${REPO_ROOT}/src/pool/msl_pool.py" "$cmd" "$POOL_SPEC" "$@"

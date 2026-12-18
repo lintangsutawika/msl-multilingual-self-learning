@@ -49,6 +49,9 @@
 #   UPSTREAM_URL       OpenAI-compatible server without /v1 (SERVE_LOCAL=0 and no POOL_SPEC), e.g. one remote SGLang
 #                      or the smoke-test stub; UPSTREAM_API_KEY_FILE / UPSTREAM_ADMIN_KEY_FILE: its keys (optional;
 #                      the admin key enables the weight watcher against it)
+#   FWD_INCLUDE_LENT_TO  (TRAINER_BACKEND=platoon) the forwarder also routes to pool engines lent to this run id
+#                      (FWD_INCLUDE_UNLENT then defaults to 0), and LATEST_FILE is ignored: no weight watcher
+#                      (docs/port/platoon-lend.md)
 #   MSL_VENV           python env to run the forwarder/probe/watcher/dispatcher with (default: `uv run` in this repo,
 #                      and .venv for the dispatcher); set it to run from a checkout without its own .venv
 #   STOP file          touch RUN_DIR/STOP: the dispatcher starts no new trials, lets the running ones finish, and the
@@ -280,7 +283,11 @@ start_watcher() {
   WATCH_PID=$!; PIDS+=("$WATCH_PID")
 }
 WATCH_PID=""
-if [ -n "${LATEST_FILE:-}" ]; then
+if [ -n "${LATEST_FILE:-}" ] && [ -n "${FWD_INCLUDE_LENT_TO:-}" ]; then
+  # TRAINER_BACKEND=platoon: the miles-tinker backend pushes weights into the engines lent to this run itself
+  # (docs/port/platoon-lend.md); a watcher swapping LATEST into the pool would fight it (and skips lent nodes anyway).
+  log "LATEST_FILE ignored: FWD_INCLUDE_LENT_TO=${FWD_INCLUDE_LENT_TO} (the trainer updates the lent engines; no weight watcher)"
+elif [ -n "${LATEST_FILE:-}" ]; then
   if [ -z "${POOL_SPEC:-}" ] && { [ -z "$UPSTREAM_ADMIN_FILE" ] || [ -z "$UPSTREAM_KEY_FILE" ]; }; then
     log "LATEST_FILE set but no keys for ${UPSTREAM} (UPSTREAM_API_KEY_FILE + UPSTREAM_ADMIN_KEY_FILE): NOT hot-swapping weights"
   else start_watcher; log "weight watcher on ${LATEST_FILE}"; fi

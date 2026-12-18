@@ -5,7 +5,9 @@
 # 10-min selectors, batch 16, 2 training steps, short peer timeout. AUTO_STOP=0 by default: stop with
 #   NAME=labsel-smoke1 scripts/port/run_labsel_smoke.sh stop --services
 cd "$(dirname "$0")/../.." || exit 1
-export NAME=${NAME:-labsel-smoke1} POOL_SPEC=$PWD/configs/pool/msl-pool-labsel-smoke.json HPCSB_FLEET_SPEC=$PWD/configs/sandboxhost/msl-fleet-labsel-smoke.json
+# TRAINER_BACKEND=platoon: the single-key pool (msl-pool-labsel-smoke-plat.json), its node lent to the backend (C3).
+export TRAINER_BACKEND=${TRAINER_BACKEND:-miles}
+export NAME=${NAME:-labsel-smoke1} POOL_SPEC=$PWD/configs/pool/msl-pool-labsel-smoke$([ "$TRAINER_BACKEND" = platoon ] && echo -plat).json HPCSB_FLEET_SPEC=$PWD/configs/sandboxhost/msl-fleet-labsel-smoke.json
 export DISPATCH_TASKS=${DISPATCH_TASKS:-playground-series-s3e12,titanic} LAB_INFLIGHT=${LAB_INFLIGHT:-8} LAB_PER_TASK=${LAB_PER_TASK:-4}
 export LAB_TASK_QUOTA=${LAB_TASK_QUOTA:-3} LAB_TASK_GAP=${LAB_TASK_GAP:-30} LAB_EXP_MAX_SECONDS=${LAB_EXP_MAX_SECONDS:-600} LAB_EXP_MAX_ITER=${LAB_EXP_MAX_ITER:-40}
 export LAB_SEL_MAX_SECONDS=${LAB_SEL_MAX_SECONDS:-600} LAB_SEL_MAX_ITER=${LAB_SEL_MAX_ITER:-25}

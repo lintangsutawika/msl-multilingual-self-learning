@@ -20,6 +20,9 @@
 # sandbox hosts + 1 client = 7 rt_HC. LAB_MIXED=0: the old single CPU fleet (10 rt_HC x 16).
 # Full FT of Qwen3.5-9B, lr 2e-6, batch 128, 100 steps, staleness 6.
 #   scripts/port/run_labsel.sh start | status | stop [--drain] [--services] | restart-trainer
+# TRAINER_BACKEND=platoon (default miles): the pool nodes are lent to a miles-tinker backend instead of running the
+# MILES trainer + weight watcher (scripts/port/launch_lab.sh, docs/port/platoon-lend.md); the pool spec needs
+# "msl": {"single_key": true}.
 cd "$(dirname "$0")/../.." || exit 1
 export LAB_MIXED=${LAB_MIXED:-1}
 if [ "$LAB_MIXED" = 1 ]; then
@@ -33,6 +36,7 @@ if [ "$LAB_MIXED" = 1 ]; then
 else
   export HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-$PWD/configs/sandboxhost/msl-fleet-labsel1.json}
 fi
+export TRAINER_BACKEND=${TRAINER_BACKEND:-miles}
 export NAME=${NAME:-labsel1} POOL_SPEC=${POOL_SPEC:-$PWD/configs/pool/msl-pool-labsel1.json}
 # Task copies whose verifier also grades the experiment's submission on the test split (scripts/port/make_accum_tasks.py).
 export TASKS=${TASKS:-/groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum/tasks}
