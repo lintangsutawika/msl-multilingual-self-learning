@@ -367,11 +367,21 @@ def command_limits(requested, now: float, info: dict | None, cap: float | None) 
     return (requested if lim is None else min(float(requested), lim)), None
 
 
+WARN_FINAL_SECONDS = 90
+WARN_FINAL = ("[lab] TIME IS UP: under {seconds} seconds left in this experiment. Do not start another command or "
+              "training run. Your only next action should be `experiments submit <file.csv> --entry <script> "
+              "--hypothesis \"...\" --summary \"...\" --details \"...\" --conclusion \"...\" --tags a,b`.{extra}")
+WARN_FINAL_SEL = ("[lab] TIME IS UP: under {seconds} seconds left. Your only next action should be "
+                  "`experiments nominate ID --reason \"...\"`.")
+
+
 def time_note(info: dict | None, now: float) -> str | None:
     """The note appended to a terminal result once the time warning is due (full once, then a short line)."""
     if not info or info.get("warn", warn_seconds()) <= 0 or now < info["t_end"] - info.get("warn", warn_seconds()):
         return None
     minutes = max(0, int((info["t_end"] - now) // 60))
+    left = info["t_end"] - now
+    final = left <= WARN_FINAL_SECONDS
     extra = ""
     if info.get("kind", "exp") == "exp":
         d = Path(info["dir"]) if info.get("dir") else None
@@ -387,12 +397,12 @@ def time_note(info: dict | None, now: float) -> str | None:
         elif info.get("auto"):
             extra = (" If you do not submit, the lab submits your best validated file for you, without your write-up "
                      "(hypothesis, conclusion).")
-        tmpl = WARN_SHORT if info.get("warned") else WARN_FULL
+        tmpl = WARN_FINAL if final else (WARN_SHORT if info.get("warned") else WARN_FULL)
     else:  # the selector
-        tmpl = ("[lab] About {minutes} minute(s) left: nominate now with `experiments nominate ID --reason \"...\"`."
-                "{extra}")
+        tmpl = WARN_FINAL_SEL if final else (
+            "[lab] About {minutes} minute(s) left: nominate now with `experiments nominate ID --reason \"...\"`.{extra}")
     info["warned"] = True
-    return tmpl.format(minutes=minutes, extra=extra)
+    return tmpl.format(minutes=minutes, extra=extra, seconds=max(0, int(left)))
 
 
 KILLALL = ("kill -9 -1 2>/dev/null; pkill -9 python 2>/dev/null; pkill -9 -f run_agent 2>/dev/null; "
