@@ -16,9 +16,9 @@
 # LATEST into the pool) or platoon (docs/port/platoon-lend.md: the pool's LEND_NODES (default: all) are lent to the run
 # id BACKEND_RUN_ID (default msl-backend-$NAME) with `pool.sh lend`; a miles-tinker backend in external mode trains and
 # pushes disk-delta weights into those engines; the client runs NO weight watcher and its forwarder routes to the lent
-# engines only (FWD_INCLUDE_LENT_TO). The pool spec needs "msl": {"single_key": true}. The backend job itself is C2/C3:
-# BACKEND_SCRIPT=<pbs script> is qsub'd with ROLLOUT_JSON=<trainer run>/rollout.json, else it is a stub (lend
-# and client only). `stop` returns the lent nodes (unlend: base policy reloaded and verified). A trainer run dir is
+# engines only (FWD_INCLUDE_LENT_TO). The pool spec needs "msl": {"single_key": true}. The trainer job is
+# BACKEND_SCRIPT (default scripts/port/backend.pbs: backend + platoon frontend + HF exporter, docs/port/platoon-c3.md;
+# "none": lend and client only). `stop` returns the lent nodes (unlend: base policy reloaded and verified). A trainer run dir is
 # tied to one backend (<trainer run>/BACKEND): switching backends on one run is refused.
 #
 # Required:  POOL_SPEC=<pool.json> (port/pool)   Optional: HPCSB_FLEET_SPEC=<fleet.json> (port/sandbox; unset = the
@@ -116,18 +116,28 @@ unlend_nodes() {
   log "unlend: nodes lent to ${BACKEND_RUN_ID} back to the pool (base policy reloaded + verified)"
   pool_ctl unlend --to "$BACKEND_RUN_ID" --run-dir "${S}/${TRAINER_RUN}" >/dev/null
 }
-# The miles-tinker backend (C2/C3). Stub until it exists: without BACKEND_SCRIPT no trainer job is submitted.
+# The miles-tinker backend + platoon frontend job (scripts/port/backend.pbs, docs/port/platoon-c3.md). It gets the
+# trainer's spool / credit settings exactly as submit_trainer passes them to the MILES trainer. BACKEND_SCRIPT=none:
+# no trainer job (lend + client only; the lent engines serve the base).
 start_backend() {
-  if [ -z "${BACKEND_SCRIPT:-}" ]; then
+  local script="${BACKEND_SCRIPT:-scripts/port/backend.pbs}"
+  if [ "$script" = none ]; then
     TRAINER_JOB=""
-    log "platoon: no BACKEND_SCRIPT (the miles-tinker backend is C2/C3): STUB, no trainer job; the lent engines serve the base"
+    log "platoon: BACKEND_SCRIPT=none: no trainer job; the lent engines serve the base"
     return 0
   fi
-  [ -f "$BACKEND_SCRIPT" ] || { log "BACKEND_SCRIPT $BACKEND_SCRIPT not found"; return 1; }
+  [ -f "$script" ] || { log "BACKEND_SCRIPT $script not found"; return 1; }
   TRAINER_JOB=$(env ROLLOUT_JSON="${S}/${TRAINER_RUN}/rollout.json" BACKEND_RUN_ID="$BACKEND_RUN_ID" RUN_NAME="$TRAINER_RUN" \
-    TRAINER_DIR="${S}/${TRAINER_RUN}" SPOOL_DIR="${S}/${ROLLOUT_RUN}/spool" POOL_SPEC="$POOL_SPEC" \
-    qsub -N "$TRAINER_RUN" -j oe -o logs/ -P "$PROJECT" -q "$QUEUE" -V -v RTYPE=rt_HF -l select=1 -l walltime="$WALLTIME" "$BACKEND_SCRIPT")
-  log "trainer (miles-tinker backend) ${TRAINER_JOB}"
+    TRAINER_DIR="${S}/${TRAINER_RUN}" SPOOL_DIR="${S}/${ROLLOUT_RUN}/spool" POOL_SPEC="$POOL_SPEC" MSL_REPO="$REPO" \
+    SPOOL_EXCLUDE_TASKS="$EXCLUDE" SPOOL_SATURATED="@${SATURATED:-/groups/gai51740/aci18914wh/msl/base/saturated_tasks_dojo.json}" \
+    SPOOL_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" METRIC_DIRECTIONS="$D" \
+    NUM_ROLLOUT="${NUM_ROLLOUT:-40}" ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-64}" GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-64}" \
+    LR="${LR:-2e-6}" KL_COEF="${KL_COEF:-0.01}" SPOOL_MAX_STALENESS="${SPOOL_MAX_STALENESS:-4}" SPOOL_REWARD="${SPOOL_REWARD:-lab}" \
+    SPOOL_TRUNC_REWARD=none SPOOL_EPISODE_BUDGET=0 SPOOL_MAX_TOKENS="${SPOOL_MAX_TOKENS:-131072}" WALLTIME="$WALLTIME" \
+    SPOOL_LOSS_NORM="${SPOOL_LOSS_NORM:-experiment}" SPOOL_VERSION_SHIFT="${SPOOL_VERSION_SHIFT:--1}" \
+    ${SEED:+SEED="$SEED"} \
+    qsub -N "$TRAINER_RUN" -j oe -o logs/ -P "$PROJECT" -q "$QUEUE" -V -v RTYPE=rt_HF -l select=1 -l walltime="$WALLTIME" "$script")
+  log "trainer (miles-tinker backend + platoon frontend) ${TRAINER_JOB}"
 }
 check_backend_marker() {
   local m="${S}/${TRAINER_RUN}/BACKEND"
@@ -225,7 +235,7 @@ EOS
   # Auto-stop (default on, AUTO_STOP=0 to keep the services): when the trainer job ends, stop the client, the pool
   # and the fleet, so 3 GPU nodes and the CPU hosts do not idle after training (lab run 1 idled ~10 h).
   if [ "${AUTO_STOP:-1}" = 1 ] && [ -z "${TRAINER_JOB:-}" ]; then
-    log "auto-stop off: no trainer job (platoon stub); stop with: NAME=$NAME TRAINER_BACKEND=platoon $0 stop --services"
+    log "auto-stop off: no trainer job (BACKEND_SCRIPT=none); stop with: NAME=$NAME TRAINER_BACKEND=platoon $0 stop --services"
   elif [ "${AUTO_STOP:-1}" = 1 ]; then
     (setsid nohup env NAME="$NAME" POOL_SPEC="$POOL_SPEC" HPCSB_FLEET_SPEC="${HPCSB_FLEET_SPEC:-}" HPCSB_FLEET_SPEC_GPU="${HPCSB_FLEET_SPEC_GPU:-}" bash "$0" _autostop        >> "${S}/${ROLLOUT_RUN}/autostop.log" 2>&1 < /dev/null &)
     log "auto-stop: services stop when trainer ${TRAINER_JOB} ends (log ${S}/${ROLLOUT_RUN}/autostop.log)"
