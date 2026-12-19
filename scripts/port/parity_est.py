@@ -158,7 +158,7 @@ for p in passes:
         else:
             s["A_diff"] += 1
     s["trained_rows_today"] = len(today_seg)
-    s["frontier_conflicts"] = len(src[p].frontier_conflicts)
+    s["frontier"] = "estimator-side (each experiment own snapshot)"
     res["passes"][p] = dict(sorted(s.items()))
 
 # Explain the ready-pass differences: what changed between first readiness and today's first claim.
