@@ -255,8 +255,6 @@ start() {
     submit_trainer
   fi
   # 3. Client (CPU): forwarder -> pool, weight watcher (LATEST -> pool), dispatcher (lab rounds) -> fleet.
-  # The external agent refuses model calls without token ids (tokens on): its forwarder must pass them through.
-  [ "${DISPATCH_AGENT_KIND:-installed}" = external ] && export FWD_PASS_IDS=1
   CLIENT_JOB=$(env DISPATCH_EXCLUDE="$EXCLUDE" SANDBOX=hpcsb DISPATCH_LAB=1 LAB_K="${LAB_K:-4}" LAB_M="${LAB_M:-4}" \
     LAB_EXP_MAX_ITER="${LAB_EXP_MAX_ITER:-200}" LAB_EXP_MAX_SECONDS="${LAB_EXP_MAX_SECONDS:-3600}" LAB_MEMORY_MB="${LAB_MEMORY_MB:-65536}" LAB_DIRECTIONS="$D" \
     RUN_NAME="$ROLLOUT_RUN" DISPATCH_STOP_AFTER_VALIDATES=0 DISPATCH_TASKS="${DISPATCH_TASKS:-all}" DISPATCH_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" DISPATCH_SHUFFLE=1 \

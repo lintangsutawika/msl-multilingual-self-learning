@@ -59,6 +59,7 @@ from src.rollout import lab_runner as lr  # noqa: E402
 from . import atif  # noqa: E402
 from .bridge import Bridge, BridgeClosed  # noqa: E402
 from .capture import CallSink, CapturingLLM  # noqa: E402
+from .capture import CAPTURE_REQUEST  # noqa: E402
 from .record_store import RecordStore  # noqa: E402
 from .remote_file_editor import RemoteFileEditorExecutor  # noqa: E402
 from .remote_tmux import RemoteTerminalExecutor, SandboxTmux, terminal_tool  # noqa: E402
@@ -406,6 +407,8 @@ class LabRun:
               "timeout": float(self.cfg.get("LLM_TIMEOUT") or 60)}
         if self.cfg.get("LLM_TEMPERATURE"):
             kw["temperature"] = float(self.cfg["LLM_TEMPERATURE"])
+        if self.tokens:  # token capture: ask the forwarder for this call's ids, logprobs and version (per request)
+            kw["litellm_extra_body"] = dict(CAPTURE_REQUEST)
         llm = CapturingLLM(**kw).attach(sink, tokens=self.tokens)
         env = None
         if exp:

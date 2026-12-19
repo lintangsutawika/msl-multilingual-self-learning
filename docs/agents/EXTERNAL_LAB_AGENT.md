@@ -384,7 +384,7 @@ What the code is (and where it differs from §2-§12):
 - The conversation workspace is the sandbox path (it is in the file editor's tool description); LocalConversation's
   host `mkdir` of it is skipped for registered sandbox dirs. `OH_PERSISTENCE_DIR` is set to an empty dir before
   OpenHands is imported (ABCI's `~/.openhands` exists).
-- Sessions are `<trial>.<tag>` (§9 note); the forwarder's `FWD_PASS_IDS=1` keys shadow spool records by the response
+- Sessions are `<trial>.<tag>` (§9 note); a request that asks for its ids (per request; formerly `FWD_PASS_IDS=1`) keys shadow spool records by the response
   id, which is the trajectory step's `call_id`, so trajectories and spool join call by call.
 - The dispatcher (`DISPATCH_AGENT_KIND=external`) passes the key as `MSL_LLM_API_KEY` only; with the record it writes
   `lab_index` / `sel_index` from the trajectory's `extra.lab.t` after the trial.

@@ -1,6 +1,6 @@
 """Exact tokens of every model call, captured in the harness (docs/agents/EXTERNAL_LAB_AGENT.md §5.1-5.2).
 
-The forwarder (src/relay/node_forwarder.py, FWD_PASS_IDS=1) asks SGLang for logprobs + prompt / response token ids
+The forwarder (src/relay/node_forwarder.py; per request: CAPTURE_REQUEST) asks SGLang for logprobs + prompt / response token ids
 and passes them through, with the weight version it decided stamped as metadata.msl. litellm keeps unknown choice
 keys in choices[i].provider_specific_fields (prompt_token_ids, response_token_ids), keeps choices[i].logprobs and
 sets unknown top-level keys (metadata) as attributes of the ModelResponse.
@@ -118,6 +118,11 @@ def call_record(resp: Any, *, usage_id: str, tokens: bool = True, t0: float | No
     return rec
 
 
+# What a capturing call asks the forwarder for, per request (litellm_extra_body). NOT return_token_ids: OpenHands'
+# Agent._maybe_emit_vllm_tokens would then read vLLM's response layout and raise on SGLang's.
+CAPTURE_REQUEST = {"return_prompt_token_ids": True, "logprobs": True}
+
+
 class CallSink:
     """A conversation's call records, in completion order (thread-safe). on_call(n) after every record."""
 
@@ -134,7 +139,8 @@ class CallSink:
             n = len(self.calls)
             if n == 1 and self.require_ids and not (rec.get("ids_logprobs_aligned") and rec.get("prompt_token_ids")):
                 self.fatal = ("token capture is on but the first model call carries no aligned token ids / logprobs "
-                              "(is the forwarder's FWD_PASS_IDS=1 set, and does the engine return them?)")
+                              "(does the request ask for them -- litellm_extra_body return_prompt_token_ids -- and does the engine "
+                              "return them?)")
         for fn in self.listeners:
             try:
                 fn(rec)
