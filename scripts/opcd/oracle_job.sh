@@ -22,6 +22,20 @@ export APPTAINER_TMPDIR=$HPC_SANDBOX_SCRATCH/tmp SINGULARITY_TMPDIR=$HPC_SANDBOX
 export PYTHONPATH=$REPO
 export TRIAL_TIMEOUT=${TRIAL_TIMEOUT:-5400}
 ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
+# The sandboxes inherit this process's umask; the PBS default (027) leaves files that root creates in a trial (harbor's
+# `chmod +x solve.sh` included: +x honours the umask) unreadable / unexecutable for the task's agent user (65534).
+# Docker's default is 022.
+umask 022
+chmod 700 "$OUTR"
+if [ "${BUILD_PREPARED:-0}" = 1 ]; then   # prepared SIFs (agent + verifier) for these tasks first
+  export HPCSB_PREPARED_DIR=${PREP:-/groups/gai51740/aci18914wh/msl/hpc-sandbox-images/prepared-tbs}
+  PREP=$HPCSB_PREPARED_DIR bash scripts/opcd/build_tbs_prepared.sh
+fi
+if [ "${STAGE_TASKS:-0}" = 1 ]; then   # private node-local copy, world-readable inside (the dataset is mode 600/700)
+  S=${PBS_LOCALDIR:-/tmp}/opcd-tasks-$$; mkdir -p "$S"; chmod 700 "$S"; : > "$S.list"
+  while read -r T; do [ -z "$T" ] && continue; cp -r "$T" "$S/"; echo "$S/$(basename "$T")" >> "$S.list"; done < "$TASKS_FILE"
+  chmod -R a+rX "$S"/*; chmod 700 "$S"; TASKS_FILE=$S.list
+fi
 echo "[opcd-oracle $(date +%T)] $RUN: $(grep -c . "$TASKS_FILE") tasks x [$AGENTS], par ${PAR:-8}, node $(hostname), nproc $(nproc)"
 run_one() {
   local T=${1%/} a=$2 n t0 rc

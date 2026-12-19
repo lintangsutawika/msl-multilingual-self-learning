@@ -85,6 +85,12 @@ def survey(task: Path) -> dict:
         "artifacts": cfg.get("artifacts") or [], "env_files_mb": round(files_mb, 2),
         "agent_df": dockerfile(task / "environment" / "Dockerfile"), "verifier_df": dockerfile(tests / "Dockerfile"),
         "oracle": (task / "solution" / "solve.sh").is_file(), "reward": reward_kind(tests),
+        "public_dev_labels": any(re.search(r"(truth|expected|answer|label|reference)", f.name, re.I)
+                                 for f in (task / "environment" / "files").rglob("*") if f.is_file()),
+        "public_examples_dir": (task / "environment" / "files" / "examples").is_dir(),
+        "rerun_heldout": bool(re.search(r"re-?run|held-?out|hidden", (task / "instruction.md").read_text(errors="replace"), re.I))
+                         if (task / "instruction.md").is_file() else None,
+        "grader_harness": (tests / "trusted" / "submission_harness.py").is_file(),
         "runtime_namespaces": (json.loads((tests / "runtime.json").read_text()).get("namespaces")
                                if (tests / "runtime.json").is_file() else None),
     }
@@ -118,7 +124,8 @@ def main() -> None:
     C = collections.Counter
     keys = ["domain", "schema", "agent_timeout", "verifier_timeout", "verifier_mode", "agent_user", "verifier_user",
             "cpus", "mem_mb", "gpus", "network", "v_network", "v_cpus", "v_mem_mb", "v_gpus", "oracle", "reward",
-            "runtime_namespaces", "docker_image", "build_timeout"]
+            "runtime_namespaces", "docker_image", "build_timeout",
+            "public_dev_labels", "public_examples_dir", "rerun_heldout", "grader_harness"]
     for k in keys:
         table(k, C(str(r.get(k)) for r in rows))
     table("agent FROM", C(r["agent_df"].get("from") for r in rows))
