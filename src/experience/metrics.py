@@ -59,7 +59,7 @@ def run_metrics(store, run: str) -> dict:
     reclaimed = db.execute("SELECT COUNT(*) FROM claims WHERE run=? AND n_claims>1", (run,)).fetchone()[0]
     queue = [dict(zip(("consumer", "at", "ready", "claimed_live", "policy_version"), r)) for r in db.execute(
         "SELECT consumer, at, ready, claimed_live, policy_version FROM queue_samples WHERE run=? ORDER BY at", (run,))]
-    return {"run": run, "experiences_by_status": by_status,
+    return {"run": run, "policy_version": store.run_view(run)["policy_version"], "experiences_by_status": by_status,
             "finished_per_hour": [{"hour": h * 3600, "n": n} for h, n in sorted(per_hour.items())],
             "finished_to_ready_s": _q(f2r), "ready_to_claimed_s": _q(r2c), "claims": claims,
             "reclaimed": reclaimed, "queue": queue}

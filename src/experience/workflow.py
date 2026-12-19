@@ -106,7 +106,8 @@ class ExperienceWorkflow(GroupRolloutWorkflow):
                  token_file: str | None = None, consumer: str = "platoon", version_shift: int | None = None,
                  max_staleness: int | None = None, critic_only_steps: int = 0, max_tokens: int = 262144,
                  loss_norm: str = "platoon", prefetch: int = 4, lease_s: float = 1800.0, take_wait_s: float = 30.0,
-                 shared_payload: bool = True, kinds: list[str] | None = None, client: Any = None,
+                 shared_payload: bool = True, kinds: list[str] | None = None, prefer_kinds: list[str] | None = None,
+                 client: Any = None,
                  heartbeat: bool = True, **kw):
         super().__init__(*args, **kw)
         if loss_norm not in ("platoon", "experiment"):
@@ -117,7 +118,7 @@ class ExperienceWorkflow(GroupRolloutWorkflow):
         self.run_id = experience_run or getattr(self.client, "run", None)
         self.consumer, self.max_tokens, self.loss_norm = consumer, int(max_tokens), loss_norm
         self.prefetch, self.lease_s, self.take_wait_s = max(1, int(prefetch)), float(lease_s), float(take_wait_s)
-        self.shared_payload, self.kinds = shared_payload, kinds
+        self.shared_payload, self.kinds, self.prefer_kinds = shared_payload, kinds, prefer_kinds
         info = self.client.run_info()
         cfg = info["config"]
         for name, mine in (("version_shift", version_shift), ("max_staleness", max_staleness),
@@ -210,7 +211,8 @@ class ExperienceWorkflow(GroupRolloutWorkflow):
                     row = json.loads(line)
                 except Exception:
                     continue
-                for rec in ((row.get("loop_state") or {}).get("credit") or {}).values():
+                credit = row.get("credit") or (row.get("loop_state") or {}).get("credit") or {}  # rows are flat
+                for rec in credit.values():
                     mine = ((rec or {}).get("state") or {}).get(STATE_KEY) or {}
                     if mine.get("consumer") == self.consumer and mine.get("run") == self.run_id:
                         before = len(self._consumed_sent)
@@ -244,7 +246,8 @@ class ExperienceWorkflow(GroupRolloutWorkflow):
             while not self._queue:
                 t0 = time.monotonic()
                 got = await asyncio.to_thread(self.client.take, self.consumer, self.prefetch, self.version,
-                                              self.kinds, self.take_wait_s, None, None, False, self.lease_s)
+                                              self.kinds, self.take_wait_s, None, None, False, self.lease_s,
+                                              self.prefer_kinds)
                 rtt = time.monotonic() - t0
                 for m in got:
                     m["_claim_rtt"] = rtt

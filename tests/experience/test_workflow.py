@@ -119,7 +119,7 @@ def test_handshake_refuses_mismatch(setup):
 def _checkpoint(wf, path: Path):
     """What platoon's full checkpoint appends: a row whose loop_state carries the estimators' state."""
     row = {"name": f"ckpt{len(path.read_text().splitlines()) if path.exists() else 0}",
-           "loop_state": {"credit": credit_states(wf)}}
+           "credit": credit_states(wf)}   # platoon's rows are flat: loop_state's keys at the top level
     with open(path, "a") as fh:
         fh.write(json.dumps(row) + "\n")
     return row
@@ -149,7 +149,7 @@ def test_crash_resume_no_double_no_loss(setup):
     trained = trained[:2]
     wf2 = make_wf(c, tmp / "ckpts", version=3, prefetch=2)
     wf2.entry_credit = {None: FixedCredit(options={"default": 1.0})}
-    load_credit_states(wf2, saved["loop_state"]["credit"])
+    load_credit_states(wf2, saved["credit"])
     seen = []
     for _ in range(4):
         o = asyncio.run(wf2.arun_episode({"task_id": "x"}))

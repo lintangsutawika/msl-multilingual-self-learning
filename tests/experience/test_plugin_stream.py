@@ -95,10 +95,10 @@ def test_plugin_plain(client, tmp_path):
 
 
 def test_plugin_backfills_from_trial_dir(client, tmp_path):
+    pytest.importorskip("harbor")
     from src.lab_credit.trials import to_trajectory
     from src.experience.harbor_plugin import backfill
 
-    pytest.importorskip("harbor")
     tdir = tmp_path / "trials" / "trialB" / "h1"
     (tdir / "agent" / "trajectories").mkdir(parents=True)
     cs = [dict(c, trial="trialB") for c in calls()]

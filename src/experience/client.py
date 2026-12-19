@@ -85,9 +85,9 @@ class ExperienceClient:
 
     def take(self, consumer: str, n: int = 1, policy_version: int | None = None, kinds=None, wait_s: float = 0.0,
              now: float | None = None, exps: list[str] | None = None, tokens: bool = False,
-             lease_s: float = 1800.0) -> list[dict]:
+             lease_s: float = 1800.0, prefer_kinds=None) -> list[dict]:
         body = {"consumer": consumer, "n": n, "policy_version": policy_version, "kinds": kinds, "wait_s": wait_s,
-                "now": now, "exps": exps, "tokens": tokens, "lease_s": lease_s}
+                "now": now, "exps": exps, "tokens": tokens, "lease_s": lease_s, "prefer_kinds": prefer_kinds}
         return self._call("POST", f"/v1/runs/{self.run}/take", json=body)
 
     def consumed(self, consumer: str, exps: list[str]) -> dict:
@@ -154,8 +154,10 @@ class LocalClient:
 
     def take(self, consumer: str, n: int = 1, policy_version: int | None = None, kinds=None, wait_s: float = 0.0,
              now: float | None = None, exps: list[str] | None = None, tokens: bool = False,
-             lease_s: float = 1800.0) -> list[dict]:
+             lease_s: float = 1800.0, prefer_kinds=None) -> list[dict]:
         kw = dict(policy_version=policy_version, kinds=kinds, now=now, tokens=tokens, lease_s=lease_s)
+        if exps is None:
+            kw["prefer_kinds"] = prefer_kinds
         if exps is not None:
             return self.store.take(self.run, consumer, exps=exps, **kw)
         return self.store.wait_take(self.run, consumer, n, wait_s, **kw)

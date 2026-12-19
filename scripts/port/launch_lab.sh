@@ -143,6 +143,46 @@ start_backend() {
     qsub -N "$TRAINER_RUN" -j oe -o logs/ -P "$PROJECT" -q "$QUEUE" -V -v RTYPE=rt_HF -l select=1 -l walltime="$WALLTIME" "$script")
   log "trainer (miles-tinker backend + platoon frontend) ${TRAINER_JOB}"
 }
+# --- EXPERIENCE=1 (opt-in; docs/agents/EXPERIENCE_AND_CREDIT.md): the experience service replaces the spool ----------
+# The service (its own always-on rt_HC job over EXPERIENCE_STORE; started if not up) gets the run rollout-$NAME; the
+# external agent (DISPATCH_AGENT_KIND=external) streams its calls there and the Harbor plugin posts outcomes; the
+# backend job runs src.experience.frontend (ExperienceWorkflow + EXPERIENCE_CREDIT, default engine) as FRONTEND_CMD.
+EXP_PY="${EXPERIENCE_PY:-/home/aci18914wh/hf-dev/train/platoon-msl-venv/bin/python}"
+EXP_STORE="${EXPERIENCE_STORE:-/groups/gai51740/aci18914wh/msl/experience/${NAME}}"
+start_experience() {
+  [ "${EXPERIENCE:-0}" = 1 ] || return 0
+  [ "$TRAINER_BACKEND" = platoon ] || { log "EXPERIENCE=1 needs TRAINER_BACKEND=platoon"; return 1; }
+  [ "${DISPATCH_AGENT_KIND:-installed}" = external ] || { log "EXPERIENCE=1 needs DISPATCH_AGENT_KIND=external"; return 1; }
+  mkdir -p "$EXP_STORE"
+  if ! PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.admin wait --store "$EXP_STORE" --timeout 5 >/dev/null 2>&1; then
+    EXPERIENCE_JOB=$(qsub -N "exp-${NAME}" -j oe -o logs/ -P "$PROJECT" -q "$QUEUE" -v RTYPE=rt_HC,EXPERIENCE_STORE="$EXP_STORE",MSL_REPO="$REPO" \
+      -l select=1 -l walltime="${EXPERIENCE_WALLTIME:-72:00:00}" scripts/experience/service.pbs)
+    log "experience service job ${EXPERIENCE_JOB} (store $EXP_STORE)"
+  fi
+  local url ms win
+  url=$(PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.admin wait --store "$EXP_STORE" --timeout "${EXPERIENCE_WAIT:-1800}") \
+    || { log "experience service not up"; return 1; }
+  ms="${SPOOL_MAX_STALENESS:-4}"; win="${SPOOL_LAB_WINDOW:-$ms}"
+  local cfg
+  cfg=$(printf '{"version_shift": %s, "max_staleness": %s, "ready_policy": "lab_peers", "ready_options": {"window": %s, "min_peers": %s, "peer_timeout": %s}, "kinds": ["experiment", "selector"]}' \
+    "${SPOOL_VERSION_SHIFT:--1}" "$ms" "$win" "${SPOOL_LAB_MIN_PEERS:-2}" "${SPOOL_LAB_PEER_TIMEOUT:-10800}")
+  local tok
+  tok=$(PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.admin create --store "$EXP_STORE" --run "$ROLLOUT_RUN" --config "$cfg") \
+    || { log "experience run $ROLLOUT_RUN not created"; return 1; }
+  # the credit layer's settings for the plugin (outcomes) and the engine estimator: today's trainer settings
+  local labenv="${S}/${ROLLOUT_RUN}/experience-lab-env.json"
+  mkdir -p "${S}/${ROLLOUT_RUN}"
+  env SPOOL_TRIALS_DIR="${S}/${ROLLOUT_RUN}/trials" SPOOL_RECORDS_DIR="${S}/${ROLLOUT_RUN}/records" \
+    SPOOL_LAB_INDEX_DIR="${S}/${ROLLOUT_RUN}/lab_index" SPOOL_SEL_DIR="${S}/${ROLLOUT_RUN}/selections" \
+    SPOOL_DIR="${S}/${ROLLOUT_RUN}/spool" SPOOL_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" METRIC_DIRECTIONS="$D" SPOOL_SOURCE=trials \
+    SPOOL_EXCLUDE_TASKS="$EXCLUDE" SPOOL_MAX_STALENESS="$ms" SPOOL_VERSION_SHIFT="${SPOOL_VERSION_SHIFT:--1}" \
+    SPOOL_MAX_TOKENS="${SPOOL_MAX_TOKENS:-$SPOOL_MAX_TOKENS_DEFAULT}" \
+    python3 -c 'import json, os, sys; json.dump({k: v for k, v in os.environ.items() if k.startswith(("SPOOL_", "LAB_VALIDATE")) or k in ("SCORE_KEYS_DIR", "METRIC_DIRECTIONS")}, open(sys.argv[1], "w"), indent=1)' "$labenv"
+  export DISPATCH_EXPERIENCE_URL="$url" DISPATCH_EXPERIENCE_RUN="$ROLLOUT_RUN" DISPATCH_EXPERIENCE_TOKEN_FILE="$tok" DISPATCH_EXPERIENCE_LAB_ENV="$labenv"
+  export EXPERIENCE_URL="$url" EXPERIENCE_RUN="$ROLLOUT_RUN" EXPERIENCE_TOKEN_FILE="$tok" EXPERIENCE_LAB_ENV="$labenv"
+  export FRONTEND_CMD="${EXP_PY} -m src.experience.frontend --run-dir \$TRAINER_DIR/backend"
+  log "experience: $url run $ROLLOUT_RUN (credit ${EXPERIENCE_CREDIT:-engine}); lab env $labenv"
+}
 check_backend_marker() {
   local m="${S}/${TRAINER_RUN}/BACKEND"
   if [ -s "$m" ] && [ "$(cat "$m")" != "$TRAINER_BACKEND" ]; then
@@ -206,6 +246,7 @@ start() {
   # 2. Trainer. miles: unchanged scripts/trainer.sh (reads the client's spool, publishes LATEST). platoon: lend the
   #    pool nodes first (out of the router, drained, checked), then the backend attaches to them.
   local watch_env=(LATEST_FILE="${S}/${TRAINER_RUN}/LATEST")
+  start_experience || exit 1
   if [ "$TRAINER_BACKEND" = platoon ]; then
     lend_nodes || { log "lend failed; see ${S}/${TRAINER_RUN}/rollout.json"; exit 1; }
     start_backend || { unlend_nodes || true; exit 1; }
@@ -235,6 +276,9 @@ POOL_SPEC=${POOL_SPEC}
 HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-}
 HPCSB_FLEET_SPEC_GPU=${HPCSB_FLEET_SPEC_GPU:-}
 STARTED=$(date -Is)
+EXPERIENCE=${EXPERIENCE:-0}
+EXPERIENCE_JOB=${EXPERIENCE_JOB:-}
+EXP_STORE=${EXP_STORE}
 EOS
   # Auto-stop (default on, AUTO_STOP=0 to keep the services): when the trainer job ends, stop the client, the pool
   # and the fleet, so 3 GPU nodes and the CPU hosts do not idle after training (lab run 1 idled ~10 h).
@@ -299,7 +343,12 @@ stop() {
     fi
     unlend_nodes || log "unlend failed: the nodes stay lent (see ${S}/${TRAINER_RUN}/rollout.json); retry: POOL_SPEC=$POOL_SPEC scripts/port/pool.sh unlend --to $BACKEND_RUN_ID"
   fi
+  if [ "${EXPERIENCE:-0}" = 1 ]; then  # the run's pipeline metrics, while the service is up
+    PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.admin metrics --store "$EXP_STORE" --run "$ROLLOUT_RUN" \
+      --out "${S}/${ROLLOUT_RUN}/experience-metrics.json" >/dev/null 2>&1 && log "experience metrics: ${S}/${ROLLOUT_RUN}/experience-metrics.json"
+  fi
   if [ "$services" = 1 ]; then
+    [ -n "${EXPERIENCE_JOB:-}" ] && { qdel "$EXPERIENCE_JOB" 2>/dev/null && log "qdel experience service ${EXPERIENCE_JOB}"; }
     pool_ctl stop || true
     [ -n "${HPCSB_FLEET_SPEC:-}" ] && { fleet_ctl stop || true; }
     [ -n "${HPCSB_FLEET_SPEC_GPU:-}" ] && { FLEET_SPEC="$HPCSB_FLEET_SPEC_GPU" fleet_ctl stop || true; }

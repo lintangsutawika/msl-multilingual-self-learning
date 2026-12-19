@@ -40,7 +40,10 @@ def create_app(store: Store) -> FastAPI:
 
     @app.get("/v1/health")
     def health() -> dict:
-        return {"ok": True, "runs": len(store.runs), "experiences": len(store.exps)}
+        with store.lock:
+            runs = store.db.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+            exps = store.db.execute("SELECT COUNT(*) FROM experiences").fetchone()[0]
+        return {"ok": True, "runs": runs, "experiences": exps}
 
     @app.post("/v1/runs")
     def create_run(body: dict = Body(...), authorization: str | None = Header(None)) -> dict:
@@ -111,6 +114,7 @@ def create_app(store: Store) -> FastAPI:
                                   lease_s=float(body.get("lease_s", 1800.0)))
         if body.get("exps") is not None:
             return store.take(run, body["consumer"], exps=list(body["exps"]), **kw)
+        kw["prefer_kinds"] = body.get("prefer_kinds")
         return store.wait_take(run, body["consumer"], int(body.get("n", 1)), float(body.get("wait_s", 0)), **kw)
 
     @app.post("/v1/runs/{run}/consumed")
@@ -171,12 +175,11 @@ def main(argv=None) -> int:
     store = Store(a.store, fsync=not a.no_fsync)
     host = socket.gethostbyname(socket.gethostname()) if a.host == "0.0.0.0" else a.host
     info = {"url": f"http://{host}:{a.port}", "pid": os.getpid(), "started_at": time.time(),
-            "experiences": len(store.exps)}
+            "host": socket.gethostname()}
     tmp = Path(a.store) / ".service.json.tmp"
     tmp.write_text(json.dumps(info))
     os.replace(tmp, Path(a.store) / "service.json")
-    print(f"[experience] {info['url']} store {a.store}: {len(store.runs)} runs, {len(store.exps)} experiences",
-          flush=True)
+    print(f"[experience] {info['url']} store {a.store}", flush=True)
     import threading
 
     from .metrics import QUEUE_SAMPLE_S, sample_queue

@@ -132,7 +132,8 @@ class Storage:
     def read_steps(self, run: str, exp: str) -> list[dict]: ...
     def view(self, run: str, exp: str, tokens: bool = False) -> dict: ...
     def experiences(self, run: str, task=None, kind=None, status=None, finished_before=None) -> list[dict]: ...
-    def ready(self, run: str, consumer: str, policy_version=None, now=None, kinds=None) -> list[str]: ...
+    def ready(self, run: str, consumer: str, policy_version=None, now=None, kinds=None,
+              prefer_kinds=None) -> list[str]: ...
     def take(self, run: str, consumer: str, n: int = 1, **kw) -> list[dict]: ...
     def renew(self, run: str, consumer: str, lease_s: float = DEFAULT_LEASE_S) -> int: ...
     def release(self, run: str, consumer: str, keep: Iterable[str] = ()) -> int: ...
@@ -496,7 +497,8 @@ class SqliteStore(Storage):
             return False
         return policy_version - eff_version(max_wv, cfg["version_shift"], cfg["critic_only_steps"]) > int(ms)
 
-    def ready(self, run: str, consumer: str, policy_version=None, now=None, kinds=None) -> list[str]:
+    def ready(self, run: str, consumer: str, policy_version=None, now=None, kinds=None,
+              prefer_kinds=None) -> list[str]:
         """Experiences this consumer may claim now, oldest first call first: a scored outcome, steps without a capture
         gap, not claimed by it, not wholly stale, and the run's ready policy. Marks ready_at the first time."""
         now = time.time() if now is None else now
@@ -515,14 +517,17 @@ class SqliteStore(Storage):
             if cfg["ready_policy"] == "lab_peers" and kind == "experiment" and not self._lab_ready(run, exp, task, t,
                                                                                                    fin, now):
                 continue
-            out.append(exp)
+            out.append((kind, exp))
             if ready_at is None:
                 mark.append(exp)
         if mark:
             with self._tx() as db:
                 db.executemany("UPDATE experiences SET ready_at=?, status='ready' WHERE run=? AND exp=? AND ready_at IS NULL",
                                [(now, run, x) for x in mark])
-        return out
+        prefer = list(prefer_kinds or ())
+        if prefer:  # e.g. selectors first: a short smoke trains them (stable: oldest first within a rank)
+            out.sort(key=lambda ke: prefer.index(ke[0]) if ke[0] in prefer else len(prefer))
+        return [x for _, x in out]
 
     def _clock(self, run: str, now) -> float:
         if now is not None and self.run(run)["config"]["clock"] != "client":
@@ -530,7 +535,8 @@ class SqliteStore(Storage):
         return time.time() if now is None else float(now)
 
     def take(self, run: str, consumer: str, n: int = 1, policy_version=None, kinds=None, now=None,
-             exps: list[str] | None = None, tokens: bool = False, lease_s: float = DEFAULT_LEASE_S) -> list[dict]:
+             exps: list[str] | None = None, tokens: bool = False, lease_s: float = DEFAULT_LEASE_S,
+             prefer_kinds=None) -> list[dict]:
         """Claim up to n ready experiences (or exactly the listed ones: replays) for this consumer: a lease of lease_s
         seconds (wall clock), one live claim per experience. Returns manifests (manifest())."""
         with self.lock:
@@ -540,7 +546,7 @@ class SqliteStore(Storage):
                 if pv is None or policy_version > pv:
                     self.set_version(run, policy_version)
             if exps is None:
-                pick = self.ready(run, consumer, policy_version, now, kinds)[: max(0, int(n))]
+                pick = self.ready(run, consumer, policy_version, now, kinds, prefer_kinds)[: max(0, int(n))]
             else:
                 bad = [x for x in exps if not self.db.execute("SELECT 1 FROM experiences WHERE run=? AND exp=?",
                                                               (run, x)).fetchone()
