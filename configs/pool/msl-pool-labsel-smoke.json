@@ -35,7 +35,13 @@
   }
  },
  "msl": {
-  "router_api_key": false
+  "router_api_key": false,
+  "request_defaults": {
+   "temperature": 1.0,
+   "top_p": 0.95,
+   "top_k": 20,
+   "min_p": 0.0
+  }
  },
  "_comment": "labsel smoke (scripts/port/run_labsel_smoke.sh): 1 rt_HF node x 8 TP1 engines."
 }
