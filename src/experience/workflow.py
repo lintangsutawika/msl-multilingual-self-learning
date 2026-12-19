@@ -114,6 +114,14 @@ class ExperienceWorkflow(GroupRolloutWorkflow):
             raise ValueError(f"loss_norm {loss_norm!r}: platoon | experiment")
         if loss_norm == "experiment" and os.environ.get("PLATOON_EXPERIMENT_NORM") != "1":
             raise RuntimeError("loss_norm experiment needs the patched platoon and PLATOON_EXPERIMENT_NORM=1")
+        if client is None and not experience_url:
+            # platoon also builds the phase-"eval" workflow from eval_workflow_kwargs (none here): an inert workflow
+            # that never claims (the run has no evaluation phase on this path)
+            self.inert, self.client, self.run_id = True, None, None
+            self.consumer, self.version = consumer, 0
+            self._entry_credit = {}
+            return
+        self.inert = False
         self.client = client or ExperienceClient.from_options(experience_url, experience_run, token_file)
         self.run_id = experience_run or getattr(self.client, "run", None)
         self.consumer, self.max_tokens, self.loss_norm = consumer, int(max_tokens), loss_norm
@@ -223,7 +231,7 @@ class ExperienceWorkflow(GroupRolloutWorkflow):
     # ---- versions -------------------------------------------------------------------------------------------------
     def publish_model_binding(self, sampling_client, version: int, *, policy: str | None = None) -> None:
         super().publish_model_binding(sampling_client, version, policy=policy)
-        if policy is None:
+        if policy is None and not self.inert:
             self.version = int(version)
             try:
                 self.client.set_version(self.version)
@@ -256,6 +264,8 @@ class ExperienceWorkflow(GroupRolloutWorkflow):
             return self._queue.popleft()
 
     async def arun_episode(self, data: dict):
+        if self.inert:
+            raise RuntimeError("ExperienceWorkflow without a service (the eval phase's): it claims nothing")
         m = await self._claim()
         exp = m["exp"]
         self._taken[exp] = m

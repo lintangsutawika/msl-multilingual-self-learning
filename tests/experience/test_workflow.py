@@ -161,3 +161,13 @@ def test_crash_resume_no_double_no_loss(setup):
     _checkpoint(wf2, ck)
     wf2.scan_checkpoints({})
     assert all(s.claim("r", "platoon", x)["status"] == "consumed" for x in exps)
+
+
+def test_eval_phase_workflow_is_inert():
+    """platoon builds an eval-phase workflow from eval_workflow_kwargs (none on this path): it must construct."""
+    wf = ExperienceWorkflow(rollout_fn=None, get_task_fn=None, config=WorkflowConfig(group_size=1),
+                            model_info=SimpleNamespace(llm=SimpleNamespace(version=0)), stats_scope="eval")
+    assert wf.inert
+    wf.publish_model_binding(None, 3)
+    with pytest.raises(RuntimeError):
+        asyncio.run(wf.arun_episode({"task_id": "x"}))
