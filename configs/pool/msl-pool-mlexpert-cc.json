@@ -43,12 +43,14 @@
    "top_k": 20,
    "min_p": 0.0,
    "presence_penalty": 1.5,
+   "repetition_penalty": 1.0,
    "chat_template_kwargs": {
-    "preserve_thinking": true
+    "preserve_thinking": true,
+    "enable_thinking": true
    }
   },
   "llm_timeout": 300
  },
- "_comment": "InternScience/MLExpert (Qwen3.6-35B-A3B fine-tune, arXiv 2610.22344) pool for the Claude Code harness (scripts/port/eval_lite_cc.sh): MLExpert model-card serving and sampling -- reasoning parser qwen3, tool-call parser qwen3_coder, context 262144, temperature 1.0 / top_p 0.95 / top_k 20 / min_p 0 / presence_penalty 1.5 (request_defaults, applied by the forwarder to every call)",
+ "_comment": "InternScience/MLExpert (Qwen3.6-35B-A3B fine-tune, arXiv 2610.22344) pool for the Claude Code harness (scripts/port/eval_lite_cc.sh): MLExpert model-card serving and sampling -- reasoning parser qwen3, tool-call parser qwen3_coder, context 262144, temperature 1.0 / top_p 0.95 / top_k 20 / min_p 0 / presence_penalty 1.5 / repetition_penalty 1.0, thinking on (model card inference_profiles.json, thinking profile) (request_defaults, applied by the forwarder to every call)",
  "startup_timeout": 2400
 }
