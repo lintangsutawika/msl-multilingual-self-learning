@@ -298,6 +298,15 @@ class LabFileEditorTool(FileEditorTool):
         return [t.set_executor(LabFileEditorExecutor(ctx, conv_state.workspace.working_dir)) for t in tools]
 
 
+def task_from_trial_config(trial_dir: Path) -> str | None:
+    """The task's name from Harbor's <trial dir>/config.json (task.path's last part), or None."""
+    try:
+        path = json.loads((Path(trial_dir) / "config.json").read_text())["task"]["path"]
+        return Path(str(path).rstrip("/")).name or None
+    except Exception:
+        return None
+
+
 def install_tools() -> None:
     _patch_conversation_paths()
     register_tool("terminal", LabTerminalTool)
@@ -566,7 +575,10 @@ class LabRun:
         self.active.pop(tag, None)
         dl = lr.DEADLINES.pop(name, None) or {}
         submitted, auto = bool(end.get("submitted")), end.get("auto")
-        appended = self.append_records(end.get("ids") or [])
+        # A trial that is being cancelled (Harbor's timeout or SIGTERM; `harbor job resume` deletes such trials and runs
+        # them again) keeps its record in its own logs only: appending it would leave a record of a deleted trial in
+        # the store next to its rerun's (seen in the resume test).
+        appended = [] if self.stopping else self.append_records(end.get("ids") or [])
         results[tag] = {"dir": d, "seconds": secs_used, "status": out["status"], "submitted": submitted,
                         "auto_submitted": bool(auto), "ended_by": ended_by if not submitted else "submit",
                         "calls": calls, "records": end.get("ids") or [], "nudges": out["nudges"],
@@ -832,7 +844,10 @@ class LabAgent(BaseAgent):
         # trials/ dir and the records' `trial`, as the in-sandbox runner's URL did), else Harbor's trial dir name.
         self.session = session or Path(logs_dir).parent.name
         self.trial = self.session
-        self.task = task or self.session.split("__")[0]
+        # The record store's task key: --ak task (the dispatcher's), else the task dir of Harbor's trial config (the
+        # trial dir name is the task name cut to 32 characters: a plain `harbor run` would key the store by it).
+        self._task_given = bool(task)
+        self.task = task or task_from_trial_config(Path(logs_dir).parent) or self.session.split("__")[0]
         self.t = 0
         self.snapshot_ids: set[str] = set()
         self.keep_uploaded: set[str] = set()
@@ -875,6 +890,8 @@ class LabAgent(BaseAgent):
             raise ValueError("LabAgent needs the model key in the environment (MSL_LLM_API_KEY)")
         cfg = self.cfg
         x = self._x
+        if not self._task_given:  # Harbor writes the trial's config.json after creating the agent
+            self.task = task_from_trial_config(self.logs_dir.parent) or self.task
         # tmux (the task images have it; install like Terminus2 if missing) and the OpenHands tools for the file editor
         await x(environment, "command -v tmux >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq tmux) "
                              ">/dev/null 2>&1 || (apk add --no-cache tmux) >/dev/null 2>&1; command -v tmux", 900)
