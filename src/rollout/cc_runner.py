@@ -26,6 +26,12 @@ Surviving the agent's own kills (litecc-q36-base: 16 of 60 runs lost, every one 
     every segment boundary, so a runner that was SIGKILLed anyway is started again by the agent class
     (claude_code_agent.py) and resumes: same wall-clock start, steps recounted from claude-code.jsonl, the orphaned
     claude of the dead runner killed, the session resumed with a note that the agent's last command killed it.
+Memory watchdog (hpc-sandbox: on a breach it kills the heaviest branch of the sandbox's processes; one at
+oom_score_adj 1000 above its parent is a preferred victim, for the kernel's OOM killer too): every process started in
+the sandbox since the runner's first start, other than the runner, its ancestors and its children (claude), is raised to
+oom_score_adj 1000 (a
+sweep every CC_OOM_MARK_S, default 2 s; 0 = off), so a breach kills the agent's command that holds the memory, not
+claude or the runner.
 
 Logs (/logs/agent, copied to the trial's agent/ dir): claude-code.jsonl (the full stream-json transcript of every
 segment, each line tagged with "_seg"), cc_runner.jsonl (segments, steps, continues, stop reason), claude-stderr.txt,
@@ -221,6 +227,33 @@ def proc_start(pid: int) -> int | None:
     return st[1] if st else None
 
 
+def mark_oom_preferred(since: int, exclude: set[int], adj: int = 1000, spare_children_of: int | None = None) -> int:
+    """Raise oom_score_adj to `adj` for every process started at or after `since` (clock ticks) that is not in
+    `exclude` and not a child of `spare_children_of` (the runner: its children are claude, race-free); returns how
+    many were raised. Raising needs no privilege; errors (gone, another user) are skipped."""
+    n = 0
+    try:
+        pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return 0
+    for pid in pids:
+        if pid in exclude or pid == 1:
+            continue
+        st = proc_stat(pid)
+        if st is None or st[1] < since or (spare_children_of is not None and st[0] == spare_children_of):
+            continue
+        try:
+            with open(f"/proc/{pid}/oom_score_adj") as f:
+                if int(f.read().strip() or 0) >= adj:
+                    continue
+            with open(f"/proc/{pid}/oom_score_adj", "w") as f:
+                f.write(str(adj))
+            n += 1
+        except (OSError, ValueError):
+            pass
+    return n
+
+
 def kill_stale_claude(pid: int | None, start: int | None) -> bool:
     """SIGKILL the process group of a previous runner's claude if it still runs (same PID and start time)."""
     if not pid or start is None or proc_start(pid) != start:
@@ -357,6 +390,19 @@ class EgressGuard(threading.Thread):
 
 
 # --- main ---------------------------------------------------------------------------------------------------------
+def ancestors(pid: int) -> set[int]:
+    """`pid` and its ancestors (/proc/<pid>/stat field 4), up to PID 1 of the namespace."""
+    out = set()
+    while pid and pid not in out:
+        out.add(pid)
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                pid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            break
+    return out
+
+
 def main() -> int:
     instruction = open(sys.argv[1]).read()
     env0 = dict(os.environ)
@@ -367,6 +413,7 @@ def main() -> int:
     min_rem = float(env0.get("LITE_MIN_REMAINING_S") or 600)
     max_errs = int(env0.get("CC_MAX_ERRORS") or 5)
     grace = float(env0.get("CC_KILL_GRACE_S") or 20)
+    mark_every = float(env0.get("CC_OOM_MARK_S") or 2)
     os.makedirs(f"{LOGS}/sessions", exist_ok=True)
     state_path = f"{LOGS}/cc_runner_state.json"
     env = claude_env(env0)
@@ -398,6 +445,7 @@ def main() -> int:
     if prev and prev.get("t0"):  # a restart after the runner was killed: resume the same run
         t0, session = float(prev["t0"]), prev["session"]
         seg, cont, restarts = int(prev.get("seg", 0)), int(prev.get("cont", 0)), int(prev.get("restarts", 0)) + 1
+        mark_since = prev.get("mark_since")
         stale = kill_stale_claude(prev.get("claude_pid"), prev.get("claude_start"))
         recount(f"{LOGS}/claude-code.jsonl", counter)
         resume = counter.steps > 0
@@ -407,10 +455,11 @@ def main() -> int:
             elapsed_s=round(time.time() - t0), killed_stale_claude=stale)
     else:
         t0, session, seg, cont, restarts, resume = time.time(), str(uuid.uuid4()), 0, 0, 0, False
+        mark_since = proc_start(os.getpid())
     log(event="start", session=session, budget_s=budget, max_steps=cap, auto_continue=auto, max_continues=max_cont,
         base_url_set=bool(env.get("ANTHROPIC_BASE_URL")), model=env["ANTHROPIC_MODEL"],
         egress_guard=guard is not None, restarts=restarts)
-    st = {"t0": t0, "session": session, "seg": seg, "cont": cont, "restarts": restarts,
+    st = {"t0": t0, "session": session, "seg": seg, "cont": cont, "restarts": restarts, "mark_since": mark_since,
           "claude_pid": None, "claude_start": None}
     save_state(state_path, st)
     try:
@@ -418,6 +467,20 @@ def main() -> int:
         log(event="version", version=(v.stdout or v.stderr).strip()[:200])
     except Exception as e:  # noqa: BLE001
         log(event="version", error=str(e)[:200])
+
+    current = {"claude": None}
+    if mark_every > 0 and mark_since is not None:
+        def marker():
+            me, total = os.getpid(), 0
+            while True:
+                try:
+                    total += mark_oom_preferred(mark_since, ancestors(me) | {current["claude"] or -1},
+                                                spare_children_of=me)
+                except Exception:  # noqa: BLE001 - best effort
+                    pass
+                time.sleep(mark_every)
+
+        threading.Thread(target=marker, daemon=True).start()
 
     errs = 0
     if resume:
@@ -445,6 +508,7 @@ def main() -> int:
         p = subprocess.Popen(cmd, env=env, cwd="/workspace" if os.path.isdir("/workspace") else None,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr_f,
                              start_new_session=True, text=True, bufsize=1)
+        current["claude"] = p.pid
         st.update(seg=seg, cont=cont, claude_pid=p.pid, claude_start=proc_start(p.pid))
         save_state(state_path, st)
         try:

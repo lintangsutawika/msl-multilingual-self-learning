@@ -27,7 +27,7 @@ NODE_VERSION (22.24.0), CC_EGRESS_GUARD (1 = log / refuse the claude process tre
 --debug-file logs), CC_API_TIMEOUT_S (1800), CC_DISALLOWED_TOOLS (WebSearch), CC_EXTRA_ARGS, MAX_GEN_TOKENS (Claude
 Code's max output tokens; the forwarder caps at the same value), plus LITE_AUTO_CONTINUE, LITE_AGENT_SECONDS,
 LITE_MAX_CONTINUES, LITE_MIN_REMAINING_S, MAX_ITERATIONS, TERMINAL_MAX_TIMEOUT (as the OpenHands Lite agent), and
-CC_RUNNER_RESTARTS (20).
+CC_RUNNER_RESTARTS (20), CC_OOM_MARK_S (2; cc_runner.py).
 """
 import json
 import os

@@ -245,6 +245,31 @@ def test_restart_with_no_time_left_stops(tmp_path):
     assert not any(e["event"] == "segment_start" for e in events)
 
 
+def test_oom_mark_sweep_marks_tool_commands_not_claude(tmp_path):
+    state, _, _, _ = run_runner(tmp_path, MAX_ITERATIONS="1", FAKE_CHILD_WAIT="1.5", CC_OOM_MARK_S="0.2")
+    c = state["calls"][0]
+    assert c["child_adj"] == "1000" and c["own_adj"] != "1000"
+
+
+def test_mark_oom_preferred():
+    since = cc_runner.proc_start(os.getpid())
+    old = subprocess.Popen(["sleep", "30"])  # started after `since`
+    try:
+        n = cc_runner.mark_oom_preferred(since, cc_runner.ancestors(os.getpid()))
+        assert n >= 1 and open(f"/proc/{old.pid}/oom_score_adj").read().strip() == "1000"
+        assert open("/proc/self/oom_score_adj").read().strip() != "1000"
+        # a later start time excludes it, and so does being a child of the spared process
+        assert cc_runner.mark_oom_preferred(cc_runner.proc_start(old.pid) + 10 ** 6, set()) == 0
+        kid = subprocess.Popen(["sleep", "30"])
+        cc_runner.mark_oom_preferred(since, cc_runner.ancestors(os.getpid()), spare_children_of=os.getpid())
+        assert open(f"/proc/{kid.pid}/oom_score_adj").read().strip() != "1000"
+        kid.kill()
+        kid.wait()
+    finally:
+        old.kill()
+        old.wait()
+
+
 def test_kill_stale_claude():
     p = subprocess.Popen(["sleep", "30"], start_new_session=True)
     assert cc_runner.kill_stale_claude(p.pid, cc_runner.proc_start(p.pid) + 1) is False  # a reused PID: left alone
