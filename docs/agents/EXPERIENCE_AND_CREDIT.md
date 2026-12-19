@@ -37,7 +37,21 @@ by a **job plugin**: `harbor run --plugin module:Class --pk key=value` builds a 
 can call `job.on_trial_ended(cb)` (`harbor/cli/jobs.py`, `cli/job_plugins.py`, `models/job/plugin.py`; the Harbor
 Hub uploader is built this way). **No wrapper and no Harbor patch are needed** for the rewards path.
 
-## 2. Component map
+## 2. The boundary (decided)
+
+| Who | Owns | Never does |
+|---|---|---|
+| Verifier (task tests, grade.json) | rewards per split, validity, the signed validation scores | credit |
+| Agent + Harbor plugin | steps (exact tokens), the record dict, the outcome status (scored / invalid / error / ...) | reward shaping |
+| Experience service | stores and serves facts: steps, outcomes with their raw facts, claims, leases; readiness only **counts** (≥ min_peers finished peers within ±window versions, or peer_timeout) | any advantage math: it imports no `lab_credit.credit` / `estimator` / `engine` (tested) |
+| Frontend estimators (LabCredit, ContextDistill, group) | all advantage math: R(e) under the rule (split, noval_r, auto-submit factor, copy guard, frontier bonus), peer baseline, frontier, selector advantage, distillation | blocking on peers |
+
+`PeerSource` (`src/lab_credit/peers.py`) serves facts only: per experiment the record dict, grade.json (verifier rewards per
+split) and the archive's private entries, t, finished, status, kind; peers in experiment-id order; selections. The
+estimator shapes R with `RewardShaper` (today's `accum_raw` → `experiment_reward`) and takes the frontier from the
+experiment's own snapshot records.
+
+## 2b. Component map
 
 | Piece | Today (C3 / Stage 1) | New | Status |
 |---|---|---|---|
@@ -421,9 +435,10 @@ trial dirs, wrapped as an estimator) remains as `EXPERIENCE_CREDIT=engine`.
 | Outcomes, plugin, stream, ingest | `src/experience/{outcomes,harbor_plugin,stream,ingest}.py`; `lab_credit.engine.trial_facts` / `selector_facts` (refactor; tests/accum + labsel 124 passed); `src/agents/capture.py` (sink listeners), `lab_openhands_agent.py` (`--ak experience_*`) | `test_plugin_stream.py` (5, ext venv): stream round trip, service down never blocks, plain outcomes, backfill from the trial dir, **plugin statuses = `experiments()` / `selector_eligible()` on c3plat1** |
 | ExperienceWorkflow, estimators | `src/experience/workflow.py`, `src/credit/{fixed,engine_lab}.py` | `test_workflow.py` (3): datums = `segment_datum` (unaligned + stale drops), handshake refusal, crash + resume exactly once |
 | Frontend, launcher, dispatcher | `src/experience/frontend.py`, `launch_lab.sh EXPERIENCE=1`, `dispatch.py` `DISPATCH_EXPERIENCE_*` | `platoon config validate` ok (credit resolved) |
-| E0 parity | `scripts/experience/e0_parity.py` | c3plat1: 4 polls, **227/227 datums byte-equal, PASS**; accum1 (C1's polls 10, 40, 80; peers from all 16,156 ingested outcomes, steps of the claimed experiments): byte-equal so far (1,220 + 2,019 datums), see the report |
-| E1 merge | `port/labcredit-est` → `port/experience`; `lab_credit/peers.py` reconciled, `ServicePeerSource`, readiness = `peer_term` | `test_service_source.py`; sandbox venv 165 passed, platoon venv 62 passed |
-| E2 | `scripts/experience/e2_gates.py`, `pipeline_report.py` | the GPU smoke's gates |
+| E0 parity | `scripts/experience/e0_parity.py` | c3plat1: 4 polls, **227/227 datums byte-equal, PASS**; accum1 (C1's polls 10, 40, 80; 16,156 outcomes ingested, 152,903 steps of the 2,404 claimed experiments): **13,385/13,385 datums byte-equal, PASS** (1 h 43 min, 130 GB RSS); store 1.6 GB |
+| E1 merge + facts-only refactor | `port/labcredit-est` → `port/experience`; one `PeerSource` (facts only), `RewardShaper` in the estimator, `ServicePeerSource`, counting readiness | E1's 4 labsel smokes rerun: **parity exact on all 4** (claim pass equal on every experience and token, as before the refactor); estimator over the service = over the run files on c3plat1; sandbox venv 168 passed, platoon venv 65 passed |
+| Attempts / cancels | a rerun (harbor job resume) replaces an ungraded attempt's steps; cancelled trials post no outcome | orphans (SIGKILL before result.json) and error outcomes never ready, never peers (test) |
+| E2 | `scripts/experience/e2_gates.py`, `pipeline_report.py` | run 1 (`e2-labsel-exp1`) failed at frontend start: platoon also builds the eval-phase workflow, which had no service (fixed: inert eval workflow). Run 2 `e2-labsel-exp2` launched |
 | E3 prep | `scripts/experience/c4_arm.sh`, `c4_compare.py`, `configs/{pool,sandboxhost}/*c4-{A,B}.json` | not launched |
 
 ### E3 / C4 plan (prepared, not launched)
