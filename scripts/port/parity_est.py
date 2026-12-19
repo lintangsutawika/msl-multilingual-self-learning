@@ -75,7 +75,7 @@ takes = {"claim": claim_poll, "ready": ready_poll}
 cfg = LabConfig.from_env()
 quiet = lambda m: None
 lab = LabCredit(cfg, log=quiet)
-opts = options_from_labconfig(cfg)
+opts = options_from_labconfig(cfg, assign_timeout_s=None)  # a replay: the source s first view of 16k trials takes minutes
 src = {p: LabRunSource(lab) for p in passes}
 est = {p: LabCreditEstimator(None, opts, source=src[p]) for p in passes}
 by_poll = {p: {} for p in passes}
