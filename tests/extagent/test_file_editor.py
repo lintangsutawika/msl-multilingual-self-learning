@@ -1,0 +1,48 @@
+"""Stage 0(d): the file-editor helper (src/agents/sandbox/oh_file_editor.py via remote_file_editor) gives the SAME
+observations as OpenHands' in-process FileEditorExecutor, action for action, including undo across separate helper
+processes (history on disk) and a payload too big for one argv string (uploaded first)."""
+import sys
+
+import pytest
+
+from conftest import REPO
+
+
+def actions(root):
+    from openhands.tools.file_editor.definition import FileEditorAction as A
+    f = f"{root}/a.py"
+    big = "x = 1\n" * 30000                                       # ~180 kB: uploaded, not inline
+    return [A(command="create", path=f, file_text="print('hi')\nvalue = 1\n"),
+            A(command="view", path=f),
+            A(command="str_replace", path=f, old_str="value = 1", new_str="value = 2"),
+            A(command="insert", path=f, insert_line=1, new_str="# inserted"),
+            A(command="view", path=f, view_range=[1, 2]),
+            A(command="undo_edit", path=f),
+            A(command="view", path=f),
+            A(command="str_replace", path=f, old_str="nothing like this", new_str="y"),   # error
+            A(command="view", path=str(root)),
+            A(command="create", path=f"{root}/big.py", file_text=big),
+            A(command="view", path=f"{root}/big.py", view_range=[29999, 30000]),
+            A(command="create", path=f, file_text="again"),                               # error: exists
+            ]
+
+
+def test_remote_equals_local(bridge, tmp_path):
+    from openhands.tools.file_editor.impl import FileEditorExecutor
+    from src.agents.remote_file_editor import RemoteFileEditorExecutor
+    local_root, remote_root = tmp_path / "L", tmp_path / "R"
+    local_root.mkdir()
+    remote_root.mkdir()
+    local = FileEditorExecutor(workspace_root=str(local_root))
+    remote = RemoteFileEditorExecutor(bridge, str(remote_root), str(tmp_path / "hist"), user=None,
+                                      python=sys.executable, helper=str(REPO / "src/agents/sandbox/oh_file_editor.py"))
+    for la, ra in zip(actions(local_root), actions(remote_root)):
+        lo, ro = local(la), remote(ra)
+        norm = lambda o, r: o.text.replace(str(r), "<ROOT>")
+        assert norm(lo, local_root) == norm(ro, remote_root), la.command
+        assert lo.is_error == ro.is_error and lo.command == ro.command
+        assert lo.prev_exist == ro.prev_exist
+    assert (remote_root / "a.py").read_text() == (local_root / "a.py").read_text()
+    assert (remote_root / "big.py").read_text() == (local_root / "big.py").read_text()
+    assert any("--file" in c for c in bridge.fake.calls)              # the big create went through an upload
+    assert bridge.stats.summary()["kinds"]["fe"]["n"] >= len(actions(remote_root))

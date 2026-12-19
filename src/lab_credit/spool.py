@@ -98,9 +98,35 @@ class SpoolScan:
             except OSError:
                 pass
 
-    def read(self, trial: str, f: Path, key: tuple):
-        """Parse a spool file; record its facts (memory + index). Returns (facts or None, segments or None)."""
-        recs = read_calls(f)
+    # --- the source: one spool file per trial (TrialScan, src/lab_credit/trials.py, overrides these two) -------------
+    def source(self, trial: str):
+        """(cache key, handle) of the trial's calls, or None if there are none (no file)."""
+        f = self.spool_dir / f"{trial}.jsonl"
+        try:
+            st = f.stat()
+        except OSError:
+            return None
+        if not stat_mod.S_ISREG(st.st_mode):
+            return None
+        return (st.st_size, st.st_mtime_ns), f
+
+    def load(self, handle) -> list[dict]:
+        """The trial's call records, in file order (a capture gap is a {"capture_gap": true} record)."""
+        return read_calls(handle)
+
+    def calls(self, trial: str) -> list[dict] | None:
+        """All of a trial's calls sorted by ts, or None if it has none or a capture gap (selectors)."""
+        src = self.source(trial)
+        if src is None:
+            return None
+        recs = self.load(src[1])
+        if not recs or any(r.get("capture_gap") for r in recs):
+            return None
+        return sorted(recs, key=lambda r: r.get("ts", 0))
+
+    def read(self, trial: str, f, key: tuple):
+        """Parse a trial's calls; record its facts (memory + index). Returns (facts or None, segments or None)."""
+        recs = self.load(f)
         meta = segs = None
         if recs and not any(r.get("capture_gap") for r in recs):
             meta, segs = spool_facts(sorted(recs, key=lambda r: r.get("ts", 0)))
@@ -118,14 +144,10 @@ class SpoolScan:
         """(facts, eligible segments in trial order) of a trial, or None if its spool file is missing, empty or has a
         capture gap. Parses the file only if it is new or changed, or if a segment is eligible and its calls are not
         held from an earlier poll."""
-        f = self.spool_dir / f"{trial}.jsonl"
-        try:
-            st = f.stat()
-        except OSError:
+        src = self.source(trial)
+        if src is None:
             return None
-        if not stat_mod.S_ISREG(st.st_mode):
-            return None
-        key = (st.st_size, st.st_mtime_ns)
+        key, f = src
         segs = None
         cached = self.meta.get(trial)
         if cached is None or tuple(cached[0]) != key:

@@ -285,3 +285,17 @@ class SpoolWorkflow:
                 out.label = self.lab.competition(self.lab.seg_trial.get(seg[0]["id"], seg[0].get("trial", "")))
                 return out
             await asyncio.sleep(self.poll_secs)
+
+
+class TrialWorkflow(SpoolWorkflow):
+    """SpoolWorkflow over the external lab agent's trial dirs (docs/agents/EXTERNAL_LAB_AGENT.md §10): the lab credit
+    layer with source "trials" (src/lab_credit/trials.py TrialScan: the same facts, segments and order as the spool;
+    archived records' rewards joined from the trials' grade.json). Datum building, version map and loss
+    normalization are SpoolWorkflow's. environments[].workflow: "src.platoon_spool.workflow:TrialWorkflow"."""
+
+    def __init__(self, lab: LabCredit | None = None, **kw):
+        if lab is None:
+            if os.environ.get("SPOOL_VERSION_SHIFT") in (None, ""):
+                raise RuntimeError("TrialWorkflow needs SPOOL_VERSION_SHIFT (see SpoolWorkflow)")
+            lab = LabCredit(LabConfig.from_env(), source="trials")
+        super().__init__(lab=lab, **kw)
