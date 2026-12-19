@@ -5,8 +5,9 @@ it. backend.pbs runs it as FRONTEND_CMD:
     python -m src.experience.frontend --run-dir <trainer run>/backend [--dry-run]
 
 Settings (environment): EXPERIENCE_URL, EXPERIENCE_RUN, EXPERIENCE_TOKEN_FILE (the service), EXPERIENCE_CREDIT
-(engine: src.credit.engine_lab:EngineLabCredit over EXPERIENCE_LAB_ENV, today's lab credit; lab:
-src.credit.lab:LabCredit, the PeerSource estimator; or any module:Class with EXPERIENCE_CREDIT_OPTIONS JSON),
+(lab, the default: src.lab_credit.estimator:LabCreditEstimator over the service's ServicePeerSource, options from the
+run's SPOOL_* settings; engine: src.credit.engine_lab:EngineLabCredit, today's engine over the trial dirs; or any
+module:Class with EXPERIENCE_CREDIT_OPTIONS JSON),
 EXPERIENCE_PREFETCH, EXPERIENCE_KINDS; and what src/platoon_spool/frontend.py reads (NUM_ROLLOUT, GLOBAL_BATCH_SIZE =
 EXPERIENCES per step here, LR, SPOOL_MAX_STALENESS, SPOOL_VERSION_SHIFT, SPOOL_LOSS_NORM, SPOOL_MAX_TOKENS,
 WANDB_*). Consumption is marked at full checkpoints: the launch and final saves always, plus every
@@ -26,8 +27,23 @@ sys.path.insert(0, str(REPO))
 
 from src.platoon_spool.frontend import env, platoon_config as spool_config  # noqa: E402
 
-CREDITS = {"engine": "src.credit.engine_lab:EngineLabCredit", "lab": "src.credit.lab:LabCredit",
+CREDITS = {"engine": "src.credit.engine_lab:EngineLabCredit", "lab": "src.lab_credit.estimator:LabCreditEstimator",
            "fixed": "src.credit.fixed:FixedCredit"}
+
+
+def lab_options(max_staleness: int) -> dict:
+    """credit: lab's credit_options: today's SPOOL_* settings (options_from_env over the run's lab env) + the service
+    source (ServicePeerSource: url, run, token file; the lab env for score keys and directions)."""
+    from dataclasses import asdict
+
+    from src.lab_credit.estimator import options_from_env
+
+    lab_env = json.loads(Path(os.environ["EXPERIENCE_LAB_ENV"]).read_text())
+    o = options_from_env(lab_env, max_staleness=max_staleness, source="src.lab_credit.peers:service_source",
+                         source_options={"url": os.environ["EXPERIENCE_URL"], "run": os.environ["EXPERIENCE_RUN"],
+                                         "token_file": os.environ["EXPERIENCE_TOKEN_FILE"],
+                                         "consumer": env("EXPERIENCE_CONSUMER", "platoon"), "env": lab_env})
+    return asdict(o)
 
 
 def platoon_config(run_dir: Path, url: str) -> dict:
@@ -35,9 +51,11 @@ def platoon_config(run_dir: Path, url: str) -> dict:
     if env("EXPERIENCE_CKPT_EVERY", ""):  # full checkpoints are the consumption points (a 9B save is ~120 GB)
         every = int(env("EXPERIENCE_CKPT_EVERY", "0"))
         cfg["checkpoint"] = {"every": every, "recovery_every": every}
-    credit = env("EXPERIENCE_CREDIT", "engine")
+    credit = env("EXPERIENCE_CREDIT", "lab")
     if credit == "engine":
         options = {"lab_env": os.environ["EXPERIENCE_LAB_ENV"], "state_dir": str(run_dir / "engine-lab")}
+    elif credit == "lab":
+        options = lab_options(cfg["train"]["max_staleness"])
     else:
         options = json.loads(env("EXPERIENCE_CREDIT_OPTIONS", "{}"))
     kinds = [k for k in env("EXPERIENCE_KINDS", "").split(",") if k] or None

@@ -482,14 +482,21 @@ class SqliteStore(Storage):
         return out
 
     def _lab_ready(self, run: str, exp: str, task: str, t, fin: float, now: float) -> bool:
-        """lab_credit.credit.accum_advantages' rule: >= min_peers finished peers with |t' - t| <= window, or
+        """Ready = the lab credit estimator's case is decided now (lab_credit.credit.peer_term, the rule
+        accum_advantages and LabCreditEstimator apply): >= min_peers finished peers with |t' - t| <= window, or
         peer_timeout since it finished."""
         opt = self.run(run)["config"]["ready_options"]
         window, min_peers = int(opt.get("window", 4)), int(opt.get("min_peers", 2))
         timeout = float(opt.get("peer_timeout", 3 * 3600))
-        n = sum(1 for r, x, pt, pf in self._peer_pool(run, task)
-                if (r, x) != (run, exp) and pf <= now and t is not None and pt is not None and abs(pt - t) <= window)
-        return n >= max(1, min_peers) or now - fin >= timeout
+        if t is None:
+            return now - fin >= timeout
+        from src.lab_credit.credit import peer_term  # the estimator's own rule: ready = its case is decided
+
+        done = sorted(({"trial": x, "t": pt, "finished": pf} for r, x, pt, pf in self._peer_pool(run, task)
+                       if pf <= now and pt is not None), key=lambda d: d["trial"])
+        R = {d["trial"]: 0.0 for d in done} | {exp: 0.0}
+        return peer_term({"trial": exp, "t": t, "finished": fin}, done, now, R, window, min_peers, timeout,
+                         int(opt.get("fallback_n", 8))) is not None
 
     def _stale(self, cfg: dict, max_wv, policy_version) -> bool:
         ms = cfg.get("max_staleness")

@@ -181,7 +181,7 @@ start_experience() {
   export DISPATCH_EXPERIENCE_URL="$url" DISPATCH_EXPERIENCE_RUN="$ROLLOUT_RUN" DISPATCH_EXPERIENCE_TOKEN_FILE="$tok" DISPATCH_EXPERIENCE_LAB_ENV="$labenv"
   export EXPERIENCE_URL="$url" EXPERIENCE_RUN="$ROLLOUT_RUN" EXPERIENCE_TOKEN_FILE="$tok" EXPERIENCE_LAB_ENV="$labenv"
   export FRONTEND_CMD="${EXP_PY} -m src.experience.frontend --run-dir \$TRAINER_DIR/backend"
-  log "experience: $url run $ROLLOUT_RUN (credit ${EXPERIENCE_CREDIT:-engine}); lab env $labenv"
+  log "experience: $url run $ROLLOUT_RUN (credit ${EXPERIENCE_CREDIT:-lab}, ${GLOBAL_BATCH_SIZE} experiences per step); lab env $labenv"
 }
 check_backend_marker() {
   local m="${S}/${TRAINER_RUN}/BACKEND"
