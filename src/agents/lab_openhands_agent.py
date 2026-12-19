@@ -357,6 +357,23 @@ class LabRun:
                                f"{((r.stderr or '') + out).strip()[-1500:]}")
         return json.loads(out[i + len("@@MSL_LAB@@"):].strip())
 
+    def stream(self, sink: CallSink, kind: str):
+        """Attach an experience-service stream to a training conversation's sink (None in lab mode or without one)."""
+        if self.agent.experience is None or self.mode == "lab":
+            return None
+        from src.experience.stream import ExperienceStream
+
+        st = ExperienceStream(self.agent.experience, self.session,
+                              {"task": self.agent.task, "kind": kind, "t": self.agent.t,
+                               "record_ids": sorted(self.agent.snapshot_ids), "agent": "msl-lab-openhands"})
+        sink.listeners.append(st.on_call)
+        return st
+
+    def stream_close(self, st, ended_by: str | None) -> None:
+        if st is not None:
+            got = st.close(ended_by)
+            print(f"[lab] experience stream {self.session}: {got}", flush=True)
+
     def base_url(self, tag: str) -> str:
         sess = f"{self.session}.{tag}" if self.mode == "lab" else self.session
         return f"{self.agent.base_url.rstrip('/')}/sessions/{sess}/v1", sess
@@ -521,6 +538,7 @@ class LabRun:
         sink = CallSink(tag, require_ids=self.tokens,
                         on_call=lambda n: (n % CHECKPOINT_EVERY == 0) and self.write_conv(tag, "experiment", sink,
                                                                                          conv_box["conv"], extra))
+        exp_stream = self.stream(sink, "experiment")
 
         def nudge_text(left_s, left_it):
             msg = lr.NUDGE.format(minutes=max(1, round(left_s / 60)), steps=left_it)
@@ -575,6 +593,7 @@ class LabRun:
         extra.update(ended_by=results[tag]["ended_by"], watchdog=out["watchdog"], record_ids=end.get("ids") or [],
                      seconds=secs_used, submitted=submitted, auto_submitted=bool(auto), status=out["status"])
         self.write_conv(tag, "experiment", sink, conv, extra)
+        self.stream_close(exp_stream, results[tag]["ended_by"])
         entry.update(result=results[tag], summary=f"{results[tag]['ended_by']}, {calls} steps, {secs_used}s")
         how = "submitted" if submitted else ("auto-submitted" if auto else "no submission")
         print(f"[lab] experiment {tag} done in {secs_used}s ({out['status']}; {how}, ended by "
@@ -644,6 +663,7 @@ class LabRun:
             sink = CallSink("selector", require_ids=self.tokens,
                             on_call=lambda n: (n % CHECKPOINT_EVERY == 0) and self.write_conv(
                                 "selector", "selector", sink, conv_box["conv"], extra))
+            sel_stream = self.stream(sink, "selector")
             try:
                 out = self._conversation(
                     ctx, sink, lr.selector_prompt(self.instruction, len(cands), max_seconds, max_iter), max_iter,
@@ -680,6 +700,7 @@ class LabRun:
             extra.update(ended_by=sel["ended_by"], watchdog=sel.get("watchdog"), seconds=sel["seconds"],
                          nominee=sel["nominee"], status=sel["status"])
             self.write_conv("selector", "selector", sink, conv, extra)
+            self.stream_close(sel_stream, sel["ended_by"])
             entry.update(result=sel, summary=f"nominee {sel['nominee']}, ended by {sel['ended_by']}")
             print(f"[lab] selector done in {sel['seconds']}s ({sel['status']}; nominee {sel['nominee']}, best-val "
                   f"{sel['best_val']}, ended by {sel['ended_by']})", flush=True)
@@ -817,7 +838,8 @@ class LabAgent(BaseAgent):
 
     def __init__(self, logs_dir: Path, model_name: str | None = None, *args, base_url: str | None = None,
                  api_key_env: str = "MSL_LLM_API_KEY", record_store: str | None = None, session: str | None = None,
-                 task: str | None = None, **kwargs):
+                 task: str | None = None, experience_url: str | None = None, experience_run: str | None = None,
+                 experience_token_file: str | None = None, **kwargs):
         base_keys = {"logger", "mcp_servers", "skills_dir", "extra_env", "load_trajectory", "environment_logs_dir"}
         base_kw = {k: kwargs.pop(k) for k in list(kwargs) if k in base_keys}
         for k in list(kwargs):  # harbor-internal kwargs we do not use
@@ -828,6 +850,13 @@ class LabAgent(BaseAgent):
         self.base_url = base_url or os.environ.get("MSL_LLM_BASE_URL") or ""
         self.api_key = os.environ.get(api_key_env) or os.environ.get("MSL_LLM_API_KEY") or ""
         self.store = RecordStore(record_store) if record_store else None
+        # Training: stream every captured call to the experience service (docs/agents/EXPERIENCE_AND_CREDIT.md §3);
+        # the trial dir keeps the ATIF either way. Off unless experience_url is given.
+        self.experience = None
+        if experience_url:
+            from src.experience.client import ExperienceClient
+
+            self.experience = ExperienceClient.from_options(experience_url, experience_run, experience_token_file)
         # The trial's id: the forwarder session (the dispatcher's trial id = Harbor's job name, which keys the run's
         # trials/ dir and the records' `trial`, as the in-sandbox runner's URL did), else Harbor's trial dir name.
         self.session = session or Path(logs_dir).parent.name

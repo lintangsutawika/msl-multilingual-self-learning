@@ -126,6 +126,7 @@ class CallSink:
         self.calls: list[dict] = []
         self.fatal: str | None = None
         self._lock = threading.Lock()
+        self.listeners: list[Callable[[dict], None]] = []   # e.g. src.experience.stream.ExperienceStream.on_call
 
     def add(self, rec: dict) -> None:
         with self._lock:
@@ -134,6 +135,11 @@ class CallSink:
             if n == 1 and self.require_ids and not (rec.get("ids_logprobs_aligned") and rec.get("prompt_token_ids")):
                 self.fatal = ("token capture is on but the first model call carries no aligned token ids / logprobs "
                               "(is the forwarder's FWD_PASS_IDS=1 set, and does the engine return them?)")
+        for fn in self.listeners:
+            try:
+                fn(rec)
+            except Exception:
+                pass
         if self.on_call is not None:
             try:
                 self.on_call(n)

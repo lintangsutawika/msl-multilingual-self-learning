@@ -256,6 +256,7 @@ class ExperienceWorkflow(GroupRolloutWorkflow):
         m = await self._claim()
         exp = m["exp"]
         self._taken[exp] = m
+        self.last_exp = exp
         try:
             out = await super().arun_episode({**data, "task_id": exp, "experience_task": m.get("task")})
         finally:
