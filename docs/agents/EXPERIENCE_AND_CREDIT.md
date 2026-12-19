@@ -437,6 +437,7 @@ trial dirs, wrapped as an estimator) remains as `EXPERIENCE_CREDIT=engine`.
 | Frontend, launcher, dispatcher | `src/experience/frontend.py`, `launch_lab.sh EXPERIENCE=1`, `dispatch.py` `DISPATCH_EXPERIENCE_*` | `platoon config validate` ok (credit resolved) |
 | E0 parity | `scripts/experience/e0_parity.py` | c3plat1: 4 polls, **227/227 datums byte-equal, PASS**; accum1 (C1's polls 10, 40, 80; 16,156 outcomes ingested, 152,903 steps of the 2,404 claimed experiments): **13,385/13,385 datums byte-equal, PASS** (1 h 43 min, 130 GB RSS); store 1.6 GB |
 | E1 merge + facts-only refactor | `port/labcredit-est` → `port/experience`; one `PeerSource` (facts only), `RewardShaper` in the estimator, `ServicePeerSource`, counting readiness | E1's 4 labsel smokes rerun: **parity exact on all 4** (claim pass equal on every experience and token, as before the refactor); estimator over the service = over the run files on c3plat1; sandbox venv 168 passed, platoon venv 65 passed |
+| E1 accum1 parity on the facts-only source | `scripts/port/parity_est.py` (assign timeout off for replays: E1's own accum1 jobs 3245102/3245103 died after ~3 min on platoon's 120 s `assign_timeout_seconds` while the source built its first view of 16k trials; not OOM, not walltime) | see the table below |
 | Attempts / cancels | a rerun (harbor job resume) replaces an ungraded attempt's steps; cancelled trials post no outcome | orphans (SIGKILL before result.json) and error outcomes never ready, never peers (test) |
 | E2 | `scripts/experience/e2_gates.py`, `pipeline_report.py` | run 1 (`e2-labsel-exp1`) failed at frontend start: platoon also builds the eval-phase workflow, which had no service (fixed: inert eval workflow). Run 2 `e2-labsel-exp2` launched |
 | E3 prep | `scripts/experience/c4_arm.sh`, `c4_compare.py`, `configs/{pool,sandboxhost}/*c4-{A,B}.json` | not launched |
@@ -466,3 +467,22 @@ So the run is Trainer-bound at about 3 steps/h at best: **about 10–12 h of wal
 Plan: both arms in parallel = **4 rt_HF + 11 rt_HC for about 12 h**; or one arm after the other = 2 rt_HF + 5–6 rt_HC
 for about 24 h, with arm B first. Compare with `scripts/experience/c4_compare.py`. Evals of `hf/step_{5,10,20}` run
 one at a time with the usual eval launcher.
+
+### E1 accum1 parity (facts-only PeerSource, `port/experience` 46e3975)
+
+Path A is E1's today's-path output, `e1_today_{accum1,labsel}.json`. Results are in `~/wbq/lab/experience/e1v2/accum1_*`.
+
+| settings | pass | groups | A equal | A diff | rows equal / compared | tokens equal / compared |
+|---|---|---|---|---|---|---|
+| accum1 | claim | 4,868 | 4,868 | **0** | 12,160 / 12,160 | 55,527,553 / 55,527,553 |
+| accum1 | ready | 15,647 | 1,540 | 3,328 | 4,272 / 12,160 | 19,244,992 / 55,527,553 |
+| labsel | claim | 4,868 | 4,868 | **0** | 12,160 / 12,160 | 55,527,553 / 55,527,553 |
+| labsel | ready | 15,647 | 1,080 | 3,788 | 3,139 / 12,160 | 14,800,608 / 55,527,553 |
+
+- **Claim pass:** equal on every experience and token, as the old source was on the smokes.
+- **Ready pass:** every difference is the expected one, "peers → peers: peers added". Today's backlog held an experience
+  after it became ready (`held_by_backlog` 4,507 / 4,511 of the claimed experiences), and peers that finished in
+  between joined its baseline. In 1,179 (accum1) and 723 (labsel) of those held experiences, A did not change.
+- **Example:** `unimelb__1212125050x170` became ready at poll 1 with 3 peers (A −0.671). Today it was claimed at poll 4,
+  982 s later, with 7 peers (A −0.591).
+- Readiness at first ready is the new design's behaviour.
