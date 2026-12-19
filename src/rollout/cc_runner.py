@@ -12,8 +12,8 @@ start and MAX_ITERATIONS steps, a step = one model call of the main conversation
 makes zero or more tool calls), counted from the stream-json output across continuations and passed to Claude Code as
 --max-turns <steps left>. When Claude Code ends early (end_turn, a turn cap, an error) while time and steps remain, it
 is resumed (--resume <session>) with a short note of the time and steps left (LITE_AUTO_CONTINUE=1, at most
-LITE_MAX_CONTINUES times, not with less than LITE_MIN_REMAINING_S left). At the deadline the claude process group is
-terminated; /workspace/predictions.csv is graded as it is.
+LITE_MAX_CONTINUES times, 0 = no cap: the time and step budgets end the run; not with less than LITE_MIN_REMAINING_S
+left). At the deadline the claude process group is terminated; /workspace/predictions.csv is graded as it is.
 
 Logs (/logs/agent, copied to the trial's agent/ dir): claude-code.jsonl (the full stream-json transcript of every
 segment, each line tagged with "_seg"), cc_runner.jsonl (segments, steps, continues, stop reason), claude-stderr.txt,
@@ -181,7 +181,7 @@ def stop_reason(steps_left: int, left_s: float, min_rem: float, cont: int, max_c
         return "no_auto_continue"
     if errs >= max_errs:
         return "errors"
-    if cont >= max_cont:
+    if max_cont > 0 and cont >= max_cont:
         return "continues"
     return None
 
@@ -284,7 +284,7 @@ def main() -> int:
     budget = float(env0.get("LITE_AGENT_SECONDS") or 43200)
     cap = int(env0.get("MAX_ITERATIONS") or 3000)
     auto = env0.get("LITE_AUTO_CONTINUE", "1") == "1"
-    max_cont = int(env0.get("LITE_MAX_CONTINUES") or 50)
+    max_cont = int(env0.get("LITE_MAX_CONTINUES") or 0)  # 0 = no cap: the time and step budgets end the run
     min_rem = float(env0.get("LITE_MIN_REMAINING_S") or 600)
     max_errs = int(env0.get("CC_MAX_ERRORS") or 5)
     grace = float(env0.get("CC_KILL_GRACE_S") or 20)

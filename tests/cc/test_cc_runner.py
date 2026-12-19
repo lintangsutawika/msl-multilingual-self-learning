@@ -61,6 +61,7 @@ def test_stop_reason_and_message():
     assert cc_runner.stop_reason(10, 9999, 600, 0, 50, 0, 5, False) == "no_auto_continue"
     assert cc_runner.stop_reason(10, 9999, 600, 0, 50, 5, 5, True) == "errors"
     assert cc_runner.stop_reason(10, 9999, 600, 50, 50, 0, 5, True) == "continues"
+    assert cc_runner.stop_reason(10, 9999, 600, 500, 0, 0, 5, True) is None  # 0 = no continuation cap
     assert cc_runner.stop_reason(10, 9999, 600, 3, 50, 1, 5, True) is None
     m = cc_runner.continue_message(3 * 3600 + 5 * 60, 600, 120, 30, None)
     assert "3 h 05 min" in m and "120 agent steps" in m and "30 steps" in m and "does NOT exist" in m
@@ -143,3 +144,18 @@ def test_egress_guard_refuses_anthropic(tmp_path):
     s.close()
     rec = [json.loads(x) for x in (tmp_path / "egress.jsonl").read_text().splitlines()]
     assert rec == [{**rec[0], "event": "blocked", "host": "api.anthropic.com", "port": 443, "method": "CONNECT"}]
+
+
+def test_no_continuation_cap_by_default(tmp_path):
+    # LITE_MAX_CONTINUES unset = no cap (was 50): 1 step per segment, 60 steps -> 59 continues, ended by the steps
+    state, events, steps, _ = run_runner(tmp_path, MAX_ITERATIONS="60", FAKE_TURNS_PER_RUN="1",
+                                         LITE_AGENT_SECONDS="3600", LITE_MIN_REMAINING_S="10")
+    assert steps["steps"] == 60 and steps["continues"] == 59 and len(state["calls"]) == 60
+    assert [e for e in events if e["event"] == "stop"][0]["reason"] == "steps"
+
+
+def test_explicit_continuation_cap(tmp_path):
+    s2, e2, st2, _ = run_runner(tmp_path, MAX_ITERATIONS="60", FAKE_TURNS_PER_RUN="1",
+                                LITE_MAX_CONTINUES="3", LITE_MIN_REMAINING_S="10")
+    assert st2["continues"] == 3 and [e for e in e2 if e["event"] == "stop"][0]["reason"] == "continues"
+

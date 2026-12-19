@@ -13,7 +13,8 @@
 # Tasks: the Lite variant of scripts/port/make_lite_tasks.py with --rules own-work (variant suffix -ownwork; the
 # hidden-answers rule becomes "no other people's solutions / labels, no hand-labelling"); same prepared image.
 # Knobs (defaults): as eval_lite.sh -- LITE_VALIDATE=0, AGENT_HOURS=12, MAX_ITERATIONS=3000, LITE_AUTO_CONTINUE=1,
-#   LITE_MAX_CONTINUES=50, LITE_MIN_REMAINING_S=600, CMD_MINUTES=30 (Claude Code BASH_MAX_TIMEOUT_MS), GPU_STACK=torch,
+#   LITE_MAX_CONTINUES=0 (no cap: the 12 h / 3,000-step budgets end a run, as in MLExpert's protocol; 50 ended 27 of
+#   60 litecc-q36-base runs with a median 7 h left), LITE_MIN_REMAINING_S=600, CMD_MINUTES=30 (Claude Code BASH_MAX_TIMEOUT_MS), GPU_STACK=torch,
 #   IN_FLIGHT, HOSTS, EVAL_TASKS, POOL_TEMPLATE (default configs/pool/msl-pool-q36-cc.json), FLEET_TEMPLATE,
 #   EVAL_WALLTIME, DISPATCH_ENV_BUILD_MULT=12 (trials wait up to 12 x 600 s for a fleet slot) -- plus
 #   MAX_GEN_TOKENS=16384  output tokens per model call (Claude Code's max_tokens; the forwarder caps at the same value)
@@ -26,7 +27,7 @@
 # Output: /groups/gai51740/aci18914wh/msl/runs/<eval name>/trials; score: python3 ~/wbq/lab/litescore.py <eval name> --of 22
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-[ $# -ge 3 ] || { sed -n '2,30p' "$0"; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,31p' "$0"; exit 2; }
 NAME=$1; CKPT=$2; VER=$3; RUNS=${4:-3}
 export PATH=/opt/pbs/bin:$PATH
 umask 022
@@ -102,7 +103,7 @@ GEN=${MAX_GEN_TOKENS:-16384}
 cat > "$SPEC/protocol.txt" <<EOF
 eval $NAME: $CKPT_LOG as v$VER; tasks $TV ($NT tasks) x $RUNS runs; validate oracle $([ "$VAL" = 1 ] && echo ON || echo OFF)
 agent: src.rollout.claude_code_agent:LiteClaudeCode (Claude Code ${CC_VERSION:-2.1.332}, model $SERVED via the forwarder's Anthropic shim), max steps (model calls) $STEPS, agent timeout ${AGENT_S}s, trial kill ${TRIAL_TO}s,
-  auto-continue ${LITE_AUTO_CONTINUE:-1} (max ${LITE_MAX_CONTINUES:-50}, min remaining ${LITE_MIN_REMAINING_S:-600}s), Claude Code auto-compact, bash cap $(( CMDMIN * 60 ))s, api timeout ${CC_API_TIMEOUT_S:-1800}s, max gen tokens $GEN, egress guard ${CC_EGRESS_GUARD:-1}
+  auto-continue ${LITE_AUTO_CONTINUE:-1} (max ${LITE_MAX_CONTINUES:-0}, 0 = none; min remaining ${LITE_MIN_REMAINING_S:-600}s), Claude Code auto-compact, bash cap $(( CMDMIN * 60 ))s, api timeout ${CC_API_TIMEOUT_S:-1800}s, max gen tokens $GEN, egress guard ${CC_EGRESS_GUARD:-1}
 sampling: pool request_defaults $(python3 -c 'import json,sys; print(json.dumps((json.load(open(sys.argv[1])).get("msl") or {}).get("request_defaults")))' "$SPEC/pool.json"); engine args $(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["spec"].get("engine_args")))' "$SPEC/pool.json")
 sandboxes: fleet $SPEC/fleet.json ($HOSTS rt_HF hosts x $SLOTS, 1 GPU + 20 CPUs + 220 GB each), $INFLIGHT in flight; walltime $WALL
 EOF
@@ -111,7 +112,7 @@ cat "$SPEC/protocol.txt"
 CC_ENV=LITE_AUTO_CONTINUE,LITE_AGENT_SECONDS,LITE_MAX_CONTINUES,LITE_MIN_REMAINING_S,MAX_GEN_TOKENS,CC_MODEL,CC_EGRESS_GUARD,CC_DEBUG,CC_API_TIMEOUT_S
 for k in CC_DISALLOWED_TOOLS CC_EXTRA_ARGS CC_MAX_ERRORS CC_BASH_DEFAULT_TIMEOUT_MS; do [ -n "${!k:-}" ] && CC_ENV+=",$k"; done
 env SANDBOX=hpcsb DISPATCH_AGENT=src.rollout.claude_code_agent:LiteClaudeCode LITE_VALIDATE="$VAL" \
-  LITE_AUTO_CONTINUE="${LITE_AUTO_CONTINUE:-1}" LITE_AGENT_SECONDS="$AGENT_S" LITE_MAX_CONTINUES="${LITE_MAX_CONTINUES:-50}" \
+  LITE_AUTO_CONTINUE="${LITE_AUTO_CONTINUE:-1}" LITE_AGENT_SECONDS="$AGENT_S" LITE_MAX_CONTINUES="${LITE_MAX_CONTINUES:-0}" \
   LITE_MIN_REMAINING_S="${LITE_MIN_REMAINING_S:-600}" CC_MODEL="$SERVED" CC_VERSION="${CC_VERSION:-2.1.332}" \
   CC_EGRESS_GUARD="${CC_EGRESS_GUARD:-1}" CC_DEBUG="${CC_DEBUG:-1}" CC_API_TIMEOUT_S="${CC_API_TIMEOUT_S:-1800}" \
   DISPATCH_AGENT_ENV="$CC_ENV" DISPATCH_ENV_BUILD_MULT="${DISPATCH_ENV_BUILD_MULT:-12}" \
