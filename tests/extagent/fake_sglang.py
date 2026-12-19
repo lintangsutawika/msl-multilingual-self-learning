@@ -189,6 +189,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--tokenizer", default="")
+    ap.add_argument("--stop-early", action="store_true")
     a = ap.parse_args()
     if a.tokenizer:
         from transformers import AutoTokenizer
