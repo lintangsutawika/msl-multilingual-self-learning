@@ -31,6 +31,8 @@ from src.platoon_spool.workflow import SpoolWorkflow  # noqa: E402
 from platoon.train.step.step import msl_experiment_norm  # noqa: E402  (platoon-loss-weights.patch)
 
 g = json.loads((Path(a.run_dir) / "gateway.json").read_text())
+os.environ.setdefault("TINKER_API_KEY", "tml-local")   # the backend's single-tenant key name (as the frontend sets it)
+os.environ["no_proxy"] = ",".join(x for x in (g.get("ip", ""), "127.0.0.1", os.environ.get("no_proxy", "")) if x)
 run = json.loads((Path(a.run_dir) / "run.json").read_text())
 ro = json.loads(Path(a.rollout_json).read_text())
 key = Path(ro["api_key_file"]).read_text().strip()     # sent as a header only; never printed
