@@ -14,6 +14,8 @@ Checks (each PASS / FAIL with its evidence):
   credit      every group credited with a decided case (credit: lab: no early-fallback case, no
               credit/failures; engine: credit/engine/undecided 0)
   consumed    every trained experience is consumed in the service once the final checkpoint is written
+  zero-adv    a selector group whose rows are all zero-advantage is explained by its case (sel-agree, or sel-differ
+              with equal test rewards), never silently
   exports     hf/step_<k> for each step; unlend logged
 """
 import argparse
@@ -25,20 +27,20 @@ import sys
 from pathlib import Path
 
 S = Path("/groups/gai51740/aci18914wh/msl/runs")
-LINE = re.compile(r"stats_logger \|\s+(Step \d+|[A-Za-z0-9_/.\-]+): ?([-+0-9.eE]+|nan|inf)?")
+STEP = re.compile(r"stats_logger \| Step (\d+)\s*$")
+LINE = re.compile(r"stats_logger \|\s+([A-Za-z0-9_/.\-]+): ([-+0-9.eE]+|nan|inf)\s*$")
 
 
 def steps_of(log: Path) -> dict[int, dict]:
     out, cur = {}, None
     for line in open(log, errors="replace"):
-        m = LINE.search(line)
-        if not m:
+        m = STEP.search(line)
+        if m:  # "Step N" opens a block (no colon: the old pattern never matched it, so it read 0 steps)
+            cur = out.setdefault(int(m.group(1)), {})
             continue
-        key, val = m.group(1), m.group(2)
-        if key.startswith("Step "):
-            cur = out.setdefault(int(key.split()[1]), {})
-        elif cur is not None and val is not None and not key.endswith("__count"):
-            cur[key] = float(val)
+        m = LINE.search(line)
+        if m and cur is not None and not m.group(1).endswith("__count"):
+            cur[m.group(1)] = float(m.group(2))
     return out
 
 
@@ -82,7 +84,9 @@ def main() -> int:
     trained = [r for r in pipe if (r.get("action_tokens") or 0) > 0]
     sel = [r for r in trained if r.get("kind") == "selector"]
     credit_log = svc.get("credit_log") or {}
-    g["selector"] = {"ok": len(sel) > 0, "selector_groups": len(sel), "experiment_groups": len(trained) - len(sel),
+    g["selector"] = {"ok": len(sel) > 0 and not [r for r in pipe if r.get("verdict") == "no_results"],
+                     "selector_groups": len(sel), "experiment_groups": len(trained) - len(sel),
+                     "groups_without_results": [r["exp"] for r in pipe if r.get("verdict") == "no_results"],
                      "selector_zero_adv_frac": [round(r["zero_adv_tokens"] / r["action_tokens"], 3) for r in sel]}
     und = [st[k].get("credit/engine/undecided") for k in sorted(st)]
     early = [{key: v for key, v in st[k].items() if key.startswith("credit/lab/case/early")} for k in sorted(st)]

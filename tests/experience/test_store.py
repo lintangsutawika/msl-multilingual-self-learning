@@ -313,3 +313,29 @@ def test_attempts_cancel_rerun_and_orphans(tmp_path):
     assert "orphan" not in ready and "cancelled" not in ready and {"x", "peer"} <= set(ready)
     assert {p["exp"] for p in s.peers("r", "x", as_of=100.0)["peers"]} == {"peer"}
     s.close()
+
+
+def test_concurrent_decode_threads(tmp_path):
+    """Several claims decoded at once (the frontend's to_thread per group): a shared zstd decompressor corrupted
+    frames in E2 run 4; one per thread does not."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    if P._zstd is None:
+        pytest.skip("zstandard not importable")
+    s = Store(tmp_path / "s", fsync=False)
+    s.create_run("r", {"codec": "zstd"})
+    c = LocalClient(s, "r")
+    want = {}
+    for i in range(16):
+        st = mk_steps(40, seed=100 + i)
+        c.open(f"e{i}", task="t")
+        c.add_steps(f"e{i}", st)
+        c.end(f"e{i}", 40)
+        want[f"e{i}"] = [norm(x) for x in st]
+    rows = {x: s.manifest("r", x)["payload"] for x in want}
+    with ThreadPoolExecutor(16) as ex:
+        for _ in range(5):
+            got = dict(zip(rows, ex.map(lambda x: [norm(z) for z in P.read_frames(rows[x]["path"],
+                                                                                 rows[x]["frames"])], rows)))
+            assert got == want
+    s.close()

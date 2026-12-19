@@ -65,6 +65,39 @@ NORM_GROUP_KEY = "norm_group"   # src.platoon_spool.workflow's side channel (nev
 STATE_KEY = "experience"
 
 
+def settled_in_checkpoints(log_path: str, consumer: str, run: str, seen: dict | None = None) -> list[str]:
+    """The experiences that durable platoon checkpoint rows (<log_path>/**/checkpoints.jsonl, each row's credit state)
+    record as settled for this consumer and run. seen: file offsets already read (incremental)."""
+    seen = {} if seen is None else seen
+    out: list[str] = []
+    for f in glob.glob(os.path.join(log_path, "**", "checkpoints.jsonl"), recursive=True):
+        with open(f, "rb") as fh:
+            fh.seek(seen.get(f, 0))
+            data = fh.read()
+        end = data.rfind(b"\n") + 1
+        seen[f] = seen.get(f, 0) + end
+        for line in data[:end].splitlines():
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            credit = row.get("credit") or (row.get("loop_state") or {}).get("credit") or {}  # rows are flat
+            for rec in credit.values():
+                mine = ((rec or {}).get("state") or {}).get(STATE_KEY) or {}
+                if mine.get("consumer") == consumer and mine.get("run") == run:
+                    out += list(mine.get("settled") or [])
+    return out
+
+
+def sweep_consumed(client, log_path: str, consumer: str, run: str) -> int:
+    """Mark consumed every experience the run's durable checkpoints record as settled (idempotent). The frontend runs
+    it after platoon exits: the final checkpoint is written as the run ends, after the watcher's last pass."""
+    exps = sorted(set(settled_in_checkpoints(log_path, consumer, run)))
+    if exps:
+        client.consumed(consumer, exps)
+    return len(exps)
+
+
 class HandshakeError(RuntimeError):
     pass
 
@@ -207,26 +240,9 @@ class ExperienceWorkflow(GroupRolloutWorkflow):
         """Mark consumed the settled experiences that durable checkpoint rows record (each row's credit state)."""
         if not self.log_path:
             return 0
-        n = 0
-        for f in glob.glob(os.path.join(self.log_path, "**", "checkpoints.jsonl"), recursive=True):
-            with open(f, "rb") as fh:
-                fh.seek(seen.get(f, 0))
-                data = fh.read()
-            end = data.rfind(b"\n") + 1
-            seen[f] = seen.get(f, 0) + end
-            for line in data[:end].splitlines():
-                try:
-                    row = json.loads(line)
-                except Exception:
-                    continue
-                credit = row.get("credit") or (row.get("loop_state") or {}).get("credit") or {}  # rows are flat
-                for rec in credit.values():
-                    mine = ((rec or {}).get("state") or {}).get(STATE_KEY) or {}
-                    if mine.get("consumer") == self.consumer and mine.get("run") == self.run_id:
-                        before = len(self._consumed_sent)
-                        self._send_consumed(mine.get("settled") or [])
-                        n += len(self._consumed_sent) - before
-        return n
+        before = len(self._consumed_sent)
+        self._send_consumed(settled_in_checkpoints(self.log_path, self.consumer, self.run_id, seen))
+        return len(self._consumed_sent) - before
 
     # ---- versions -------------------------------------------------------------------------------------------------
     def publish_model_binding(self, sampling_client, version: int, *, policy: str | None = None) -> None:

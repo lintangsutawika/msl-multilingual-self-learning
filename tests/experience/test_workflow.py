@@ -171,3 +171,21 @@ def test_eval_phase_workflow_is_inert():
     wf.publish_model_binding(None, 3)
     with pytest.raises(RuntimeError):
         asyncio.run(wf.arun_episode({"task_id": "x"}))
+
+
+def test_final_sweep_marks_consumed(setup):
+    """The final checkpoint is written as platoon ends: the frontend's sweep after exit marks its experiences consumed."""
+    from src.experience.workflow import sweep_consumed
+
+    s, c, tmp = setup
+    for i in range(3):
+        ingest(c, f"f{i}", conversation(50 + i, n=4, wv0=3), fin=10.0 + i)
+    ck = tmp / "ck" / "train" / "checkpoints.jsonl"
+    ck.parent.mkdir(parents=True)
+    wf = make_wf(c, tmp / "ck", version=3, prefetch=3)
+    wf.entry_credit = {None: FixedCredit(options={"default": 0.5})}
+    for _ in range(3):
+        settle_credit(asyncio.run(wf.arun_episode({"task_id": "x"})))
+    _checkpoint(wf, ck)                       # the final row, written after the watcher stopped
+    assert sweep_consumed(c, str(tmp / "ck"), "platoon", "r") == 3
+    assert all(s.claim("r", "platoon", f"f{i}")["status"] == "consumed" for i in range(3))

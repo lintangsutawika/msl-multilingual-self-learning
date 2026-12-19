@@ -115,7 +115,19 @@ def main(argv=None) -> int:
     cmd = ([sys.executable, platoon, "train", str(path)] if os.access(platoon, os.X_OK) else
            [sys.executable, "-c", "import sys; from platoon.cli import main; sys.argv=['platoon']+sys.argv[1:]; "
             "sys.exit(main())", "train", str(path)])
-    return subprocess.call(cmd, env=e, cwd=str(REPO))
+    rc = subprocess.call(cmd, env=e, cwd=str(REPO))
+    # the final checkpoint is written as platoon ends, after the workflow's watcher last looked: sweep it now
+    try:
+        from src.experience.client import ExperienceClient
+        from src.experience.workflow import sweep_consumed
+
+        kw = cfg["environments"][0]["workflow_kwargs"]
+        n = sweep_consumed(ExperienceClient.from_options(kw["experience_url"], kw["experience_run"], kw["token_file"]),
+                           cfg["log_path"], kw["consumer"], kw["experience_run"])
+        print(f"[experience frontend] final sweep: {n} experiences consumed by the run's checkpoints", flush=True)
+    except Exception as exc:  # noqa: BLE001 - the leases stay; a restarted frontend sweeps again
+        print(f"[experience frontend] final sweep failed: {type(exc).__name__}: {exc}", flush=True)
+    return rc
 
 
 if __name__ == "__main__":

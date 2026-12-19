@@ -16,13 +16,28 @@ import zlib
 
 KEYFRAME = 32
 
+import threading
+
 try:  # pragma: no cover - depends on the environment
     import zstandard as _zstd
-
-    _ZC = _zstd.ZstdCompressor(level=3)
-    _ZD = _zstd.ZstdDecompressor()
 except Exception:  # noqa: BLE001
     _zstd = None
+
+# zstandard's ZstdCompressor / ZstdDecompressor are NOT thread-safe: the frontend decodes several claims at once (one
+# asyncio.to_thread per group), and one shared decompressor raised "Data corruption detected" in E2 run 4. One per thread.
+_tls = threading.local()
+
+
+def _zc():
+    if getattr(_tls, "zc", None) is None:
+        _tls.zc = _zstd.ZstdCompressor(level=3)
+    return _tls.zc
+
+
+def _zd():
+    if getattr(_tls, "zd", None) is None:
+        _tls.zd = _zstd.ZstdDecompressor()
+    return _tls.zd
 
 
 def default_codec() -> str:
@@ -33,7 +48,7 @@ def _compress(b: bytes, codec: str) -> bytes:
     if codec == "zstd":
         if _zstd is None:
             raise RuntimeError("codec zstd needs the zstandard module")
-        return b"z" + _ZC.compress(b)
+        return b"z" + _zc().compress(b)
     return b"d" + zlib.compress(b, 6)
 
 
@@ -42,7 +57,7 @@ def _decompress(frame: bytes) -> bytes:
     if tag == b"z":
         if _zstd is None:
             raise RuntimeError("a zstd frame needs the zstandard module (PYTHONPATH=~/msl-experience-deps/py3.X)")
-        return _ZD.decompress(body)
+        return _zd().decompress(body)
     if tag == b"d":
         return zlib.decompress(body)
     raise ValueError(f"unknown frame codec {tag!r}")
