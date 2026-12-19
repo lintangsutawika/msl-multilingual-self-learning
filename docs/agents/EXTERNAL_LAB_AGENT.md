@@ -404,6 +404,12 @@ end (fake SGLang, real dispatcher / forwarder / hpc-sandbox pod): 22/22 calls to
 submit + auto-submit + time notes + selector nomination + verifier grade; exec p50 6 ms (tmux), file editor 3.8 s per
 call (OpenHands import in the one-shot helper), harness CPU 1.5% of wall.
 
-Before Stage 2: a persistent file-editor helper (3.8 s per edit vs ms today: a time-budget drift); token
+Stage 1, first GPU smoke (extagent-s1): no model call succeeded. The launchers export LLM_TIMEOUT=0 meaning "the
+agent's default"; LabAgent read it as a 0 s timeout ("Connection error" on every call). Fixed (0 = unset for the
+plain keys); the gates now fail an experiment that crashed or made no call. File editor: now a per-experiment server
+in the sandbox (`oh_file_editor.py --daemon`, fully detached; stdlib client per action): ~5 ms per edit in a pod
+(start ~3.3 s once per experiment), one-shot fallback. Rerun: extagent-s1b.
+
+Before Stage 2 (the file-editor latency is fixed); token
 trajectories outside the upload-back (or `tokens=off` evals as planned); the parity margin (§15 decision 8); the
 Stage 1 gates on the GPU smoke; `harbor job resume` without the trial.py patch.
