@@ -271,7 +271,8 @@ class LabTerminalTool(TerminalTool):
 class LabFileEditorExecutor(RemoteFileEditorExecutor):
     def __init__(self, ctx: ExpContext, workspace_root: str):
         self.ctx = ctx
-        super().__init__(ctx.bridge, workspace_root, f"{LAB}/fe/{Path(ctx.d).name}", user=ctx.user)
+        super().__init__(ctx.bridge, workspace_root, f"{LAB}/fe/{Path(ctx.d).name}", user=ctx.user,
+                         hang_log=ctx.run.host_dir / "fe_slow.jsonl")
         ctx.executors.append(self)
 
     def __call__(self, action, conversation=None):
