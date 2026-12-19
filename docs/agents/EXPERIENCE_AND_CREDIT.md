@@ -242,6 +242,42 @@ Behind one interface (`src/experience/store.py` `Storage`); `SqliteStore` implem
     `policy_version − eff_version(min weight_version) > max_staleness` on the same numbers.
 - **Frontend → Trainer:** unchanged (Tinker `forward_backward` / `optim_step`, same node).
 
+### 3.10 Run config (stage 1, implemented): settings out of the environment
+
+The new path reads one file, `configs/runs/<name>.yaml` (`src/experience/runconfig.py`). It has three sections:
+- `credit`: the estimator and its options;
+- `trainer`: steps, batch_experiences, lr, kl_coef, max_staleness, max_tokens, loss_norm, version_shift,
+  critic_only_steps, checkpoint_every, W&B;
+- `experience`: store, run, consumer, prefetch, kinds, prefer_kinds, lease_s, ready.
+
+The launcher (`launch_lab.sh` with `EXPERIENCE=1 RUN_CONFIG=...`) fills in the service url, the run and the token
+**file path**, then writes the resolved copy to `<trainer run>/run-config.yaml` and `<rollout run>/run-config.yaml`.
+
+- `src/experience/frontend.py --config` builds the trainer settings and `credit_options` from the file alone.
+- `LabCreditEstimator` and `ExperienceWorkflow` read no `SPOOL_*` variable. `ServicePeerSource` no longer reads
+  `SPOOL_NOW`; replays pin its clock with `set_clock`.
+- A `SPOOL_LAB_*` variable beside a config is refused (exit 78). The launcher strips them from the backend job.
+- `options_from_env` and `runconfig.from_env` remain only as converters for old runs and the parity scripts.
+- `configs/runs/c4-B.yaml` equals `run_labsel.sh`'s environment: identical `credit_options` (tested). Rerunning the 4
+  smoke parity replays with options built from it is exact on all 4.
+
+Environment variables that remain on the new path:
+
+| Variable | Where | Why |
+|---|---|---|
+| `RUN_CONFIG`, `EXPERIENCE=1`, `TRAINER_BACKEND=platoon`, `DISPATCH_AGENT_KIND=external`, `NAME` | launcher | which run and path |
+| `POOL_SPEC`, `HPCSB_FLEET_SPEC`, `QUEUE`, `PROJECT`, `WALLTIME`, `AUTO_STOP`, `POOL_WAIT`, `EXPERIENCE_STORE` / `_PY` / `_WALLTIME` / `_WAIT` | launcher | services and jobs (stage 2) |
+| `LAB_*` (agent and lab knobs), `DISPATCH_*` (dispatcher) | client job | rollout side, stage 2 |
+| `DISPATCH_EXPERIENCE_URL` / `_RUN` / `_TOKEN_FILE` / `_LAB_ENV` | client job → harbor | set by the launcher from the resolved config |
+| `SPOOL_*` inside `<rollout run>/experience-lab-env.json` | Harbor plugin | outcome decisions (paths, reward split / validation for peer-eligibility); a file the launcher derives from the config; stage 2 |
+| `KL_COEF`, `NUM_ROLLOUT`, `GLOBAL_BATCH_SIZE`, `ROLLOUT_BATCH_SIZE` | backend job | set by the launcher from the config: the Trainer's KL penalty and log lines |
+| `ROLLOUT_JSON`, `TRAINER_DIR`, `BACKEND_RUN_ID`, `MSL_REPO`, `FRONTEND_CMD` | backend job | job wiring |
+| `PLATOON_EXPERIMENT_NORM` | frontend → platoon | the loss patch's switch, set by the frontend from `trainer.loss_norm` |
+| `TINKER_BASE_URL`, `TINKER_API_KEY`, `HF_HUB_OFFLINE`, `PYTHONPATH` (zstandard deps) | frontend → platoon | process wiring |
+| `MSL_LLM_API_KEY` | agent | a secret: never in a file or on a command line |
+
+Stage 2 (after C4) moves `LAB_*` / `DISPATCH_*` into the same file and deletes the legacy `SPOOL_*` modes.
+
 ### 3.9 Instrumentation (service, frontend, Trainer)
 
 | Metric | Where |
@@ -439,7 +475,7 @@ trial dirs, wrapped as an estimator) remains as `EXPERIENCE_CREDIT=engine`.
 | E1 merge + facts-only refactor | `port/labcredit-est` → `port/experience`; one `PeerSource` (facts only), `RewardShaper` in the estimator, `ServicePeerSource`, counting readiness | E1's 4 labsel smokes rerun: **parity exact on all 4** (claim pass equal on every experience and token, as before the refactor); estimator over the service = over the run files on c3plat1; sandbox venv 168 passed, platoon venv 65 passed |
 | E1 accum1 parity on the facts-only source | `scripts/port/parity_est.py` (assign timeout off for replays: E1's own accum1 jobs 3245102/3245103 died after ~3 min on platoon's 120 s `assign_timeout_seconds` while the source built its first view of 16k trials; not OOM, not walltime) | see the table below |
 | Attempts / cancels | a rerun (harbor job resume) replaces an ungraded attempt's steps; cancelled trials post no outcome | orphans (SIGKILL before result.json) and error outcomes never ready, never peers (test) |
-| E2 | `scripts/experience/e2_gates.py`, `pipeline_report.py` | run 1 (`e2-labsel-exp1`) failed at frontend start: platoon also builds the eval-phase workflow, which had no service (fixed: inert eval workflow). Run 2 `e2-labsel-exp2` launched |
+| E2 | `scripts/experience/e2_gates.py`, `pipeline_report.py` | runs 1-4 found bugs, all fixed: platoon builds an eval-phase workflow (made inert); pool queue wait; the forwarder needed per-request ids (now per request, flag removed); the gate parser missed "Step N" lines; a shared zstd decompressor across threads corrupted 2 decodes (now one per thread); the final checkpoint was written after the watcher's last pass (now a final sweep). **Run 5 (`e2-labsel-exp4`): PASS** (below) |
 | E3 prep | `scripts/experience/c4_arm.sh`, `c4_compare.py`, `configs/{pool,sandboxhost}/*c4-{A,B}.json` | not launched |
 
 ### E3 / C4 plan (prepared, not launched)
@@ -486,3 +522,23 @@ Path A is E1's today's-path output, `e1_today_{accum1,labsel}.json`. Results are
 - **Example:** `unimelb__1212125050x170` became ready at poll 1 with 3 peers (A −0.671). Today it was claimed at poll 4,
   982 s later, with 7 peers (A −0.591).
 - Readiness at first ready is the new design's behaviour.
+
+### E2 run 5 (`e2-labsel-exp4`, 2 rt_HF): PASS
+
+| Gate | Result |
+|---|---|
+| steps / versions | 3 optimizer steps, policy version 1 → 2 → 3, the service's policy_version 3; all 45 claimed segments at staleness 0, no stale datums |
+| KL | kl_sample_train_v1 0.0005 / 0.0004 / 0.0009 (exact tokens); kl_ref_token_mean 0 / 0.0004 / 0.0013 |
+| norm | per-experiment normalization on (loss_norm experiment, one microbatch) |
+| groups | 24 credited: 17 experiments + 7 selectors, none failed |
+| selectors | all 7 were `sel-agree` (nominee = best-validation candidate), so A = 0 by design. Run 4 trained `sel-no-nomination` selectors at A = −0.1, and one `sel-differ` with tied test rewards (A = 0) |
+| consumed | 24 / 24 consumed by the final sweep, none re-claimed |
+| exports | hf/step_0..2; unlend verified |
+
+Instrumentation:
+- **Service:** finished → ready p50 25 s (p90 52 s); ready → claimed p50 74 s; the ready queue peaked at 24.
+- **Frontend:** claim round trip p50 0.09 s (p90 4.1 s, long polls); 1.8 claims per round trip; 0% dropped as stale;
+  11.5% zero-advantage action tokens.
+- **Trainer:** busy fraction 0.83 per step.
+- **Weight pushes:** pause p50 12.1 s (max 15.9 s). Agent call latency during a push was p50 1.7 s (p90 12.3 s),
+  against p50 0.74 s (p90 4.6 s) outside pushes.
