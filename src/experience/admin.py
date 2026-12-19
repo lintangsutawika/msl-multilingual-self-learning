@@ -16,8 +16,8 @@ from pathlib import Path
 def _http(url: str, method: str, path: str, token: str, body=None):
     import httpx
 
-    r = httpx.request(method, url.rstrip("/") + path, json=body, headers={"Authorization": f"Bearer {token}"},
-                      timeout=60, trust_env=False)
+    headers = {"Authorization": f"Bearer {token}"} if token else {}  # "Bearer " alone is an invalid header
+    r = httpx.request(method, url.rstrip("/") + path, json=body, headers=headers, timeout=60, trust_env=False)
     return r.status_code, (r.json() if r.content else None)
 
 
@@ -41,7 +41,7 @@ def main(argv=None) -> int:
         while time.time() - t0 < a.timeout:
             try:
                 url = service_url(store)
-                code, _ = _http(url, "GET", "/v1/health", admin)
+                code, _ = _http(url, "GET", "/v1/health", "")
                 if code == 200:
                     print(url)
                     return 0
