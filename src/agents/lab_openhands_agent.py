@@ -69,6 +69,9 @@ ROLLOUT = REPO / "src" / "rollout"
 SANDBOX_DIR = Path(__file__).resolve().parent / "sandbox"
 LAB = "/var/lib/msl-lab"
 HELPER = "/installed-agent/lab_sandbox.py"
+# The helper imports lab_runner.py, which needs Python >= 3.10: the OpenHands venv's 3.12 (the setup installs it for the
+# file editor anyway), not the image's python3 (3.9 in some task images). MSL_LAB_PURE=1: no OpenHands import.
+HELPER_PY = "/opt/openhands-sdk-venv/bin/python"
 LOGS = "/logs/agent"
 PRESETS = {"wide": {"LAB_PARALLEL": "4", "LAB_EXP_MAX_SECONDS": "3600", "LAB_EXP_MAX_ITER": "200"},
            "deep": {"LAB_PARALLEL": "2", "LAB_EXP_MAX_SECONDS": "9000", "LAB_EXP_MAX_ITER": "500"}}
@@ -160,7 +163,8 @@ class ExpContext:
         self.run, self.tag, self.d, self.kind, self.user, self.jail = run, tag, d, kind, user, jail
         self.key = uuid.uuid4().hex
         self.bridge = run.bridge
-        self.sbx = SandboxTmux(run.bridge, f"{LAB}/tmux/{Path(d).name}.sock", run.sandbox_env, nice=run.nice)
+        self.sbx = SandboxTmux(run.bridge, f"{LAB}/tmux/{Path(d).name}.sock", run.sandbox_env, nice=run.nice,
+                               python=HELPER_PY)
         self.stopping = False
         self.stop_cb = None
         self.executors: list = []
@@ -333,10 +337,10 @@ class LabRun:
         return th
 
     def helper(self, *args, env: dict | None = None, timeout: float = 600.0):
-        """python3 lab_sandbox.py <args> as root with the trial's LAB_* config -> its JSON result."""
+        """lab_sandbox.py <args> as root with the trial's LAB_* config -> its JSON result."""
         e = {k: v for k, v in self.cfg.items() if k.startswith("LAB_")}
-        e.update(env or {})
-        r = self.bridge.exec(shlex.join(["python3", HELPER, *[str(a) for a in args]]), user="root", env=e,
+        e.update(env or {}, MSL_LAB_PURE="1")
+        r = self.bridge.exec(shlex.join([HELPER_PY, HELPER, *[str(a) for a in args]]), user="root", env=e,
                              timeout=timeout, kind="lab")
         out = r.stdout or ""
         i = out.rfind("@@MSL_LAB@@")
@@ -816,9 +820,10 @@ class LabAgent(BaseAgent):
         self.base_url = base_url or os.environ.get("MSL_LLM_BASE_URL") or ""
         self.api_key = os.environ.get(api_key_env) or os.environ.get("MSL_LLM_API_KEY") or ""
         self.store = RecordStore(record_store) if record_store else None
-        trial_dir = Path(logs_dir).parent
-        self.trial = trial_dir.name
-        self.session = session or self.trial
+        # The trial's id: the forwarder session (the dispatcher's trial id = Harbor's job name, which keys the run's
+        # trials/ dir and the records' `trial`, as the in-sandbox runner's URL did), else Harbor's trial dir name.
+        self.session = session or Path(logs_dir).parent.name
+        self.trial = self.session
         self.task = task or self.session.split("__")[0]
         self.t = 0
         self.snapshot_ids: set[str] = set()
@@ -865,7 +870,6 @@ class LabAgent(BaseAgent):
         # tmux (the task images have it; install like Terminus2 if missing) and the OpenHands tools for the file editor
         await x(environment, "command -v tmux >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq tmux) "
                              ">/dev/null 2>&1 || (apk add --no-cache tmux) >/dev/null 2>&1; command -v tmux", 900)
-        await x(environment, "command -v python3 >/dev/null", 60)
         chk = await x(environment, '[ -f /opt/openhands-sdk-venv/bin/python ] && /opt/openhands-sdk-venv/bin/python '
                                    '-c "import openhands.tools.file_editor" 2>/dev/null', 120, check=False)
         if chk.return_code != 0:
@@ -908,8 +912,8 @@ class LabAgent(BaseAgent):
                 "submission_max_mb": float(env("LAB_SUBMISSION_MAX_MB") or 500), "sel_top_m": int(env("LAB_SEL_TOP_M") or 8),
                 "sel_tagsets": env("LAB_SEL_TAGSETS") == "1", "sel_field_chars": int(env("LAB_SEL_FIELD_CHARS") or 400),
                 "auto_submit": env("LAB_AUTO_SUBMIT", "1") != "0", "continuous": env("LAB_CONTINUOUS") == "1"}
-        r = await x(environment, shlex.join(["python3", HELPER, "config", base64.b64encode(json.dumps(conf).encode()).decode()]),
-                    120)
+        r = await x(environment, shlex.join([HELPER_PY, HELPER, "config", base64.b64encode(json.dumps(conf).encode()).decode()]),
+                    120, env={"MSL_LAB_PURE": "1"})
         if "@@MSL_LAB@@" not in (r.stdout or ""):
             raise RuntimeError(f"lab_sandbox config failed: {(r.stderr or '')[-1000:]}")
         # the record (training): the task's record folders without keep/, root-owned, world-readable

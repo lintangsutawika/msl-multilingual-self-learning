@@ -44,6 +44,8 @@ import time
 from pathlib import Path
 
 try:
+    if os.environ.get("MSL_LAB_PURE") == "1":  # lab_sandbox.py: the pure functions only, no OpenHands import cost
+        raise ImportError("MSL_LAB_PURE")
     from openhands.sdk import LLM, Agent, AgentContext, Conversation, Tool
     from openhands.tools.file_editor import FileEditorTool
     from openhands.tools.task_tracker import TaskTrackerTool

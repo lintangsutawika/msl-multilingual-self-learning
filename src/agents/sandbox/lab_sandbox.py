@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The external lab agent's helper in the sandbox (docs/agents/EXTERNAL_LAB_AGENT.md §4, §8). Runs with the sandbox's
-own python3 as root; the lab logic stays in src/rollout/lab_runner.py (uploaded next to this file, imported without
+"""The external lab agent's helper in the sandbox (docs/agents/EXTERNAL_LAB_AGENT.md §4, §8). Runs as root with the
+OpenHands venv's python (/opt/openhands-sdk-venv/bin/python, >= 3.10; MSL_LAB_PURE=1: no OpenHands import); the lab logic stays in src/rollout/lab_runner.py (uploaded next to this file, imported without
 OpenHands) and the `experiments` CLI (/usr/local/bin/experiments), so records, auto-submits, publishing and the final
 answer are byte-for-byte what the in-sandbox runner does. The LAB_* configuration comes in the environment of the exec.
 

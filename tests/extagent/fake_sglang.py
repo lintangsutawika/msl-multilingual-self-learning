@@ -13,6 +13,8 @@ calls of a conversation extend each other like a real chat template's. The repli
   selector                `experiments candidates`, then `experiments nominate <first id> --reason ...`
   anything else           a plain-text answer (the forwarder probe)
 """
+from __future__ import annotations
+
 import argparse
 import json
 import re
