@@ -82,8 +82,8 @@ def all_episodes(trials_dir: Path) -> dict[str, list[Path]]:
 class TrialScan(SpoolScan):
     """SpoolScan over the trial dirs' trajectories (spool_dir is the trials dir)."""
 
-    def __init__(self, trials_dir: Path, index: Path | None, seg_ok, log=print):
-        super().__init__(Path(trials_dir), index, seg_ok, log=log)
+    def __init__(self, trials_dir: Path, index: Path | None, seg_ok, log=print, cap: int | None = None):
+        super().__init__(Path(trials_dir), index, seg_ok, log=log, cap=cap)
 
     def source(self, trial: str):
         files = episode_files(self.spool_dir, trial)

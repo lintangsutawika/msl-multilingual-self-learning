@@ -23,6 +23,34 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROLES: dict[str, str] = {}
+TOK = None  # --tokenizer: a Qwen tokenizer + chat template -> real token ids, Qwen-format replies, `input_ids` (TITO)
+
+
+def qwen_xml(name: str, args: dict) -> str:
+    out = f"<tool_call>\n<function={name}>\n"
+    for k, v in args.items():
+        out += f"<parameter={k}>\n{v if isinstance(v, str) else json.dumps(v)}\n</parameter>\n"
+    return out + "</function>\n</tool_call>"
+
+
+def qwen_norm(msgs: list) -> list:
+    out = []
+    for m in msgs:
+        m = dict(m)
+        if m.get("tool_calls"):
+            tcs = []
+            for tc in m["tool_calls"]:
+                tc = dict(tc)
+                fn = dict(tc.get("function") or {})
+                try:
+                    fn["arguments"] = json.loads(fn.get("arguments") or "{}")
+                except Exception:
+                    pass
+                tc["function"] = fn
+                tcs.append(tc)
+            m["tool_calls"] = tcs
+        out.append(m)
+    return out
 LOCK = threading.Lock()
 SUMMARY = "Baseline that copies the sample submission format with constant predictions to exercise the pipeline."
 
@@ -109,13 +137,32 @@ class H(BaseHTTPRequestHandler):
             return self._send(404, {"error": "no such route"})
         msgs = body.get("messages") or []
         content, tc = script(msgs)
-        prompt = "".join(render(m) for m in msgs) + "<|assistant|>"
         reply = {"role": "assistant", "content": content}
         if tc:
             reply["tool_calls"] = [{"id": f"call_{len(msgs)}", "type": "function", "function": tc}]
-        resp_text = render(reply)[len("<|assistant|>"):]
-        pids = list(prompt.encode())
-        rids = list(resp_text.encode())
+        if TOK is not None:  # the model's own format; the reasoning goes to reasoning_content (SGLang's parser)
+            n = sum(1 for m in msgs if m.get("role") == "assistant")
+            thought = f"Step {n}: {content}"
+            if tc:
+                # every third reply carries an extra blank line before the call: the template trims it on re-render
+                raw = (f"{thought}\n</think>\n\n" + ("\n" if n % 3 == 2 else "")
+                       + qwen_xml(tc["name"], json.loads(tc["arguments"])) + "<|im_end|>")
+                reply = {"role": "assistant", "content": "", "reasoning_content": thought,
+                         "tool_calls": reply["tool_calls"]}
+            else:
+                raw = f"{thought}\n</think>\n\n{content}<|im_end|>"
+                reply = {"role": "assistant", "content": content, "reasoning_content": thought}
+            pids = body.get("input_ids") or list(TOK.apply_chat_template(
+                qwen_norm(msgs), tools=[t.get("function", t) for t in body.get("tools") or []] or None, tokenize=True,
+                add_generation_prompt=True))
+            if isinstance(pids, dict):
+                pids = pids["input_ids"]
+            pids = list(pids)
+            rids = list(TOK.encode(raw, add_special_tokens=False))
+        else:
+            prompt = "".join(render(m) for m in msgs) + "<|assistant|>"
+            pids = list(prompt.encode())
+            rids = list(render(reply)[len("<|assistant|>"):].encode())
         want = body.get("return_token_ids") or body.get("logprobs")
         ch = {"index": 0, "message": reply, "finish_reason": "tool_calls" if tc else "stop"}
         if want:
@@ -138,5 +185,9 @@ class H(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, required=True)
+    ap.add_argument("--tokenizer", default="")
     a = ap.parse_args()
+    if a.tokenizer:
+        from transformers import AutoTokenizer
+        TOK = AutoTokenizer.from_pretrained(a.tokenizer)
     ThreadingHTTPServer(("127.0.0.1", a.port), H).serve_forever()

@@ -46,6 +46,7 @@ class LabConfig:
     sel_on: bool = False
     sel_weight: float = 1.0
     sel_nonom: float = -0.1
+    seg_cap_split: bool = False      # SPOOL_SEG_CAP_SPLIT=1: cut segments at SPOOL_MAX_TOKENS (spool.segments; TITO)
     source: str = "spool"            # SPOOL_SOURCE: spool (the forwarder's) | trials (external agent's trajectories)
     backfill: bool = False           # SPOOL_REWARD_BACKFILL=verifier: replays of runs graded before the verifier wrote
                                      # rewards (fills them in with the verifier's own function from the raw scores)
@@ -95,6 +96,7 @@ class LabConfig:
             sel_nonom=float(env.get("SPOOL_SEL_NONOM_A") or -0.1),
             backfill=env.get("SPOOL_REWARD_BACKFILL", "") == "verifier",
             source=env.get("SPOOL_SOURCE", "spool") or "spool",
+            seg_cap_split=env.get("SPOOL_SEG_CAP_SPLIT", "0") == "1",
         )
         c.check(check_reward_split)
         return c

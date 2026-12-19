@@ -150,10 +150,31 @@ class CapturingLLM(LLM):
 
     _sink: Any = PrivateAttr(default=None)
     _tokens: bool = PrivateAttr(default=True)
+    _tito: Any = PrivateAttr(default=None)  # src/agents/tito.py TitoClient (opt-in), shared with the condenser's copy
+    _template_kwargs: Any = PrivateAttr(default=None)  # chat_template_kwargs for SGLang (e.g. preserve_thinking)
 
-    def attach(self, sink: CallSink, tokens: bool = True) -> "CapturingLLM":
-        self._sink, self._tokens = sink, tokens
+    def attach(self, sink: CallSink, tokens: bool = True, tito=None, template_kwargs: dict | None = None) -> "CapturingLLM":
+        self._sink, self._tokens, self._tito, self._template_kwargs = sink, tokens, tito, template_kwargs or None
         return self
+
+    def _transport_call(self, *, messages, enable_streaming: bool = False, **kwargs):
+        """TITO: a call that extends this stream's previous one is sent as SGLang `input_ids` (the messages and tools
+        still go along, for SGLang's tool-call / reasoning parsing); OpenHands' messages are not changed."""
+        _TL.tito = None
+        if self._template_kwargs:  # text mode and TITO alike: SGLang renders (and parses) with these
+            eb = dict(kwargs.get("extra_body") or {})
+            eb["chat_template_kwargs"] = {**(eb.get("chat_template_kwargs") or {}), **self._template_kwargs}
+            kwargs["extra_body"] = eb
+        if self._tito is not None and not enable_streaming:
+            try:
+                ids, req = self._tito.prepare(self.usage_id, messages, kwargs.get("tools"))
+            except Exception as e:  # TITO must never break a call: render as without it
+                from .tito import TitoRequest
+                ids, req = None, TitoRequest("", (), False, f"render_error: {type(e).__name__}")
+            _TL.tito = req
+            if ids is not None:
+                kwargs["extra_body"] = {**(kwargs.get("extra_body") or {}), "input_ids": ids}
+        return super()._transport_call(messages=messages, enable_streaming=enable_streaming, **kwargs)
 
     def completion(self, *args, **kwargs):
         _TL.t0 = time.time()
@@ -164,8 +185,21 @@ class CapturingLLM(LLM):
         if self._sink is not None:
             try:
                 sampling = {k: getattr(self, k, None) for k in ("temperature", "top_p", "top_k", "max_output_tokens")}
-                self._sink.add(call_record(resp, usage_id=self.usage_id, tokens=self._tokens,
-                                           t0=getattr(_TL, "t0", None), sampling=sampling))
+                rec = call_record(resp, usage_id=self.usage_id, tokens=True, t0=getattr(_TL, "t0", None),
+                                  sampling=sampling)
+                req = getattr(_TL, "tito", None)
+                if self._tito is not None and req is not None:
+                    msg = (resp.choices[0].message.model_dump() if hasattr(resp.choices[0].message, "model_dump")
+                           else dict(resp.choices[0].message))
+                    self._tito.record(self.usage_id, req, rec.get("prompt_token_ids"), rec.get("response_token_ids"),
+                                      msg)
+                    rec["tito"] = {"stitched": req.stitched, "reason": req.reason, "n_input_ids": req.n_input_ids,
+                                   "n_prefix": req.n_prefix}
+                    if req.stitched and rec.get("n_prompt_ids") is not None and rec["n_prompt_ids"] != req.n_input_ids:
+                        rec["tito"]["prompt_ids_differ"] = True  # SGLang did not sample on what was sent
+                if not self._tokens:
+                    rec["prompt_token_ids"] = rec["response_token_ids"] = rec["response_logprobs"] = None
+                self._sink.add(rec)
             except Exception as e:  # capture must never break the agent
                 self._sink.add({"id": getattr(resp, "id", None), "ts": time.time(), "usage_id": self.usage_id,
                                 "capture_error": f"{type(e).__name__}: {e}", "ids_logprobs_aligned": False})

@@ -315,6 +315,9 @@ class LabRun:
         self.trial, self.session = agent.trial, agent.session
         self.mode = self.cfg["LAB_MODE_EXT"]
         self.tokens = self.cfg.get("LAB_TOKENS_EXT") == "1"
+        self.tito = agent.renderer is not None  # TITO (src/agents/tito.py): one TitoClient per conversation
+        self.tito_stats: dict[str, dict] = {}
+        self.tito_clients: dict = {}
         self.sandbox_env, self.nice, self.user, self.tz = agent.sandbox_env, agent.nice, agent.user, agent.tz
         self.cap = float(self.cfg["TERMINAL_MAX_TIMEOUT"]) if self.cfg.get("TERMINAL_MAX_TIMEOUT") else None
         self.host_dir = agent.logs_dir / "lab"
@@ -380,7 +383,12 @@ class LabRun:
               "timeout": float(self.cfg.get("LLM_TIMEOUT") or 60)}
         if self.cfg.get("LLM_TEMPERATURE"):
             kw["temperature"] = float(self.cfg["LLM_TEMPERATURE"])
-        llm = CapturingLLM(**kw).attach(sink, tokens=self.tokens)
+        tito = None
+        if self.tito:
+            from .tito import TitoClient
+            tito = TitoClient(self.agent.renderer, self.agent.template_kwargs)
+            self.tito_clients[ctx.tag] = tito
+        llm = CapturingLLM(**kw).attach(sink, tokens=self.tokens, tito=tito, template_kwargs=self.agent.template_kwargs)
         env = None
         if exp:
             env = {"LAB_EXP": exp, "LAB_STAGE": f"/workspace/{exp}/.records", "TMPDIR": f"/workspace/{exp}/.tmp",
@@ -409,6 +417,11 @@ class LabRun:
         except Exception:
             events = []
         tid = f"{self.trial}/{tag}"
+        t = self.tito_clients.get(tag)
+        if t is not None:
+            self.tito_stats[tag] = t.stats.summary()
+        if tag in self.tito_stats:
+            extra = {**extra, "tito": self.tito_stats[tag]}
         d = atif.conversation_trajectory(tid, sink.snapshot(), events, {"kind": kind, "tag": tag, **extra},
                                          self.agent.model_name, self.tokens, SDK_VERSION)
         atif.write_json(self.traj_dir / f"{tag}.json", d)
@@ -779,7 +792,8 @@ class LabRun:
                "experiments": self.results, "store": recs.get("store") or [],
                "archive": [{k: r.get(k) for k in keep} for r in recs.get("archive") or []],
                "final": self.final, "selection": self.selection, "fatal": self.fatal,
-               "exec": self.bridge.stats.summary(), "host": self.agent.host_usage()}
+               "exec": self.bridge.stats.summary(), "host": self.agent.host_usage(),
+               "tito": self.tito_stats if self.tito else None}
         try:
             self.host_dir.mkdir(parents=True, exist_ok=True)
             (self.host_dir / "lab.json").write_text(json.dumps(lab, indent=1, default=str))
@@ -826,6 +840,22 @@ class LabAgent(BaseAgent):
         super().__init__(logs_dir, model_name, *args, **base_kw)
         self.cfg = resolve_config(kwargs)
         self.base_url = base_url or os.environ.get("MSL_LLM_BASE_URL") or ""
+        # TITO (opt-in): --ak tito=on / LAB_TITO=1, with the served model's tokenizer + chat template
+        # (--ak tito_tokenizer=<HF dir> / LAB_TITO_TOKENIZER).
+        # preserve_thinking (opt-in, text mode or TITO): --ak preserve_thinking=on / LAB_PRESERVE_THINKING=1 sends
+        # chat_template_kwargs={"preserve_thinking": true}: templates that read it (Qwen3.6) keep every assistant
+        # turn's <think> instead of only those after the last real user message. Qwen3.5-9B's template ignores it.
+        self.template_kwargs = ({"preserve_thinking": True} if _truthy(self.cfg.get("LAB_PRESERVE_THINKING", "0"))
+                                else {})
+        self.renderer = None
+        if _truthy(self.cfg.get("LAB_TITO", "0")):
+            path = self.cfg.get("LAB_TITO_TOKENIZER")
+            if not path:
+                raise ValueError("tito=on needs tito_tokenizer=<the served model's HF dir> (LAB_TITO_TOKENIZER)")
+            from .tito import ChatRenderer
+            self.renderer = ChatRenderer(path)
+            if self.template_kwargs and not self.renderer.template_knows("preserve_thinking"):
+                print(f"[lab] WARNING: preserve_thinking is set but {path}'s chat template ignores it", flush=True)
         self.api_key = os.environ.get(api_key_env) or os.environ.get("MSL_LLM_API_KEY") or ""
         self.store = RecordStore(record_store) if record_store else None
         # The trial's id: the forwarder session (the dispatcher's trial id = Harbor's job name, which keys the run's

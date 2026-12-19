@@ -422,6 +422,10 @@ def external_cmd(task: str, trial: str, ep: dict, a, selector: bool, tdir: Path,
         "--ak", f"base_url={ep['RELAY_URL'].rstrip('/')}",
         "--ak", f"lower_is_better={int(lab_lower(task))}",
         *(["--ak", f"tokens={tok}"] if tok else []),
+        # LAB_TITO=1: token-in-token-out (src/agents/tito.py) with the served model's tokenizer + chat template
+        # (LAB_TITO_TOKENIZER, else the POOL_SPEC policy's HF dir); LAB_PRESERVE_THINKING=1: chat_template_kwargs
+        *(["--ak", "tito=on", "--ak", f"tito_tokenizer={tito_tokenizer()}"] if os.environ.get("LAB_TITO") == "1" else []),
+        *(["--ak", "preserve_thinking=on"] if os.environ.get("LAB_PRESERVE_THINKING") == "1" else []),
         *(["--ak", f"record_store={a.run_dir / 'records'}"] if LAB_RECORD else []),
         *(["--ak", f"condenser_max_events={a.condenser_max_events}"] if a.condenser_max_events else []),
         *(["--ak", f"terminal_max_timeout={a.terminal_max_timeout}"] if a.terminal_max_timeout else []),
@@ -437,6 +441,15 @@ def external_cmd(task: str, trial: str, ep: dict, a, selector: bool, tdir: Path,
         "--job-name", trial,
         "-o", str(a.jobs_dir), "-y",
     ]
+
+
+def tito_tokenizer() -> str:
+    if os.environ.get("LAB_TITO_TOKENIZER"):
+        return os.environ["LAB_TITO_TOKENIZER"]
+    try:
+        return json.load(open(os.environ["POOL_SPEC"]))["policy"]["path"]
+    except Exception:
+        raise SystemExit("LAB_TITO=1 needs LAB_TITO_TOKENIZER (or a POOL_SPEC with policy.path)")
 
 
 def launch_external(task, trial, ep, a, logs, selector, tdir, penv, env, mounts, base) -> subprocess.Popen:
