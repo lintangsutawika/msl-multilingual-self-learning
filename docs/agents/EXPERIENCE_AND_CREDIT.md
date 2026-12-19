@@ -425,3 +425,29 @@ trial dirs, wrapped as an estimator) remains as `EXPERIENCE_CREDIT=engine`.
 | E1 merge | `port/labcredit-est` → `port/experience`; `lab_credit/peers.py` reconciled, `ServicePeerSource`, readiness = `peer_term` | `test_service_source.py`; sandbox venv 165 passed, platoon venv 62 passed |
 | E2 | `scripts/experience/e2_gates.py`, `pipeline_report.py` | the GPU smoke's gates |
 | E3 prep | `scripts/experience/c4_arm.sh`, `c4_compare.py`, `configs/{pool,sandboxhost}/*c4-{A,B}.json` | not launched |
+
+### E3 / C4 plan (prepared, not launched)
+
+`scripts/experience/c4_arm.sh A|B start` runs 20 Trainer steps of labsel (9B, `LAB_MIXED=0`, seed 1219). Both arms
+use the same Trainer, frontend settings, tasks and credit settings; only the data path differs.
+
+| | Arm A (today) | Arm B (experience path) |
+|---|---|---|
+| Agent / tokens | installed lab agent → forwarder spool | external LabAgent → experience service (stream + Harbor plugin) |
+| Frontend | `SpoolWorkflow` + `src/lab_credit` at claim | `ExperienceWorkflow` + `LabCreditEstimator` over `ServicePeerSource` |
+| Batch | 128 segments / step | 49 experiences / step (≈ 128 rows) |
+| GPU | pool `msl-pool-c4-A` (1 rt_HF, 8 × TP1, lent to the Trainer) + Trainer job (1 rt_HF) | the same, `msl-pool-c4-B` |
+| CPU | fleet `msl-fleet-c4-A` (4 rt_HC × 12 sandboxes) + client (1 rt_HC) | the same + the service (1 rt_HC) |
+
+Estimate per arm:
+- Rollouts: 48 experiments in flight at ≤ 30 min each, about 100–120 experiments/h ≈ 260–310 segments/h, i.e. about
+  2.3 steps/h.
+- Trainer: about 5 M tokens per 128-row step at about 7k tokens/s (C3's perf.jsonl), plus the KL-reference pass, i.e.
+  about 15–20 min per step.
+
+So the run is Trainer-bound at about 3 steps/h at best: **about 10–12 h of wall time per arm, including startup**
+(walltimes set to 24 h).
+
+Plan: both arms in parallel = **4 rt_HF + 11 rt_HC for about 12 h**; or one arm after the other = 2 rt_HF + 5–6 rt_HC
+for about 24 h, with arm B first. Compare with `scripts/experience/c4_compare.py`. Evals of `hf/step_{5,10,20}` run
+one at a time with the usual eval launcher.
