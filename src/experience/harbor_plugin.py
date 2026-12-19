@@ -112,6 +112,12 @@ class ExperiencePlugin(BaseJobPlugin):
 
     def post(self, event: TrialHookEvent, cancelled: bool = False) -> None:
         tdir, trial, root = trial_layout(event)
+        exc = getattr(getattr(event, "result", None), "exception_info", None)
+        if self.mode == "lab" and "Cancelled" in str(getattr(exc, "exception_type", "") or ""):
+            # a cancelled lab trial is no outcome (Harbor job resume reruns it under the same name, and its stream
+            # resets the experience); never resumed, it stays ungraded: never ready, never a peer
+            logger.warning("experience plugin: %s was cancelled: no outcome", trial)
+            return
         if self.backfill_steps and self.mode == "lab":
             n = backfill(self.client, tdir, trial)
             if n:

@@ -13,6 +13,10 @@ from .outcomes import step_from_call
 
 class ExperienceStream:
     def __init__(self, client, exp: str, meta: dict, batch: int = 8, interval: float = 2.0):
+        import uuid
+
+        # one attempt id per stream: a rerun of the trial (Harbor job resume) replaces an ungraded attempt's steps
+        meta = {**meta, "attempt": meta.get("attempt") or uuid.uuid4().hex}
         self.client, self.exp, self.meta = client, exp, meta
         self.batch, self.interval = batch, interval
         self.q: queue.Queue = queue.Queue()

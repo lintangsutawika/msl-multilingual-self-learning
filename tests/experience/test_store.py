@@ -284,3 +284,32 @@ def test_http_api_and_auth(tmp_path):
     assert app.get("/v1/runs/r/peers/e").status_code == 200
     assert app.get("/v1/runs/r/peers/e", params={"as_of": 1.0}).status_code == 400   # server clock run
     s.close()
+
+
+def test_attempts_cancel_rerun_and_orphans(tmp_path):
+    """A cancelled trial's attempt (no outcome) is replaced by its rerun's; a graded experience refuses another
+    attempt; an experience without an outcome (SIGKILL before result.json: no END hook) or with an error outcome is
+    never ready and never a peer."""
+    s = Store(tmp_path / "s", fsync=False)
+    s.create_run("r", {"ready_policy": "lab_peers", "ready_options": {"window": 9, "min_peers": 1, "peer_timeout": 1e9}})
+    c = LocalClient(s, "r")
+    c.open("x", task="T", kind="experiment", t=0, attempt="a1")
+    c.add_steps("x", mk_steps(6, seed=1))                       # the cancelled attempt, never graded
+    assert c.open("x", task="T", kind="experiment", t=0, attempt="a2").get("reset")
+    assert c.experience("x")["n_steps"] == 0
+    rerun = mk_steps(4, seed=2)
+    c.add_steps("x", rerun)
+    c.end("x", 4)
+    c.outcome("x", {"status": "scored", "finished_at": 10.0})
+    assert [norm(z) for z in s.read_steps("r", "x")] == [norm(z) for z in rerun]
+    with pytest.raises(Conflict):
+        c.open("x", task="T", kind="experiment", t=0, attempt="a3")
+    c.open("orphan", task="T", kind="experiment", t=0, attempt="o1")   # streamed, then SIGKILLed: no outcome
+    c.add_steps("orphan", mk_steps(3, seed=3))
+    c.end("orphan", 3)
+    _exp(c, "cancelled", "T", 0, 11.0, status="error")
+    _exp(c, "peer", "T", 0, 12.0)
+    ready = s.ready("r", "A", now=100.0)
+    assert "orphan" not in ready and "cancelled" not in ready and {"x", "peer"} <= set(ready)
+    assert {p["exp"] for p in s.peers("r", "x", as_of=100.0)["peers"]} == {"peer"}
+    s.close()

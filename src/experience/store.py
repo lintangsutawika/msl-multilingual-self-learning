@@ -161,6 +161,9 @@ class SqliteStore(Storage):
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute(f"PRAGMA synchronous={'FULL' if fsync else 'OFF'}")
         self.db.executescript(SCHEMA)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(experiences)")}
+        if "attempt" not in cols:  # stores made before attempts
+            self.db.execute("ALTER TABLE experiences ADD COLUMN attempt TEXT")
         self.db.execute("BEGIN IMMEDIATE")  # take the exclusive lock now: a second service on this store fails here
         self.db.execute("COMMIT")
         self._run_cache: dict[str, dict] = {}
@@ -290,15 +293,40 @@ class SqliteStore(Storage):
             raise StoreError(f"kind {kind!r}: one of {KINDS}")
         with self.lock:
             self.run(run)
-            with self._tx() as db:
-                if db.execute("SELECT 1 FROM experiences WHERE run=? AND exp=?", (run, exp)).fetchone():
+            got = self.db.execute("SELECT attempt, outcome FROM experiences WHERE run=? AND exp=?", (run, exp)).fetchone()
+            if got is not None:
+                old, outcome = got
+                new = meta.get("attempt")
+                if new is None or old is None or new == old:
                     return {"created": False}
-                db.execute("INSERT INTO experiences (run, exp, task, kind, t, record_ids, agent, status, opened_at) "
-                           "VALUES (?,?,?,?,?,?,?,?,?)",
+                if outcome is not None:
+                    raise Conflict(f"{exp}: attempt {new} after attempt {old} was already graded")
+                self._reset(run, exp, new)  # a rerun (harbor job resume) of an attempt that never got an outcome
+                return {"created": False, "reset": True}
+            with self._tx() as db:
+                db.execute("INSERT INTO experiences (run, exp, task, kind, t, record_ids, agent, status, opened_at, "
+                           "attempt) VALUES (?,?,?,?,?,?,?,?,?,?)",
                            (run, exp, meta.get("task"), kind, meta.get("t"), _j(meta.get("record_ids") or []),
-                            meta.get("agent"), "ingested", time.time()))
+                            meta.get("agent"), "ingested", time.time(), meta.get("attempt")))
             self._peer_cache.pop((run, meta.get("task")), None)
             return {"created": True}
+
+    def _reset(self, run: str, exp: str, attempt: str) -> None:
+        """Drop an ungraded attempt's steps (a cancelled trial that Harbor reruns under the same name): the
+        experience is the new attempt's alone."""
+        fh = self._fh.pop((run, exp), None)
+        if fh is not None:
+            fh.close()
+        self._last.pop((run, exp), None)
+        with self._tx() as db:
+            db.execute("DELETE FROM steps WHERE run=? AND exp=?", (run, exp))
+            db.execute("UPDATE experiences SET attempt=?, n_steps=0, first_ts=NULL, max_wv=NULL, end_json=NULL, "
+                       "capture_gap=0, payload_end=0, status='ingested', opened_at=? WHERE run=? AND exp=?",
+                       (attempt, time.time(), run, exp))
+        p = self.payload_path(run, exp)
+        if p.exists():
+            with open(p, "r+b") as f:
+                f.truncate(0)
 
     def _last_full(self, run: str, exp: str, n: int) -> list[int] | None:
         """The previous call's prompt + completion (the delta base), from memory or the payload file."""
