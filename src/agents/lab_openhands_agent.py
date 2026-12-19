@@ -77,6 +77,7 @@ PRESETS = {"wide": {"LAB_PARALLEL": "4", "LAB_EXP_MAX_SECONDS": "3600", "LAB_EXP
            "deep": {"LAB_PARALLEL": "2", "LAB_EXP_MAX_SECONDS": "9000", "LAB_EXP_MAX_ITER": "500"}}
 PLAIN_KEYS = ("CONDENSER_MAX_EVENTS", "CONDENSER_KEEP_FIRST", "TERMINAL_MAX_TIMEOUT", "LLM_TIMEOUT", "LLM_TEMPERATURE",
               "MAX_ITERATIONS")
+ZERO_IS_DEFAULT = ("LLM_TIMEOUT", "CONDENSER_MAX_EVENTS", "TERMINAL_MAX_TIMEOUT", "MAX_ITERATIONS", "LLM_TEMPERATURE")
 CHECKPOINT_EVERY = int(os.environ.get("MSL_TRAJ_CHECKPOINT_CALLS") or 20)
 _FORK_RE = re.compile(r"(?:^|[\s;&|(`])experiments\s+fork\s+([A-Za-z0-9_-]+)")
 
@@ -90,6 +91,12 @@ def resolve_config(kwargs: dict, environ: dict | None = None) -> dict:
     Pure (tests)."""
     environ = dict(os.environ if environ is None else environ)
     cfg: dict[str, str] = {k: v for k, v in environ.items() if k.startswith("LAB_") or k in PLAIN_KEYS}
+    # The launchers export "0" for "the agent's default" (dispatch passes LLM_TIMEOUT / CONDENSER_MAX_EVENTS /
+    # TERMINAL_MAX_TIMEOUT to the installed agent only when non-zero): never read them as 0 (an LLM timeout of 0 s made
+    # every model call of the first GPU smoke fail at once with "Connection error").
+    for k in ZERO_IS_DEFAULT:
+        if str(cfg.get(k, "")).strip() in ("0", "0.0", ""):
+            cfg.pop(k, None)
     explicit: dict[str, str] = {}
     for k, v in kwargs.items():
         if v is None:
@@ -105,7 +112,7 @@ def resolve_config(kwargs: dict, environ: dict | None = None) -> dict:
                 cfg[k] = v
         if "LAB_THREADS" not in explicit and "LAB_THREADS" not in environ:
             cfg["LAB_THREADS"] = str(20 // int(cfg.get("LAB_PARALLEL") or PRESETS[preset]["LAB_PARALLEL"]))
-    cfg.update(explicit)
+    cfg.update({k: v for k, v in explicit.items() if not (k in ZERO_IS_DEFAULT and v.strip() in ("0", "0.0"))})
     mode = str(kwargs.get("mode") or "").lower() or (
         "selector" if cfg.get("LAB_MODE") == "selector" else "lab" if cfg.get("LAB_CONTINUOUS") == "1" else "experiment")
     if mode not in ("lab", "experiment", "selector"):
@@ -265,6 +272,7 @@ class LabFileEditorExecutor(RemoteFileEditorExecutor):
     def __init__(self, ctx: ExpContext, workspace_root: str):
         self.ctx = ctx
         super().__init__(ctx.bridge, workspace_root, f"{LAB}/fe/{Path(ctx.d).name}", user=ctx.user)
+        ctx.executors.append(self)
 
     def __call__(self, action, conversation=None):
         if self.ctx.stopping:

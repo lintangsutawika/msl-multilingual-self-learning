@@ -116,9 +116,15 @@ for root in sorted(trials.glob("*/*/agent/trajectory.json")):
                 "final": lab.get("final"), "verifier_grade": grade,
                 "exception": (res.get("exception_info") or {}).get("exception_type") if res else None,
                 "exec": lab.get("exec"), "host": lab.get("host")})
+def _ok(b):
+    ex = list(b["experiments"].values())
+    return (b["verifier_grade"] and not b["fatal"] and ex and all(e["status"] == "ok" for e in ex)
+            and all((e["model_calls"] or 0) > 0 for e in ex) and any(e["submitted"] or e["auto_submitted"] for e in ex)
+            and (b["mode"] != "lab" or b["selector"].get("nominee") or b["selector"].get("skipped")))
+
+
 out["gates"]["ii_behaviour"] = {"trials": beh, "atif_errors": atif_err[:20],
-                                "pass": bool(beh) and not atif_err and all(b["verifier_grade"] and not b["fatal"]
-                                                                           for b in beh)}
+                                "pass": bool(beh) and not atif_err and all(bool(_ok(b)) for b in beh)}
 
 # (iii) ----------------------------------------------------------------------------------------------------------------
 lat = []
@@ -127,7 +133,7 @@ for b in beh:
     lat.append({"trial": b["trial"], "seconds": ex.get("seconds"), "all": ex.get("all"), "kinds": ex.get("kinds"),
                 "harness_cpu_s": host.get("cpu_s_run"), "wall_s": host.get("wall_s_run"),
                 "harness_cpu_frac": host.get("cpu_frac_run"), "max_rss_mb": host.get("max_rss_mb")})
-out["gates"]["iii_latency"] = lat
+out["gates"]["iii_latency"] = {"trials": lat, "pass": bool(lat) and all((x.get("all") or {}).get("n") for x in lat)}
 
 # (iv) -----------------------------------------------------------------------------------------------------------------
 ok = lambda row, consumed, step: True
@@ -145,6 +151,6 @@ print(json.dumps({k: (v if k != "ii_behaviour" else {**v, "trials": [{x: y for x
                                                                        for t in v["trials"]]})
                   for k, v in out["gates"].items() if k != "iii_latency"}, indent=1, default=str)[:20000])
 print("LATENCY:", json.dumps(lat, indent=1, default=str)[:6000])
-print("GATES:", {k: v.get("pass") if isinstance(v, dict) else None for k, v in out["gates"].items()})
+print("GATES:", {k: v.get("pass") for k, v in out["gates"].items()})
 if a.out:
     Path(a.out).write_text(json.dumps(out, indent=1, default=str))

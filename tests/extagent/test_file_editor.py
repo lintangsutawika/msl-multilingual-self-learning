@@ -2,6 +2,7 @@
 observations as OpenHands' in-process FileEditorExecutor, action for action, including undo across separate helper
 processes (history on disk) and a payload too big for one argv string (uploaded first)."""
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -27,15 +28,19 @@ def actions(root):
             ]
 
 
-def test_remote_equals_local(bridge, tmp_path):
+@pytest.mark.parametrize("server", [True, False])
+def test_remote_equals_local(bridge, tmp_path, server):
     from openhands.tools.file_editor.impl import FileEditorExecutor
     from src.agents.remote_file_editor import RemoteFileEditorExecutor
     local_root, remote_root = tmp_path / "L", tmp_path / "R"
     local_root.mkdir()
     remote_root.mkdir()
     local = FileEditorExecutor(workspace_root=str(local_root))
-    remote = RemoteFileEditorExecutor(bridge, str(remote_root), str(tmp_path / "hist"), user=None,
-                                      python=sys.executable, helper=str(REPO / "src/agents/sandbox/oh_file_editor.py"))
+    import uuid
+    hist = Path(f"/tmp/fehist-{uuid.uuid4().hex[:8]}")           # a unix socket path must stay < 108 bytes
+    remote = RemoteFileEditorExecutor(bridge, str(remote_root), str(hist), user=None,
+                                      python=sys.executable, helper=str(REPO / "src/agents/sandbox/oh_file_editor.py"),
+                                      server=server)
     for la, ra in zip(actions(local_root), actions(remote_root)):
         lo, ro = local(la), remote(ra)
         norm = lambda o, r: o.text.replace(str(r), "<ROOT>")
@@ -45,4 +50,18 @@ def test_remote_equals_local(bridge, tmp_path):
     assert (remote_root / "a.py").read_text() == (local_root / "a.py").read_text()
     assert (remote_root / "big.py").read_text() == (local_root / "big.py").read_text()
     assert any("--file" in c for c in bridge.fake.calls)              # the big create went through an upload
-    assert bridge.stats.summary()["kinds"]["fe"]["n"] >= len(actions(remote_root))
+    kinds = bridge.stats.summary()["kinds"]
+    if server:
+        log = (hist / "server.log").read_text() if (hist / "server.log").exists() else ""
+        dbg = (remote.server_failures, [c[:160] for c in bridge.fake.calls if "--client" in c or "--serve" in c][:30], log[-2000:])
+        assert kinds["fe_start"]["n"] == 1 and "fe_oneshot" not in kinds and remote.server_up, dbg
+        assert kinds["fe"]["p50_ms"] < 1000, kinds["fe"]                 # vs ~4 s with the one-shot helper
+        import subprocess
+        subprocess.run(["kill", (hist / "fe.sock.pid").read_text()])   # killed: restarted once
+        import time
+        time.sleep(0.5)
+        o = remote(actions(remote_root)[1])
+        assert "hi" in o.text and kinds is not None and bridge.stats.summary()["kinds"]["fe_start"]["n"] == 2
+        remote.close()
+    else:
+        assert kinds["fe_oneshot"]["n"] >= len(actions(remote_root))

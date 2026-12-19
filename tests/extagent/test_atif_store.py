@@ -151,6 +151,8 @@ def test_resolve_config_and_dispatch_cmd(tmp_path, monkeypatch):
     assert s["LAB_MODE"] == "selector" and s["LAB_TOKENS_EXT"] == "0"
     with pytest.raises(ValueError):
         resolve_config({"preset": "huge"}, environ={})
+    z = resolve_config({"mode": "lab", "terminal_max_timeout": 0}, environ={"LLM_TIMEOUT": "0", "CONDENSER_MAX_EVENTS": "120"})
+    assert "LLM_TIMEOUT" not in z and "TERMINAL_MAX_TIMEOUT" not in z and z["CONDENSER_MAX_EVENTS"] == "120"
     monkeypatch.setenv("DISPATCH_LAB", "1")
     monkeypatch.setenv("DISPATCH_AGENT_KIND", "external")
     monkeypatch.setenv("SANDBOX", "hpcsb")
