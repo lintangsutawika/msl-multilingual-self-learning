@@ -468,14 +468,14 @@ def main() -> int:
     except Exception as e:  # noqa: BLE001
         log(event="version", error=str(e)[:200])
 
-    current = {"claude": None}
+    current = {"claude": None, "marked": 0}
     if mark_every > 0 and mark_since is not None:
         def marker():
-            me, total = os.getpid(), 0
+            me = os.getpid()
             while True:
                 try:
-                    total += mark_oom_preferred(mark_since, ancestors(me) | {current["claude"] or -1},
-                                                spare_children_of=me)
+                    current["marked"] += mark_oom_preferred(mark_since, ancestors(me) | {current["claude"] or -1},
+                                                            spare_children_of=me)
                 except Exception:  # noqa: BLE001 - best effort
                     pass
                 time.sleep(mark_every)
@@ -559,7 +559,7 @@ def main() -> int:
         used = time.time() - t0
         log(event="segment_end", seg=seg, rc=rc, killed=killed["why"], result=counter.result, new_steps=new_steps,
             new_tool_calls=counter.tool_calls - tools_before, steps=counter.steps, tool_calls=counter.tool_calls,
-            elapsed_s=round(used))
+            elapsed_s=round(used), oom_marked=current["marked"])
         errs = errs + 1 if new_steps == 0 else 0
         resume = resume or counter.steps > 0
         if not resume:  # nothing recorded in the session yet: the next try starts a new one

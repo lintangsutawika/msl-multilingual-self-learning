@@ -246,9 +246,10 @@ def test_restart_with_no_time_left_stops(tmp_path):
 
 
 def test_oom_mark_sweep_marks_tool_commands_not_claude(tmp_path):
-    state, _, _, _ = run_runner(tmp_path, MAX_ITERATIONS="1", FAKE_CHILD_WAIT="1.5", CC_OOM_MARK_S="0.2")
+    state, events, _, _ = run_runner(tmp_path, MAX_ITERATIONS="1", FAKE_CHILD_WAIT="1.5", CC_OOM_MARK_S="0.2")
     c = state["calls"][0]
     assert c["child_adj"] == "1000" and c["own_adj"] != "1000"
+    assert [e for e in events if e["event"] == "segment_end"][0]["oom_marked"] >= 1
 
 
 def test_mark_oom_preferred():
