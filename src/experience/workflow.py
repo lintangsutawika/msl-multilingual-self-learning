@@ -354,7 +354,8 @@ class ExperienceWorkflow(GroupRolloutWorkflow):
         rec = {"at": time.time(), "exp": m["exp"], "task": m.get("task"), "kind": m.get("kind"),
                "policy_version": self.version, "claim_rtt_s": m.get("_claim_rtt"), "claim_batch": m.get("_claim_batch"),
                "ready_at": m.get("ready_at"), "finished_at": (m.get("outcome") or {}).get("finished_at"),
-               "taken_at": m.get("taken_at"), "rows_out": len(list(out or [])), "action_tokens": act,
+               "taken_at": m.get("taken_at"), "reward": (m.get("outcome") or {}).get("reward"),
+               "rows_out": len(list(out or [])), "action_tokens": act,
                "zero_adv_tokens": zero, "verdict": getattr(out, "verdict", None), **{k: info.get(k) for k in
                                                                                     ("segments", "rows", "dropped",
                                                                                      "staleness", "calls")}}
