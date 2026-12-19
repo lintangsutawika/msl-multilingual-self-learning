@@ -317,10 +317,29 @@ def run_command(args: str) -> str:
     return a
 
 
+def ownership_only(step: "Step") -> bool:
+    """Whether a RUN step only makes directories and sets owners / modes (mkdir, chown, chmod joined by && or ;), so that
+    it can be replayed on top of a prepared image whose extraction lost the owners it set."""
+    if step.ins != "RUN":
+        return False
+    parts = [x.strip() for x in re.split(r"&&|;", run_command(step.args)) if x.strip()]
+    return bool(parts) and all(re.match(r"(mkdir|chown|chmod)\s", x) for x in parts)
+
+
+def copy_chown(args: str) -> str | None:
+    """The owner of a COPY/ADD --chown=<user>[:<group>] flag, or None. Docker gives the copied files that owner, which
+    matters when the agent runs as an unprivileged user and the build context is private (mode 600 sources)."""
+    toks = shlex.split(args) if not args.strip().startswith("[") else []
+    for t in toks:
+        if t.startswith("--chown="):
+            return t.split("=", 1)[1] or None
+    return None
+
+
 def copy_plan(args: str, context: Path, workdir: str | None) -> list[tuple[Path, str]]:
     """(host source, sandbox destination) pairs for a COPY/ADD line, with Docker's rules: a
     directory's contents go into dst; files go to dst, or into it when dst ends in / or there are
-    several sources. --chown/--chmod are dropped (root owns everything here); --from, URLs and
+    several sources. --chown is applied after the upload (copy_chown), --chmod is dropped; --from, URLs and
     ADD's archive extraction are unsupported."""
     toks = shlex.split(args) if not args.strip().startswith("[") else json.loads(args)
     flags = [t for t in toks if t.startswith("--")]
@@ -522,7 +541,13 @@ class HpcSandboxEnvironment(BaseEnvironment):
         if self.task_env_config.docker_image or not self._dockerfile.steps:
             return []
         if (prep := self._prepared()) is not None:
-            return self._dockerfile.steps[prep[1]:]
+            # The sandbox's rootfs is the SIF extracted as this user (build --sandbox --fix-perms), so every file of it
+            # is root-owned in the sandbox: a baked `chown` is lost. Replay the baked steps that only set up
+            # directories and owners (no network, cheap), e.g. science-rl tbs: mkdir /work && chown 65534:65534 /work.
+            # Their directories already exist in the image, so each mkdir is made idempotent (-p).
+            baked = [st._replace(args=re.sub(r"(?<![\w-])mkdir (?!-p\b)", "mkdir -p ", st.args))
+                     for st in self._dockerfile.steps[:prep[1]] if ownership_only(st)]
+            return baked + self._dockerfile.steps[prep[1]:]
         mode = self._dockerfile_steps
         msg = (f"{self.environment_dir}/Dockerfile has build steps on top of {self.image}: "
                f"{self._dockerfile.build_steps[:3]}")
@@ -543,6 +568,10 @@ class HpcSandboxEnvironment(BaseEnvironment):
                 for m in self._mounts:
                     if m.get("read_only") and m.get("target"):
                         cmd = re.sub(r"chown -R \S+ " + re.escape(str(m["target"])) + r"(?=[;\s]|$)", "true", cmd)
+                # The sandbox creates the final WORKDIR at start, before any step; a Docker build creates it only at its
+                # WORKDIR line, so a RUN before that line may mkdir it without -p (science-rl tbs tasks:
+                # mkdir /work && chown 65534:65534 /work). Make just that mkdir idempotent.
+                cmd = re.sub(r"(?<![\w-])mkdir (?=" + re.escape(self._workdir) + r"(?=[;&|\s]|$))", "mkdir -p ", cmd)
                 await self._root_exec(f"mkdir -p {shlex.quote(cwd)}", timeout_s=60)
                 r = await self._root_exec(cmd, cwd=cwd, env=s.env or None)
                 if r.exit_code != 0:
@@ -554,9 +583,22 @@ class HpcSandboxEnvironment(BaseEnvironment):
                             (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")):
                         raise UnsupportedStep(f"ADD of an archive (auto-extract) is not replayable: {src.name}")
                     if src.is_dir():
+                        # Docker copies a directory's contents and leaves an existing dst's owner and mode alone; the
+                        # sandbox upload also applies the source directory's own (root, the host's mode) to dst.
+                        q = shlex.quote(dst)
+                        before = await self._root_exec(f"stat -c '%u:%g %a' {q} 2>/dev/null", timeout_s=60)
                         await self.upload_dir(src, dst)
+                        if before.exit_code == 0 and (meta := (before.stdout or "").split()) and len(meta) == 2:
+                            await self._root_exec(f"chown {meta[0]} {q} && chmod {meta[1]} {q}", timeout_s=60)
                     else:
                         await self.upload_file(src, dst)
+                    if owner := copy_chown(s.args):  # COPY --chown=u:g: the copied entries (not dst itself) get it
+                        paths = ([f"{dst.rstrip('/')}/{c.name}" for c in src.iterdir()] if src.is_dir() else [dst])
+                        if paths:
+                            r = await self._root_exec(f"chown -R {shlex.quote(owner)} "
+                                                      + " ".join(shlex.quote(x) for x in paths), timeout_s=300)
+                            if r.exit_code != 0:
+                                raise RuntimeError(f"COPY --chown={owner} failed: {(r.stderr or '')[-500:]}")
             else:
                 raise UnsupportedStep(f"Dockerfile {s.ins} is not replayable: {s.args[:80]}")
 
@@ -651,9 +693,12 @@ class HpcSandboxEnvironment(BaseEnvironment):
             await self._upload_rewritten()
             if not self.capabilities.mounted:
                 # MSL: harbor writes the agent's log as the task's (unprivileged) agent user: > /logs/agent/steps.jsonl.
-                # Unmounted, /logs lives in the sandbox and would be root-owned 755, so make it writable for all users.
-                await self._root_exec("mkdir -p /logs/agent /logs/verifier /logs/artifacts && chmod 1777 /logs /logs/agent "
-                                      "/logs/verifier /logs/artifacts", timeout_s=60)
+                # Unmounted, /logs lives in the sandbox and would be root-owned 755, so make its subdirectories writable
+                # for all users. /logs itself stays root-owned 755: a separate verifier may check that its parents are
+                # root-owned and not group/other-writable (science-rl submission_harness: "Trusted path must be
+                # root-owned and immutable: /logs").
+                await self._root_exec("mkdir -p /logs/agent /logs/verifier /logs/artifacts && chmod 755 /logs && "
+                                      "chmod 1777 /logs/agent /logs/verifier /logs/artifacts", timeout_s=60)
         except BaseException:
             await self.stop(delete=True)  # a half-set-up sandbox would otherwise outlive the trial
             raise
@@ -882,6 +927,8 @@ class HpcSandboxEnvironment(BaseEnvironment):
                 raise SandboxInfraError(f"sandbox lost (infrastructure failure): {self._infra}")
             raise RuntimeError("hpc-sandbox environment not started")
         resolved = self._resolve_user(user)
+        if isinstance(resolved, str) and resolved.isdigit():  # task.toml user = "65534": a uid, not a name for su
+            resolved = int(resolved)
         if resolved is not None and str(resolved) not in ("root", "0"):
             who = (f"$(getent passwd {resolved} | cut -d: -f1)" if isinstance(resolved, int)
                    else shlex.quote(str(resolved)))
