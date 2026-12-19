@@ -170,3 +170,10 @@ def test_resolve_config_and_dispatch_cmd(tmp_path, monkeypatch):
     assert "SECRET-KEY" not in s and d.EXT_AGENT in cmd and str(d.EXT_VENV / "bin" / "harbor") == cmd[0]
     assert "mode=lab" in s and "parallel=2" in s and "base_url=http://127.0.0.1:4242" in s and "session=spooky__1r0" in s
     sys.modules.pop("src.rollout.dispatch", None)
+
+
+def test_task_from_trial_config(tmp_path):
+    from src.agents.lab_openhands_agent import task_from_trial_config
+    (tmp_path / "config.json").write_text(json.dumps({"task": {"path": "/x/tasks/nomad2018-predict-transparent-conductors/"}}))
+    assert task_from_trial_config(tmp_path) == "nomad2018-predict-transparent-conductors"
+    assert task_from_trial_config(tmp_path / "none") is None
