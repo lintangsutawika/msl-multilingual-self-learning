@@ -413,3 +413,10 @@ in the sandbox (`oh_file_editor.py --daemon`, fully detached; stdlib client per 
 Before Stage 2 (the file-editor latency is fixed); token
 trajectories outside the upload-back (or `tokens=off` evals as planned); the parity margin (§15 decision 8); the
 Stage 1 gates on the GPU smoke; `harbor job resume` without the trial.py patch.
+
+## 17. Next: experience service and credit estimators
+
+The successor of the spool and the credit path are designed in [`EXPERIENCE_AND_CREDIT.md`](EXPERIENCE_AND_CREDIT.md): a
+durable experience service that the LabAgent streams steps to and a Harbor job plugin posts outcomes to; an
+`ExperienceWorkflow` that returns trajectories so platoon converts and credits them; `LabCredit` and OPCD
+(`ContextDistill`) as platoon credit estimators; stages E0-E3 and O1-O2.
