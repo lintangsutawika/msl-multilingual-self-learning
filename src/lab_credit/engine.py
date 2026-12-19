@@ -315,14 +315,8 @@ class LabCredit:
             trial = f.stem
             if not self.wanted(trial):
                 continue
-            if trial not in self.sel_raw:
-                try:
-                    sel = json.loads(f.read_text())
-                except Exception:
-                    continue  # being written
-                self.sel_raw[trial] = self.selector_facts(trial, sel)
-                if "skip" in self.sel_raw[trial]:
-                    self.log(f"accum sel {trial}: skipped ({self.sel_raw[trial]['skip']})")
+            if self.selector_facts(trial) is None:
+                continue  # being written
             raw = self.sel_raw[trial]
             if "skip" in raw:
                 continue
@@ -361,9 +355,19 @@ class LabCredit:
                 self.log(line)
         return out
 
-    def selector_facts(self, trial: str, sel: dict) -> dict:
-        """One selector trial's facts from its selection (selections/<trial>.json, or its selection.json with t):
-        {"skip": reason} or {task, t, cands [{id, val, test, r_val, r_test}], nominee, best_val}."""
+    def selector_facts(self, trial: str, sel: dict | None = None) -> dict | None:
+        """A selector trial's facts (cached once decided): {task, t, cands (best validation first, each with its
+        record's verifier rewards), nominee, best_val}, or {"skip": reason}. sel: its selection (the Harbor plugin
+        passes the trial's own selection.json, before the dispatcher stores it); None: read selections/<trial>.json,
+        and None while that file is missing or being written. Shared by selector_eligible, the platoon estimator's
+        peer source (src/lab_credit/peers.py) and the experience service's outcomes (src/experience/outcomes.py)."""
+        if sel is None:
+            if trial in self.sel_raw:
+                return self.sel_raw[trial]
+            try:
+                sel = json.loads((self.cfg.sel_dir / f"{trial}.json").read_text())
+            except Exception:
+                return None  # being written
         comp, reason = self.competition(trial), None
         if sel.get("skipped"):
             reason = f"skipped by the runner: {sel['skipped']}"
@@ -394,9 +398,12 @@ class LabCredit:
                               "test": to_score(p.get("test_score")) if p.get("test_valid") else None,
                               "r_val": rw["val"], "r_test": rw["test"]})
         if reason is not None:
-            return {"skip": reason, "task": comp}
-        return {"task": comp, "t": sel.get("t"), "cands": cands, "nominee": sel.get("nominee"),
-                "best_val": sel.get("best_val")}
+            self.sel_raw[trial] = {"skip": reason}
+            self.log(f"accum sel {trial}: skipped ({reason})")
+            return self.sel_raw[trial]
+        self.sel_raw[trial] = {"task": comp, "t": sel.get("t"), "cands": cands, "nominee": sel.get("nominee"),
+                               "best_val": sel.get("best_val")}
+        return self.sel_raw[trial]
 
     # --- after a batch -----------------------------------------------------------------------------------------
     def fix(self, batch) -> None:

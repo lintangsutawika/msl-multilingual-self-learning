@@ -1,11 +1,48 @@
 """Compare two parity_spool.py outputs (old = main's spool_rollout, new = lab_credit + SpoolWorkflow).
 
     python parity_cmp.py OLD.json NEW.json
+    python parity_cmp.py --est EST.json      (E1: parity_est.py's platoon credit estimator vs today's lab_credit)
 
 Everything must be equal except the rewards / advantages of saturated tasks (the old trainer ranked them against its
 own runs; the verifier's reward is the leaderboard percentile, and they are no longer trained). Prints the counts.
 """
 import json, re, sys
+
+
+def est_report(path: str) -> None:
+    """E1 verdict: pass `claim` (taken where today froze A) must equal today on every experience and every trained
+    token; pass `ready` (taken at first readiness) is reported, with the reasons of its differences."""
+    E = json.load(open(path))
+    ok = True
+    print(f"config {E['config']}  ({E.get('secs')} s)")
+    print(f"{'pass':6} {'groups':>7} {'A equal':>8} {'A diff':>7} {'failed':>6} {'rows cmp':>9} {'rows eq':>8} "
+          f"{'rows diff':>9} {'tokens cmp':>11} {'tokens eq':>11} {'ready only':>10}")
+    for p, s in E["passes"].items():
+        diff_rows = s.get("rows_adv_diff", 0) + s.get("rows_mask_diff", 0)
+        print(f"{p:6} {s.get('groups', 0):>7} {s.get('A_equal', 0):>8} {s.get('A_diff', 0):>7} {s.get('failed', 0):>6} "
+              f"{s.get('rows_compared', 0):>9} {s.get('rows_equal', 0):>8} {diff_rows:>9} "
+              f"{s.get('tokens_compared', 0):>11} {s.get('tokens_equal', 0):>11} "
+              f"{s.get('ready_never_claimed_today', 0):>10}")
+        print("       cases: " + ", ".join(f"{k[5:]} {v}" for k, v in s.items() if k.startswith("case:"))
+              + f"; trained rows today {s.get('trained_rows_today')}; frontier conflicts {s.get('frontier_conflicts')}")
+        if p == "claim":
+            ok &= (s.get("A_diff", 0) == 0 and diff_rows == 0 and s.get("failed", 0) == 0
+                   and s.get("rows_compared", 0) == s.get("trained_rows_today"))
+    rc = E.get("ready_vs_claim")
+    if rc:
+        print(f"ready vs claim: {rc['held']}")
+        for k, v in sorted(rc["diff_reasons"].items(), key=lambda kv: -kv[1]):
+            print(f"   {v:6}  {k}")
+        for x in rc["examples"]:
+            print("   ", json.dumps(x))
+    for x in E.get("claim_mismatch_examples") or []:
+        print("   claim mismatch:", json.dumps(x)[:400])
+    print("E1 PARITY OK (claim pass equal on every experience and token)" if ok else "E1 PARITY MISMATCH")
+
+
+if sys.argv[1] == "--est":
+    est_report(sys.argv[2])
+    sys.exit(0)
 
 A, B = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 sat = set(A.get("saturated") or {})

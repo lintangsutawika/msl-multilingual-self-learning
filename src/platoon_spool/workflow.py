@@ -138,10 +138,10 @@ def segment_datum_dict(seg: list[dict], advantage: float, checkpoint_version: in
                                "mask": mask[1:], "checkpoint_version": [checkpoint_version]}}
 
 
-def segment_datum(seg: list[dict], advantage: float, checkpoint_version: int, task_id: str = "", trajectory_id: str = "",
-                  version_of=lambda v: v + VERSION_OFFSET):
-    """The tinker.Datum platoon's trajectory_to_data builds for this segment (its calls as TinkerLLMInteractions, one
-    trajectory step each). Exactly one datum: the calls extend each other."""
+def segment_data(seg: list[dict], advantage: float, checkpoint_version: int, task_id: str = "", trajectory_id: str = "",
+                 version_of=lambda v: v + VERSION_OFFSET):
+    """platoon's trajectory_to_data over this segment (its calls as TinkerLLMInteractions, one trajectory step each):
+    its TrajectoryDataResult (datums, own_versions, datum_calls). Exactly one datum: the calls extend each other."""
     import tinker
     from tinker_cookbook.completers import TokensWithLogprobs
     from platoon.gateway.core import TinkerLLMInteraction  # platoon's own module name (its rollout-side model proxy)
@@ -159,7 +159,13 @@ def segment_datum(seg: list[dict], advantage: float, checkpoint_version: int, ta
                              trajectory_advantage=advantage, checkpoint_version=checkpoint_version)
     if len(res.datums) != 1:
         raise ValueError(f"segment {seg[0]['id']} made {len(res.datums)} datums")
-    return res.datums[0]
+    return res
+
+
+def segment_datum(seg: list[dict], advantage: float, checkpoint_version: int, task_id: str = "", trajectory_id: str = "",
+                  version_of=lambda v: v + VERSION_OFFSET):
+    """The tinker.Datum platoon's trajectory_to_data builds for this segment (segment_data's one datum)."""
+    return segment_data(seg, advantage, checkpoint_version, task_id, trajectory_id, version_of).datums[0]
 
 
 def datum_to_dict(datum) -> dict:
