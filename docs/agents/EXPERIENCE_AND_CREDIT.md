@@ -1,8 +1,8 @@
 # Experience service and credit estimators (design)
 
-Status: design (companion to `EXTERNAL_LAB_AGENT.md` §17). Implementation of E0, E2 and E3-prep on branch
-`port/experience` (§9 records what was built and measured); E1 (the PeerSource `LabCredit` estimator) on
-`port/labcredit-est`.
+Status: design (companion to `EXTERNAL_LAB_AGENT.md` §17). E0, E2 and E3-prep are implemented on branch
+`port/experience` (§9 records what was built and measured). E1, the PeerSource `LabCredit` estimator, was built on
+`port/labcredit-est` and is merged into `port/experience`.
 Architecture: the user's page (https://claude.ai/artifact/DKCh7g6t323rtp9jZb5cdh), figures 1-5.
 
 Naming: miles-tinker = **Trainer**; platoon = **frontend**; the spool becomes the **experience service**.
@@ -126,11 +126,14 @@ is factored out of `LabCredit.experiments()`'s skip rules, so the service's peer
 
 ### 3.5 Ready policy (per run, pluggable)
 - `immediate`: ready once the outcome is in and trainable (single-agent episodes, OPCD).
-- `lab_peers` (the **peer wait moves here**): an experiment is ready when its outcome is `scored`, it is not
-  `capture_gap`, and **either** it has at least `min_peers` peers (other finished, peer-eligible experiments of the task with
-  `|t' - t| ≤ window`, from this run and `peer_runs`) **or** `peer_timeout` has passed since it finished. The
-  estimator's peer rule is the same code (`lab_credit.credit.accum_advantages`), and readiness calls it with the same
-  `now`, so "ready" means "`assign` will find a decided case". `assign` never waits.
+- `lab_peers` (the **peer wait moves here**): an experiment is ready when:
+  - its outcome is `scored`;
+  - it is not `capture_gap`;
+  - `lab_credit.credit.peer_term` (the estimator's own rule, called with the same clock) returns a decided case. That
+    means it has at least `min_peers` peers (other finished, peer-eligible experiments of the task with
+    `|t' - t| ≤ window`, from this run and `peer_runs`), **or** `peer_timeout` has passed since it finished.
+
+  So "ready" means "`assign` will find a decided case" (tested on c3plat1), and `assign` never waits.
 - Selectors are ready once their selection is stored and every candidate's record has a grade (today's
   `selector_eligible` skips become `invalid` outcomes).
 - Stale pre-filter: experiments whose **newest** call is already stale for `policy_version` would leave no row, so they
@@ -239,16 +242,26 @@ Trainer and push rows).
 
 ## 4. LabCredit as a platoon estimator
 
-`credit: lab` (registered by `@credit_estimator("lab", ...)` in `src/credit/lab.py`, which the entry's `package` imports),
-or `credit: src.credit.lab:LabCredit`. It is built on `port/labcredit-est` against the **PeerSource** contract,
-`src/lab_credit/peers.py` (committed first on `port/experience`):
-- `peers(task, version_window, exclude_experiment)` returns `[Peer(experiment_id, version = t, reward, status, facts)]`;
-- `frontier(task, as_of_version, k)` returns the top-k rewards (exact with `experiment=`, from its snapshot);
-- `credited(experiment_id)` reads the credit log.
+`credit: src.lab_credit.estimator:LabCreditEstimator` (also registered as `lab`), from E1 (`port/labcredit-est`,
+merged). It reads one **PeerSource** interface, `src/lab_credit/peers.py`, reconciled from both branches:
+- `now()`;
+- `experiment(id)`;
+- `peers(task, version_window, exclude_experiment)` → `[Peer(exp_id, version = t, reward = R under the estimator's
+  rule, status, finished)]`, **in experiment-id order**, so the float sum of the baseline is bit-equal to today's;
+- `frontier(task, as_of_version, k)`;
+- `selection(id)`;
+- `credited(id)`;
+- optional `credit_log(record)`.
 
-`ServicePeerSource` implements it over the service's read API. Until E1 is green, E2 runs
-`src.credit.engine_lab:EngineLabCredit`, today's `src/lab_credit` engine over the trial dirs wrapped as an
-estimator: the same advantages as `TrialWorkflow`'s claims, frozen at the first credit, with state in checkpoints.
+Two sources implement it:
+- `LabRunSource`: the run's files, E1's parity source.
+- `ServicePeerSource` (factory `service_source`): the facts the Harbor plugin stored, with R from the same
+  `accum_raw` → `experiment_reward` (score keys and metric directions from the run's lab env). On the E0 c3plat1
+  store it gives the same (A, case) as `LabRunSource` for every experiment at 3 clocks (tested).
+
+The frontend builds `credit_options` with `options_from_env(<run lab env>, max_staleness = train.max_staleness)` and
+`source = service_source(url, run, token_file)`. `src.credit.engine_lab:EngineLabCredit` (today's engine over the
+trial dirs, wrapped as an estimator) remains as `EXPERIENCE_CREDIT=engine`.
 
 ### 4.1 Options (`credit_options`) ↔ today's env
 
@@ -296,7 +309,7 @@ estimator: the same advantages as `TrialWorkflow`'s claims, frozen at the first 
 | Today | New | Effect |
 |---|---|---|
 | Group = one segment. Segments of one experiment can land in different steps. A is frozen on the first claim. | Group = one experiment. All its segments are in one step. | A is the same (frozen at the first claim = computed at take). Segments that today went to a later step and were stale there now train, or the reverse. |
-| `batch_size` 128 = 128 segments | `batch_size` counts experiments (≈ 2.6 segments each) | Set `batch_size ≈ 49` to keep about 128 rows, or keep 128 experiments (≈ 330 rows). **Open decision.** |
+| `batch_size` 128 = 128 segments | `batch_size` counts experiments (≈ 2.6 segments each) | Default **49 experiments per step** (about today's 128 segments), a setting (`GLOBAL_BATCH_SIZE`, `C4_B_BATCH`). **Open decision.** |
 | The peer set is computed at the poll that claims | The peer set is as of take time | The same when take = today's first claim. It differs when a ready experiment is taken at another time than today's first claim (today a full batch made it wait while peers arrived). |
 | `trainer_consumed.json`, `accum_fixed.json` on the run dir | the service's take log, the estimator's checkpointed state | A restart without a checkpoint loses the frozen As of taken but untrained groups. They are lost groups anyway (marked `taken`). |
 
@@ -387,7 +400,8 @@ estimator: the same advantages as `TrialWorkflow`'s claims, frozen at the first 
    - the error-token filter runs after credit and may zero distill tokens (logged).
 
 ## 8. Open decisions (for the user)
-1. `batch_size` under group = experiment: about 49 (≈ 128 rows, closest to MSL) or 128 experiments?
+1. `batch_size` under group = experiment: 49 (≈ 128 rows, closest to MSL; the default for now as a setting) or 128
+   experiments?
 2. Mark consumed at take (today's claim semantics, the E0 default) or add leases that expire and re-offer unconsumed groups after a crash?
 3. Service deployment: its own long-walltime rt_HC job (recommended) or inside the rollout-client job?
 4. Auth for external users: bearer tokens over plain HTTP inside ABCI enough, or TLS?
@@ -407,6 +421,7 @@ estimator: the same advantages as `TrialWorkflow`'s claims, frozen at the first 
 | Outcomes, plugin, stream, ingest | `src/experience/{outcomes,harbor_plugin,stream,ingest}.py`; `lab_credit.engine.trial_facts` / `selector_facts` (refactor; tests/accum + labsel 124 passed); `src/agents/capture.py` (sink listeners), `lab_openhands_agent.py` (`--ak experience_*`) | `test_plugin_stream.py` (5, ext venv): stream round trip, service down never blocks, plain outcomes, backfill from the trial dir, **plugin statuses = `experiments()` / `selector_eligible()` on c3plat1** |
 | ExperienceWorkflow, estimators | `src/experience/workflow.py`, `src/credit/{fixed,engine_lab}.py` | `test_workflow.py` (3): datums = `segment_datum` (unaligned + stale drops), handshake refusal, crash + resume exactly once |
 | Frontend, launcher, dispatcher | `src/experience/frontend.py`, `launch_lab.sh EXPERIENCE=1`, `dispatch.py` `DISPATCH_EXPERIENCE_*` | `platoon config validate` ok (credit resolved) |
-| E0 parity | `scripts/experience/e0_parity.py` | c3plat1: 4 polls, **227/227 datums byte-equal, PASS**; accum1: see the report |
+| E0 parity | `scripts/experience/e0_parity.py` | c3plat1: 4 polls, **227/227 datums byte-equal, PASS**; accum1 (C1's polls 10, 40, 80; peers from all 16,156 ingested outcomes, steps of the claimed experiments): byte-equal so far (1,220 + 2,019 datums), see the report |
+| E1 merge | `port/labcredit-est` → `port/experience`; `lab_credit/peers.py` reconciled, `ServicePeerSource`, readiness = `peer_term` | `test_service_source.py`; sandbox venv 165 passed, platoon venv 62 passed |
 | E2 | `scripts/experience/e2_gates.py`, `pipeline_report.py` | the GPU smoke's gates |
 | E3 prep | `scripts/experience/c4_arm.sh`, `c4_compare.py`, `configs/{pool,sandboxhost}/*c4-{A,B}.json` | not launched |
