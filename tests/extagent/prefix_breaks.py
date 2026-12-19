@@ -50,7 +50,9 @@ def classify(prev, cur, user_between):
     a_last_query_moved   a real user message (not a tool response) came between: the template renders earlier turns
                          without their <think> (Qwen: reasoning kept only after the last real user query)
     b_tool_call_reserialised  the re-rendered <tool_call> text differs from the sampled one
-    c_whitespace_trim    the re-rendered turn equals the sampled one up to whitespace (trim / re-wrap)
+    c_whitespace_trim    the re-rendered turn equals the sampled one up to whitespace (trim / re-wrap); also
+                         c_same_text_retokenized (same text, other ids) and c_boundary_retokenized (the generation
+                         prompt's last token merges with the re-rendered turn)
     d_reasoning_not_echoed  the previous turn came back with an empty think block, no user message between
                          (OpenHands did not pass reasoning_content back)
     e_condenser          a condenser call, or the history shrank
@@ -61,6 +63,8 @@ def classify(prev, cur, user_between):
     if len(Q) < len(P):
         return "e_condenser", None
     if Q[: len(P)] != P:
+        if Q[: len(P) - 1] == P[:-1]:  # only the generation prompt's last token ("<think>\n") merged with the turn
+            return "c_boundary_retokenized", {"prompt_last": P[-1:], "rerendered": Q[len(P) - 1: len(P) + 1]}
         return ("a_last_query_moved" if user_between else "f_other:history_rerendered"), None
     raw = tok.decode(R)
     rest = tok.decode(Q[len(P):])
@@ -125,7 +129,7 @@ pairs = sum(tot.values())
 out["total"] = dict(tot)
 out["summary"] = {"pairs": pairs, "extends": tot.get("extends", 0),
                   "breaks": pairs - tot.get("extends", 0),
-                  "tito_fixable": sum(v for k, v in tot.items() if k[:1] in ("b", "c", "d") or k == "f_other:cut"),
+                  "tito_fixable": sum(v for k, v in tot.items() if k[:2] in ("b_", "c_", "d_") or k == "f_other:cut"),
                   "tito_remaining": sum(v for k, v in tot.items() if k != "extends" and (k[:2] in ("a_", "e_")
                                                                                        or k == "f_other:history_rerendered")),
                   "user_turns_between_calls": user_turns[:20]}
