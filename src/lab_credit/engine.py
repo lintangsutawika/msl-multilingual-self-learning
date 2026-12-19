@@ -159,50 +159,73 @@ class LabCredit:
             if not self.wanted(trial):
                 continue
             if trial not in self.raw:
-                # (trials_dir / trial).glob, not trials_dir.glob(f"{trial}/..."): Python's glob matched the literal
-                # trial name against every entry of trials_dir (16k in accum1: ~850 s per full pass)
-                res = next(iter((cfg.trials_dir / trial).glob("*/result.json")), None)
-                if res is None:
+                got = self.trial_facts(trial, index_file=f)
+                if got is None:
                     continue  # still running
-                comp = self.competition(trial)
-                reason = None
-                try:
-                    t = int(json.loads(f.read_text())["t"])
-                except Exception:
-                    reason = "unreadable lab_index"
-                if reason is None and self.infra_failed(trial):
-                    reason = "infrastructure failure"
-                if reason is None and self.directions.get(comp) is None:
-                    reason = "no metric direction"
-                traj = grade = None
-                if reason is None:
-                    for tf in (cfg.trials_dir / trial).glob("*/agent/trajectory.json"):
-                        try:
-                            traj = json.loads(tf.read_text())
-                        except Exception:
-                            pass
-                    if isinstance(traj, dict) and "schema_version" in traj:  # the external agent's root ATIF
-                        traj = (traj.get("extra") or {}).get("lab")
-                    grade = self.grade(trial)
-                    if traj is None or grade is None or "experiments" not in grade:
-                        reason = "no trajectory or no test grades (stopped or crashed)"
-                    elif not cfg.backfill and not has_rewards(grade):
-                        reason = ("grade.json has no verifier rewards (old task tree; replays: "
-                                  "SPOOL_REWARD_BACKFILL=verifier)")
-                if reason is None:
-                    private = self.private(comp)
-                    raw = self.accum_raw(comp, traj, grade, private)
-                    if raw["missing"]:
-                        reason = f"missing verifier reward: {raw['missing']}"
-                if reason is not None:
-                    self.raw[trial] = {"skip": reason}
-                    self.log(f"accum {trial}: skipped ({reason})")
+                self.raw[trial] = got
+                if "skip" in got:
+                    self.log(f"accum {trial}: skipped ({got['skip']})")
                     continue
-                raw.update(trial=trial, task=comp, t=t, finished=res.stat().st_mtime)
-                self.raw[trial] = raw
             if "skip" not in self.raw[trial]:
                 out.append(self.raw[trial])
         return out
+
+    def trial_facts(self, trial: str, index_file: Path | None = None, t: int | None = None,
+                    inputs: dict | None = None) -> dict | None:
+        """One finished experiment's facts (experiments()' rule, uncached): None while it runs (no result.json), else
+        {"skip": reason} or the accum_raw facts + {trial, task, t, finished}. t: from index_file (lab_index), else the
+        given t, else the root trajectory's extra.lab.t (the external agent, read before the dispatcher's index exists).
+        inputs (a dict) receives what the facts were computed from: the lab dict, grade.json and the archive's private
+        entries (the experience service stores them; src/experience)."""
+        cfg = self.cfg
+        # (trials_dir / trial).glob, not trials_dir.glob(f"{trial}/..."): Python's glob matched the literal trial name
+        # against every entry of trials_dir (16k in accum1: ~850 s per full pass)
+        res = next(iter((cfg.trials_dir / trial).glob("*/result.json")), None)
+        if res is None:
+            return None
+        comp = self.competition(trial)
+        reason = None
+        if index_file is not None:
+            try:
+                t = int(json.loads(index_file.read_text())["t"])
+            except Exception:
+                reason = "unreadable lab_index"
+        if reason is None and self.infra_failed(trial):
+            reason = "infrastructure failure"
+        if reason is None and self.directions.get(comp) is None:
+            reason = "no metric direction"
+        traj = grade = None
+        if reason is None:
+            for tf in (cfg.trials_dir / trial).glob("*/agent/trajectory.json"):
+                try:
+                    traj = json.loads(tf.read_text())
+                except Exception:
+                    pass
+            if isinstance(traj, dict) and "schema_version" in traj:  # the external agent's root ATIF
+                traj = (traj.get("extra") or {}).get("lab")
+            grade = self.grade(trial)
+            if traj is None or grade is None or "experiments" not in grade:
+                reason = "no trajectory or no test grades (stopped or crashed)"
+            elif not cfg.backfill and not has_rewards(grade):
+                reason = ("grade.json has no verifier rewards (old task tree; replays: "
+                          "SPOOL_REWARD_BACKFILL=verifier)")
+        if reason is None and t is None:
+            try:
+                t = int(traj["t"])
+            except Exception:
+                reason = "unreadable lab_index"
+        if reason is None:
+            private = self.private(comp)
+            raw = self.accum_raw(comp, traj, grade, private)
+            if raw["missing"]:
+                reason = f"missing verifier reward: {raw['missing']}"
+            elif inputs is not None:
+                ids = {r.get("id") for r in traj.get("archive") or []}
+                inputs.update(lab=traj, grade=grade, private={k: v for k, v in (private or {}).items() if k in ids})
+        if reason is not None:
+            return {"skip": reason, "trial": trial, "task": comp, "finished": res.stat().st_mtime}
+        raw.update(trial=trial, task=comp, t=t, finished=res.stat().st_mtime)
+        return raw
 
     def monitor(self, e: dict) -> dict:
         """R(val) and R(test) of an experiment's submitted file (the verifier's rewards), for the overfitting monitor.
@@ -293,45 +316,13 @@ class LabCredit:
             if not self.wanted(trial):
                 continue
             if trial not in self.sel_raw:
-                comp, reason, sel = self.competition(trial), None, None
                 try:
                     sel = json.loads(f.read_text())
                 except Exception:
                     continue  # being written
-                if sel.get("skipped"):
-                    reason = f"skipped by the runner: {sel['skipped']}"
-                elif self.directions.get(comp) is None:
-                    reason = "no metric direction"
-                elif self.infra_failed(trial):
-                    reason = "infrastructure failure"
-                elif len(sel.get("candidates") or []) < 2:
-                    reason = "fewer than 2 candidates"
-                private = {}
-                if reason is None:
-                    private = self.private(comp, required=True)
-                    if private is None:
-                        reason = "no private.json"
-                if reason is None:
-                    missing = [c["id"] for c in sel["candidates"] if c.get("id") not in private]
-                    if missing:
-                        reason = f"candidates without a test grade: {missing}"
-                cands = []
-                if reason is None:
-                    for c in sel["candidates"]:
-                        p = private[c["id"]]
-                        rw = self.rewards.record(comp, p, val_score=c.get("score"))
-                        if rw is None:
-                            reason = f"candidate {c['id']} has no verifier reward"
-                            break
-                        cands.append({"id": c["id"], "val": to_score(c.get("score")),
-                                      "test": to_score(p.get("test_score")) if p.get("test_valid") else None,
-                                      "r_val": rw["val"], "r_test": rw["test"]})
-                if reason is not None:
-                    self.sel_raw[trial] = {"skip": reason}
-                    self.log(f"accum sel {trial}: skipped ({reason})")
-                    continue
-                self.sel_raw[trial] = {"task": comp, "t": sel.get("t"), "cands": cands, "nominee": sel.get("nominee"),
-                                       "best_val": sel.get("best_val")}
+                self.sel_raw[trial] = self.selector_facts(trial, sel)
+                if "skip" in self.sel_raw[trial]:
+                    self.log(f"accum sel {trial}: skipped ({self.sel_raw[trial]['skip']})")
             raw = self.sel_raw[trial]
             if "skip" in raw:
                 continue
@@ -369,6 +360,43 @@ class LabCredit:
                 self.logged[trial] = line
                 self.log(line)
         return out
+
+    def selector_facts(self, trial: str, sel: dict) -> dict:
+        """One selector trial's facts from its selection (selections/<trial>.json, or its selection.json with t):
+        {"skip": reason} or {task, t, cands [{id, val, test, r_val, r_test}], nominee, best_val}."""
+        comp, reason = self.competition(trial), None
+        if sel.get("skipped"):
+            reason = f"skipped by the runner: {sel['skipped']}"
+        elif self.directions.get(comp) is None:
+            reason = "no metric direction"
+        elif self.infra_failed(trial):
+            reason = "infrastructure failure"
+        elif len(sel.get("candidates") or []) < 2:
+            reason = "fewer than 2 candidates"
+        private = {}
+        if reason is None:
+            private = self.private(comp, required=True)
+            if private is None:
+                reason = "no private.json"
+        if reason is None:
+            missing = [c["id"] for c in sel["candidates"] if c.get("id") not in private]
+            if missing:
+                reason = f"candidates without a test grade: {missing}"
+        cands = []
+        if reason is None:
+            for c in sel["candidates"]:
+                p = private[c["id"]]
+                rw = self.rewards.record(comp, p, val_score=c.get("score"))
+                if rw is None:
+                    reason = f"candidate {c['id']} has no verifier reward"
+                    break
+                cands.append({"id": c["id"], "val": to_score(c.get("score")),
+                              "test": to_score(p.get("test_score")) if p.get("test_valid") else None,
+                              "r_val": rw["val"], "r_test": rw["test"]})
+        if reason is not None:
+            return {"skip": reason, "task": comp}
+        return {"task": comp, "t": sel.get("t"), "cands": cands, "nominee": sel.get("nominee"),
+                "best_val": sel.get("best_val")}
 
     # --- after a batch -----------------------------------------------------------------------------------------
     def fix(self, batch) -> None:
