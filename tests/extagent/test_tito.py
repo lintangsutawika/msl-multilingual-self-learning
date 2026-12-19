@@ -120,7 +120,7 @@ def test_b_fallbacks(r):
     sample(r, c, h, "Ok.\n</think>\n\n" + call_xml("pwd") + end, echo("pwd", 2))
     q = c.prepare("default", h + [echo("pwd", 2), tool(2, "/w"), {"role": "user", "content": "Continue."}], TOOLS)[1]
     assert q.reason in ("stitched", "rerender_differs")  # reasoning not echoed: empty think either way
-    c = TitoClient(r)
+    c = TitoClient(r, stitch="extend")
     sample(r, c, BASE, raw, echo("ls", 1, "Look."))
     hh = BASE + [echo("ls", 1, "Look."), tool(1, "a.py")]
     sample(r, c, hh, "Ok.\n</think>\n\n" + call_xml("pwd") + end, echo("pwd", 2, "Ok."))
@@ -237,7 +237,7 @@ def test_preserve_thinking_keeps_streams_across_user_turns():
     assert r.template_knows("preserve_thinking")
     end = "<|im_end|>"
     for kw, want in (({}, "rerender_differs"), ({"preserve_thinking": True}, "stitched")):
-        c = TitoClient(r, kw)
+        c = TitoClient(r, kw, stitch="extend")
         ids, q = c.prepare("default", BASE, TOOLS)
         p1 = r.encode(r.render_text(BASE, TOOLS, True, **kw))
         r1 = r.encode("Look.\n</think>\n\n" + call_xml("ls") + end)
@@ -280,3 +280,84 @@ def test_preserve_thinking_kwarg_sent(r):
         assert seen[0]["chat_template_kwargs"] == {"preserve_thinking": True}
     finally:
         srv.shutdown()
+
+
+
+def _ids_with(r, kw=None):
+    return lambda msgs, gen=True: r.encode(r.render_text(msgs, TOOLS, gen, **(kw or {})))
+
+
+SUFFIX_CASES = {
+    "tool result": [tool(1, "a.py")],
+    "multiple tool results": [tool(1, "a.py"), tool(1, "b.py"), tool(1, "c.py")],
+    "user nudge": [{"role": "user", "content": "You ended without submitting. Continue."}],
+    "tool result then nudge": [tool(1, "a.py"), {"role": "user", "content": "Continue."}],
+}
+
+
+@pytest.mark.parametrize("model", [QWEN, Q36])
+@pytest.mark.parametrize("case", list(SUFFIX_CASES))
+def test_suffix_tokens_are_the_full_renders_tail(model, case):
+    """(1) suffix mode: the appended tokens equal the tail of the template's full render (token for token), for
+    tool results, several tool results (one user turn of <tool_response> blocks), a nudge and a tool result + nudge,
+    with the 9B's and the 35B's templates. The raw stream before it is the sampled turn, not the re-render."""
+    if not os.path.isdir(model):
+        pytest.skip("no tokenizer")
+    from src.agents.tito import ChatRenderer, TitoClient
+    r = ChatRenderer(model)
+    c = TitoClient(r)
+    raw = "Look.\n</think>\n\n" + call_xml("ls") + "<|im_end|>"
+    _, _, p1, r1 = sample(r, c, BASE, raw, echo("ls", 1))
+    msgs = BASE + [echo("ls", 1, "Look.")] + SUFFIX_CASES[case]   # the harness echoes the reasoning
+    ids, q = c.prepare("default", msgs, TOOLS)
+    assert q.reason == "stitched", q
+    assert ids[: len(p1) + len(r1)] == p1 + r1
+    suffix = ids[len(p1) + len(r1):]
+    full = _ids_with(r)(msgs)
+    assert full[-len(suffix):] == suffix
+    text = r.tokenizer.decode(suffix)
+    if "tool" in case:
+        assert text.count("<tool_response>") == len([m for m in SUFFIX_CASES[case] if m["role"] == "tool"])
+        assert text.count("<|im_start|>user") == 1 + (1 if "nudge" in case else 0)
+    assert text.endswith("<|im_start|>assistant\n<think>\n")
+
+
+@pytest.mark.parametrize("model", [QWEN, Q36])
+def test_nudge_suffix_stitches_extend_falls_back(model):
+    """(2) a nudge (a real user turn) after reasoning-echoed turns: suffix mode stitches (the raw reasoning stays in
+    the stream although the native template would drop it now: intended, on-policy), extend mode falls back.
+    (3) the condenser still starts a new stream. (4) the trainer reader: one segment across the nudge."""
+    if not os.path.isdir(model):
+        pytest.skip("no tokenizer")
+    from src.agents.tito import ChatRenderer, TitoClient
+    from src.lab_credit.spool import segments
+    r = ChatRenderer(model)
+    end = "<|im_end|>"
+    outcome, calls = {}, {}
+    for mode in ("suffix", "extend"):
+        c = TitoClient(r, stitch=mode)
+        recs = []
+        h = list(BASE)
+        for i, (raw, rep_, new) in enumerate([
+                ("Look.\n</think>\n\n" + call_xml("ls") + end, echo("ls", 1, "Look."), [tool(1, "a.py")]),
+                ("Ok.\n</think>\n\n" + call_xml("pwd") + end, echo("pwd", 2, "Ok."),
+                 [tool(2, "/w"), {"role": "user", "content": "You ended without submitting. Continue."}]),
+                ("Again.\n</think>\n\n" + call_xml("ls -l") + end, echo("ls -l", 3, "Again."), [tool(3, "x")])]):
+            ids, q, p, rr = sample(r, c, h, raw, rep_)
+            recs.append({"id": f"{mode}{i}", "ts": i, "prompt_token_ids": p, "response_token_ids": rr,
+                         "response_logprobs": [-0.1] * len(rr), "ids_logprobs_aligned": True, "weight_version": 0,
+                         "reason": q.reason})
+            h = h + [rep_] + new
+        outcome[mode] = [x["reason"] for x in recs]
+        calls[mode] = recs
+        if mode == "suffix":
+            # the nudge call keeps the first turns' raw reasoning, which the native template now drops
+            dec = r.tokenizer.decode(recs[2]["prompt_token_ids"])
+            assert "Look." in dec and "Look." not in r.tokenizer.decode(_ids_with(r)(h[:-2]))
+            # the condenser rewrote the history: a new stream
+            q = c.prepare("default", [BASE[0], {"role": "user", "content": "Summary of the work so far."}], TOOLS)[1]
+            assert q.reason == "history_changed"
+    assert outcome["suffix"] == ["first", "stitched", "stitched"]
+    assert outcome["extend"] == ["first", "stitched", "rerender_differs"]
+    assert [len(s) for s in segments(calls["suffix"])] == [3]
+    assert len(segments(calls["extend"])) >= 2

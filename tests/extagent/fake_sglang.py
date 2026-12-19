@@ -9,7 +9,8 @@ calls of a conversation extend each other like a real chat template's. The repli
 
   first experiment seen   explore, write a script (file_editor), run + validate it, `experiments submit` (submitted)
   second experiment       explore, write, run + validate, then wait on long `sleep`s until the time cap: the lab
-                          auto-submits its validated file (auto-submit, time notes, watchdog pause)
+                          auto-submits its validated file (auto-submit, time notes, watchdog pause); with
+                          --stop-early it first stops once without submitting (the lab's nudge, a real user turn)
   selector                `experiments candidates`, then `experiments nominate <first id> --reason ...`
   anything else           a plain-text answer (the forwarder probe)
 """
@@ -112,6 +113,8 @@ def script(msgs: list) -> tuple[str, dict | None]:
             f'--conclusion "The pipeline works end to end; the score is the floor." --tags baseline,constant'))
     if role == "submit":
         return "Submitted.", None
+    if n == len(steps) and "--stop-early" in __import__("sys").argv:
+        return "I am done for now.", None  # ends the conversation without submitting: the lab nudges (LAB_NUDGES)
     if "TIME IS UP" in last or n > 60:
         return "Out of time.", None
     return "Waiting for more time to pass.", tool("terminal", command="sleep 50; echo waited", timeout=120)

@@ -426,6 +426,8 @@ def external_cmd(task: str, trial: str, ep: dict, a, selector: bool, tdir: Path,
         # (LAB_TITO_TOKENIZER, else the POOL_SPEC policy's HF dir); LAB_PRESERVE_THINKING=1: chat_template_kwargs
         *(["--ak", "tito=on", "--ak", f"tito_tokenizer={tito_tokenizer()}"] if os.environ.get("LAB_TITO") == "1" else []),
         *(["--ak", "preserve_thinking=on"] if os.environ.get("LAB_PRESERVE_THINKING") == "1" else []),
+        *(["--ak", f"tito_stitch={os.environ['LAB_TITO_STITCH']}"]
+          if os.environ.get("LAB_TITO") == "1" and os.environ.get("LAB_TITO_STITCH") else []),
         *(["--ak", f"record_store={a.run_dir / 'records'}"] if LAB_RECORD else []),
         *(["--ak", f"condenser_max_events={a.condenser_max_events}"] if a.condenser_max_events else []),
         *(["--ak", f"terminal_max_timeout={a.terminal_max_timeout}"] if a.terminal_max_timeout else []),

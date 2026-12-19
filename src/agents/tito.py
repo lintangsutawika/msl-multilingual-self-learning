@@ -182,7 +182,14 @@ class TitoClient:
     """Per-conversation TITO state: one stream per usage_id (the agent's; the condenser's summary calls are their own
     one-call streams). Shared by an LLM and its model_copy (the condenser copy)."""
 
-    def __init__(self, renderer: ChatRenderer, template_kwargs: dict | None = None):
+    def __init__(self, renderer: ChatRenderer, template_kwargs: dict | None = None, stitch: str = "suffix"):
+        """stitch: "suffix" (default) appends the template's rendering of the NEW messages (in context) to the raw
+        stream whatever the template would do to earlier turns; "extend" (conservative) also requires the full
+        re-render to extend the previous history render (platoon's rule: a real user turn that makes Qwen drop past
+        thinking falls back)."""
+        if stitch not in ("suffix", "extend"):
+            raise ValueError(f"tito_stitch must be suffix or extend, got {stitch!r}")
+        self.stitch_mode = stitch
         self.r = renderer
         self.kw = dict(template_kwargs or {})  # chat_template_kwargs sent with every call (e.g. preserve_thinking)
         self.sessions: dict[str, TitoSession] = {}
@@ -201,6 +208,29 @@ class TitoClient:
             at = text.rfind(marker)
             if at >= 0 and (best is None or at + len(marker) > best[0]):
                 best = (at + len(marker), tok)
+        return best
+
+    def _suffix_start(self, full: str, history: str):
+        """(index in `full` just after the last historical assistant turn's end marker, that end token), or None."""
+        opener = "<|im_start|>assistant"
+        gen = full.rfind(opener)              # the generation prompt's assistant turn
+        last = full.rfind(opener, 0, gen)     # the echoed assistant turn
+        if gen < 0 or last < 0:
+            return None
+        first = None  # the earliest end marker after the echoed turn's opener
+        for tok, marker in self.r.stop_texts.items():
+            if not marker:
+                continue
+            at = full.find(marker, last)
+            if 0 <= at < gen and (first is None or at < first[0]):
+                first = (at, tok, len(marker))
+        if first is None:
+            return None
+        best = (first[0] + first[2], first[1])
+        # the history render must end the same way (its last assistant turn closed by the same marker)
+        hm = self._end_marker(history)
+        if hm is None or history[hm[0]:].strip() or hm[1] != best[1]:
+            return None
         return best
 
     def prepare(self, stream: str, messages: list[dict], tools: list | None) -> tuple[list[int] | None, TitoRequest]:
@@ -227,12 +257,22 @@ class TitoClient:
             history = self.r.render_text(messages[: n + 1], tools, False, **self.kw)
         except Exception:
             return None, "render_error", None
-        if not full.startswith(history):
-            return None, "rerender_differs", None
-        m = self._end_marker(history)
-        if m is None or history[m[0]:].strip():
-            return None, "no_end_marker", None
-        cut_at, end_tok = m
+        if self.stitch_mode == "extend":
+            if not full.startswith(history):
+                return None, "rerender_differs", None
+            m = self._end_marker(history)
+            if m is None or history[m[0]:].strip():
+                return None, "no_end_marker", None
+            cut_at, end_tok = m
+        else:
+            # suffix: the text after the echoed assistant turn's end marker IN THE FULL RENDER (so the new messages are
+            # rendered with their neighbours: Qwen groups consecutive tool messages into one user turn and closes it
+            # by what follows), whatever the template did to the earlier turns. The new messages hold no assistant
+            # turn, so the echoed turn is the last one before the generation prompt's.
+            m = self._suffix_start(full, history)
+            if m is None:
+                return None, "no_end_marker", None
+            cut_at, end_tok = m
         if not self._clean.get(end_tok, False):
             return None, "unclean_boundary", None
         toks = list(s.tokens)

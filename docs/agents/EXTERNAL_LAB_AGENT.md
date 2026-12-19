@@ -431,6 +431,16 @@ marker (tool responses / user turn + `<|im_start|>assistant\n<think>\n`); messag
 SGLang's tool-call and reasoning parsers. Everything else falls back to SGLang's own rendering with a reason
 (condenser: `history_changed`; a real user turn on Qwen3.5/3.6 without preserve_thinking: `rerender_differs`; reply
 changed, tools changed, other stop token). The call record keeps `tito.{reason, n_input_ids, n_prefix}`.
+Stitch modes (`--ak tito_stitch=suffix|extend`, `LAB_TITO_STITCH`; default `suffix`):
+- `suffix` (default): the suffix is the template's rendering of the NEW messages taken in context -- the text after
+  the echoed assistant turn's end marker in a render of the whole conversation, so consecutive tool messages are
+  grouped into one user turn of `<tool_response>` blocks and closed by what follows, as the template does -- appended
+  to the raw stream. The full re-render is NOT required to extend the previous history render, so a real user turn
+  (a nudge) stitches. Difference from the native template, intended (on-policy): after a nudge the stitched prompt
+  keeps the earlier turns' raw reasoning, which Qwen3.5/3.6's template would drop once the nudge is the last user
+  query; the model is conditioned on exactly what it produced. preserve_thinking is then unnecessary for TITO.
+- `extend` (conservative, platoon's rule): also requires `full.startswith(history)`; a nudge falls back
+  (`rerender_differs`) and starts a new stream.
 `--ak preserve_thinking=on` (`LAB_PRESERVE_THINKING=1`) sends `chat_template_kwargs.preserve_thinking` in text mode
 and TITO alike (Qwen3.6's template reads it; Qwen3.5-9B's does not).
 

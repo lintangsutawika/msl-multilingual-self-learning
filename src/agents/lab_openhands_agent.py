@@ -386,7 +386,8 @@ class LabRun:
         tito = None
         if self.tito:
             from .tito import TitoClient
-            tito = TitoClient(self.agent.renderer, self.agent.template_kwargs)
+            tito = TitoClient(self.agent.renderer, self.agent.template_kwargs,
+                              stitch=self.cfg.get("LAB_TITO_STITCH") or "suffix")
             self.tito_clients[ctx.tag] = tito
         llm = CapturingLLM(**kw).attach(sink, tokens=self.tokens, tito=tito, template_kwargs=self.agent.template_kwargs)
         env = None
