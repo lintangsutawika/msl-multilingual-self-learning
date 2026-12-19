@@ -282,6 +282,54 @@ class LabCredit:
                        f"R(test)={f(mon['r_test'])}")
 
     # --- selectors ---------------------------------------------------------------------------------------------
+    def selector_facts(self, trial: str) -> dict | None:
+        """A selector trial's facts (cached once read): {task, t, cands (best validation first, each with its record's
+        verifier rewards), nominee, best_val}, or {"skip": reason}; None while its selection file is missing or being
+        written. Shared by selector_eligible and the platoon estimator's peer source (src/lab_credit/peers.py)."""
+        if trial in self.sel_raw:
+            return self.sel_raw[trial]
+        f = self.cfg.sel_dir / f"{trial}.json"
+        comp, reason, sel = self.competition(trial), None, None
+        try:
+            sel = json.loads(f.read_text())
+        except Exception:
+            return None  # being written
+        if sel.get("skipped"):
+            reason = f"skipped by the runner: {sel['skipped']}"
+        elif self.directions.get(comp) is None:
+            reason = "no metric direction"
+        elif self.infra_failed(trial):
+            reason = "infrastructure failure"
+        elif len(sel.get("candidates") or []) < 2:
+            reason = "fewer than 2 candidates"
+        private = {}
+        if reason is None:
+            private = self.private(comp, required=True)
+            if private is None:
+                reason = "no private.json"
+        if reason is None:
+            missing = [c["id"] for c in sel["candidates"] if c.get("id") not in private]
+            if missing:
+                reason = f"candidates without a test grade: {missing}"
+        cands = []
+        if reason is None:
+            for c in sel["candidates"]:
+                p = private[c["id"]]
+                rw = self.rewards.record(comp, p, val_score=c.get("score"))
+                if rw is None:
+                    reason = f"candidate {c['id']} has no verifier reward"
+                    break
+                cands.append({"id": c["id"], "val": to_score(c.get("score")),
+                              "test": to_score(p.get("test_score")) if p.get("test_valid") else None,
+                              "r_val": rw["val"], "r_test": rw["test"]})
+        if reason is not None:
+            self.sel_raw[trial] = {"skip": reason}
+            self.log(f"accum sel {trial}: skipped ({reason})")
+            return self.sel_raw[trial]
+        self.sel_raw[trial] = {"task": comp, "t": sel.get("t"), "cands": cands, "nominee": sel.get("nominee"),
+                               "best_val": sel.get("best_val")}
+        return self.sel_raw[trial]
+
     def selector_eligible(self, consumed: set[str], step: int) -> list[tuple[list[dict], float]]:
         """A selector trial nominates one of the top-M submitted experiments of its snapshot; trainable as soon as its
         selection is stored. A_sel = w [R_test(nominee) - R_test(best-val candidate)] (verifier rewards of the
@@ -292,46 +340,8 @@ class LabCredit:
             trial = f.stem
             if not self.wanted(trial):
                 continue
-            if trial not in self.sel_raw:
-                comp, reason, sel = self.competition(trial), None, None
-                try:
-                    sel = json.loads(f.read_text())
-                except Exception:
-                    continue  # being written
-                if sel.get("skipped"):
-                    reason = f"skipped by the runner: {sel['skipped']}"
-                elif self.directions.get(comp) is None:
-                    reason = "no metric direction"
-                elif self.infra_failed(trial):
-                    reason = "infrastructure failure"
-                elif len(sel.get("candidates") or []) < 2:
-                    reason = "fewer than 2 candidates"
-                private = {}
-                if reason is None:
-                    private = self.private(comp, required=True)
-                    if private is None:
-                        reason = "no private.json"
-                if reason is None:
-                    missing = [c["id"] for c in sel["candidates"] if c.get("id") not in private]
-                    if missing:
-                        reason = f"candidates without a test grade: {missing}"
-                cands = []
-                if reason is None:
-                    for c in sel["candidates"]:
-                        p = private[c["id"]]
-                        rw = self.rewards.record(comp, p, val_score=c.get("score"))
-                        if rw is None:
-                            reason = f"candidate {c['id']} has no verifier reward"
-                            break
-                        cands.append({"id": c["id"], "val": to_score(c.get("score")),
-                                      "test": to_score(p.get("test_score")) if p.get("test_valid") else None,
-                                      "r_val": rw["val"], "r_test": rw["test"]})
-                if reason is not None:
-                    self.sel_raw[trial] = {"skip": reason}
-                    self.log(f"accum sel {trial}: skipped ({reason})")
-                    continue
-                self.sel_raw[trial] = {"task": comp, "t": sel.get("t"), "cands": cands, "nominee": sel.get("nominee"),
-                                       "best_val": sel.get("best_val")}
+            if self.selector_facts(trial) is None:
+                continue  # being written
             raw = self.sel_raw[trial]
             if "skip" in raw:
                 continue
