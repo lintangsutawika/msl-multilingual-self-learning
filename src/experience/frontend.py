@@ -41,6 +41,7 @@ def platoon_config(run_dir: Path, url: str) -> dict:
     else:
         options = json.loads(env("EXPERIENCE_CREDIT_OPTIONS", "{}"))
     kinds = [k for k in env("EXPERIENCE_KINDS", "").split(",") if k] or None
+    cfg["train"]["workflow_config"]["rollout_isolation"] = "inprocess"   # no rollout workers: draws are claims
     cfg["environments"] = [{
         "name": "experience",
         "workflow": "src.experience.workflow:ExperienceWorkflow",
