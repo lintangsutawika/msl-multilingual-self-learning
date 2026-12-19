@@ -2,6 +2,7 @@
 """In-sandbox runner of Claude Code for MLE-bench Lite (src.rollout.claude_code_agent:LiteClaudeCode).
 
     python3 /installed-agent/cc_runner.py /installed-agent/instruction.md
+    (in the sandbox: /opt/msl-cc/bin/msl-cc-supervisor /installed-agent/msl-cc-supervisor ..., see below)
 
 Runs `claude -p` (print mode, stream-json, permissions bypassed: an unattended sandbox) on the task instruction, with
 the model behind the MSL forwarder's Anthropic endpoint (src/relay/anthropic_shim.py): ANTHROPIC_BASE_URL is the
@@ -14,6 +15,17 @@ makes zero or more tool calls), counted from the stream-json output across conti
 is resumed (--resume <session>) with a short note of the time and steps left (LITE_AUTO_CONTINUE=1, at most
 LITE_MAX_CONTINUES times, 0 = no cap: the time and step budgets end the run; not with less than LITE_MIN_REMAINING_S
 left). At the deadline the claude process group is terminated; /workspace/predictions.csv is graded as it is.
+
+Surviving the agent's own kills (litecc-q36-base: 16 of 60 runs lost, every one to a command of the agent such as
+`for pid in /proc/[0-9]*; ... grep python && kill -9 $pid`, `pkill -9 python`, `kill $(pidof python3)`, `kill -9 -1`):
+  * the runner is started under a name without "python", "run" or "train" (claude_code_agent.py: a symlink
+    /opt/msl-cc/bin/msl-cc-supervisor to python3 runs /installed-agent/msl-cc-supervisor), so pattern kills miss it;
+  * SIGTERM / SIGHUP / SIGINT are logged and ignored (a handler, not SIG_IGN: claude and the agent's commands get
+    the default dispositions back on exec);
+  * state ({LOGS}/cc_runner_state.json: start time, session, segment and continue counts, claude's pid) is saved at
+    every segment boundary, so a runner that was SIGKILLed anyway is started again by the agent class
+    (claude_code_agent.py) and resumes: same wall-clock start, steps recounted from claude-code.jsonl, the orphaned
+    claude of the dead runner killed, the session resumed with a note that the agent's last command killed it.
 
 Logs (/logs/agent, copied to the trial's agent/ dir): claude-code.jsonl (the full stream-json transcript of every
 segment, each line tagged with "_seg"), cc_runner.jsonl (segments, steps, continues, stop reason), claude-stderr.txt,
@@ -186,6 +198,74 @@ def stop_reason(steps_left: int, left_s: float, min_rem: float, cont: int, max_c
     return None
 
 
+RESTART_NOTE = ("Note: the Claude Code process of this run was killed by a command you ran (e.g. a kill of every "
+                "python process or of every PID) and has been restarted. To stop your own jobs, kill only their PIDs "
+                "(save them with `echo $! > job.pid`, then `kill $(cat job.pid)`); never kill processes by a pattern "
+                "or every PID in /proc.")
+
+
+# --- process helpers (procfs; stdlib only) ------------------------------------------------------------------------
+def proc_stat(pid: int) -> tuple[int, int] | None:
+    """(parent PID, start time in clock ticks since boot) of a process (/proc/<pid>/stat fields 4 and 22)."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        return int(fields[1]), int(fields[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def proc_start(pid: int) -> int | None:
+    """A process's start time in clock ticks since boot, None if it is gone."""
+    st = proc_stat(pid)
+    return st[1] if st else None
+
+
+def kill_stale_claude(pid: int | None, start: int | None) -> bool:
+    """SIGKILL the process group of a previous runner's claude if it still runs (same PID and start time)."""
+    if not pid or start is None or proc_start(pid) != start:
+        return False
+    for target in (lambda: os.killpg(pid, signal.SIGKILL), lambda: os.kill(pid, signal.SIGKILL)):
+        try:
+            target()
+            return True
+        except (ProcessLookupError, PermissionError):
+            continue
+    return False
+
+
+def load_state(path: str) -> dict | None:
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def save_state(path: str, state: dict) -> None:
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, path)
+
+
+def recount(transcript: str, counter: "StepCounter") -> None:
+    """Feed every event of an earlier runner's transcript to `counter` (steps of a restarted run)."""
+    try:
+        f = open(transcript, errors="ignore")
+    except OSError:
+        return
+    with f:
+        for line in f:
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(ev, dict) and "_raw" not in ev:
+                counter.feed(ev)
+    counter.result = None
+
+
 def pred_rows(path: str = "/workspace/predictions.csv") -> int | None:
     try:
         with open(path, "rb") as f:
@@ -278,7 +358,6 @@ class EgressGuard(threading.Thread):
 
 # --- main ---------------------------------------------------------------------------------------------------------
 def main() -> int:
-    t0 = time.time()
     instruction = open(sys.argv[1]).read()
     env0 = dict(os.environ)
     budget = float(env0.get("LITE_AGENT_SECONDS") or 43200)
@@ -289,6 +368,7 @@ def main() -> int:
     max_errs = int(env0.get("CC_MAX_ERRORS") or 5)
     grace = float(env0.get("CC_KILL_GRACE_S") or 20)
     os.makedirs(f"{LOGS}/sessions", exist_ok=True)
+    state_path = f"{LOGS}/cc_runner_state.json"
     env = claude_env(env0)
     guard = None
     if env0.get("CC_EGRESS_GUARD", "0") == "1":
@@ -304,33 +384,74 @@ def main() -> int:
         with open(f"{LOGS}/cc_runner.jsonl", "a") as f:
             f.write(line + "\n")
 
+    def ignore(signum, _frame):  # the agent's `kill <every pid>`: not the runner's end (a handler, not SIG_IGN)
+        log(event="signal_ignored", signal=signal.Signals(signum).name)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, ignore)
+
     counter = StepCounter()
-    session = str(uuid.uuid4())
-    log(event="start", session=session, budget_s=budget, max_steps=cap, auto_continue=auto,
+    prev = load_state(state_path)
+    if prev and prev.get("done"):  # the run already ended (a stray second start)
+        log(event="already_done", session=prev.get("session"))
+        return 0
+    if prev and prev.get("t0"):  # a restart after the runner was killed: resume the same run
+        t0, session = float(prev["t0"]), prev["session"]
+        seg, cont, restarts = int(prev.get("seg", 0)), int(prev.get("cont", 0)), int(prev.get("restarts", 0)) + 1
+        stale = kill_stale_claude(prev.get("claude_pid"), prev.get("claude_start"))
+        recount(f"{LOGS}/claude-code.jsonl", counter)
+        resume = counter.steps > 0
+        if not resume:  # no model call yet: start over with the instruction in a new session
+            session = str(uuid.uuid4())
+        log(event="restart", n=restarts, session=session, resume=resume, steps=counter.steps, seg=seg, continues=cont,
+            elapsed_s=round(time.time() - t0), killed_stale_claude=stale)
+    else:
+        t0, session, seg, cont, restarts, resume = time.time(), str(uuid.uuid4()), 0, 0, 0, False
+    log(event="start", session=session, budget_s=budget, max_steps=cap, auto_continue=auto, max_continues=max_cont,
         base_url_set=bool(env.get("ANTHROPIC_BASE_URL")), model=env["ANTHROPIC_MODEL"],
-        egress_guard=guard is not None)
+        egress_guard=guard is not None, restarts=restarts)
+    st = {"t0": t0, "session": session, "seg": seg, "cont": cont, "restarts": restarts,
+          "claude_pid": None, "claude_start": None}
+    save_state(state_path, st)
     try:
         v = subprocess.run([CLAUDE, "--version"], env=env, capture_output=True, text=True, timeout=60)
         log(event="version", version=(v.stdout or v.stderr).strip()[:200])
     except Exception as e:  # noqa: BLE001
         log(event="version", error=str(e)[:200])
-    prompt, seg, cont, errs = instruction, 0, 0, 0
+
+    errs = 0
+    if resume:
+        left = budget - (time.time() - t0)
+        prompt = RESTART_NOTE + "\n\n" + continue_message(left, time.time() - t0, cap - counter.steps, counter.steps,
+                                                           pred_rows())
+    else:
+        prompt = instruction
+    why = stop_reason(cap - counter.steps, budget - (time.time() - t0), min_rem, 0, 0, 0, max_errs, True) \
+        if restarts else None
+    if why:
+        log(event="stop", reason=why, steps=counter.steps, tool_calls=counter.tool_calls, continues=cont,
+            elapsed_s=round(time.time() - t0), result=None)
     transcript = open(f"{LOGS}/claude-code.jsonl", "a")
     stderr_f = open(f"{LOGS}/claude-stderr.txt", "a")
-    while True:
+    while not why:
         left = budget - (time.time() - t0)
         steps_before, tools_before = counter.steps, counter.tool_calls
         counter.result = None
-        cmd = claude_cmd(session, resume=seg > 0, max_turns=cap - counter.steps, seg=seg, base=env0)
-        log(event="segment_start", seg=seg, resume=seg > 0, max_turns=cap - counter.steps, left_s=round(left),
+        cmd = claude_cmd(session, resume=resume, max_turns=cap - counter.steps, seg=seg, base=env0)
+        log(event="segment_start", seg=seg, resume=resume, max_turns=cap - counter.steps, left_s=round(left),
             steps=counter.steps)
         stderr_f.write(f"--- segment {seg} ({time.strftime('%F %T')}) ---\n")
         stderr_f.flush()
         p = subprocess.Popen(cmd, env=env, cwd="/workspace" if os.path.isdir("/workspace") else None,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr_f,
                              start_new_session=True, text=True, bufsize=1)
-        p.stdin.write(prompt)
-        p.stdin.close()
+        st.update(seg=seg, cont=cont, claude_pid=p.pid, claude_start=proc_start(p.pid))
+        save_state(state_path, st)
+        try:
+            p.stdin.write(prompt)
+            p.stdin.close()
+        except OSError:  # claude died at once
+            pass
         killed = {"why": None}
 
         def kill(why: str):
@@ -376,6 +497,9 @@ def main() -> int:
             new_tool_calls=counter.tool_calls - tools_before, steps=counter.steps, tool_calls=counter.tool_calls,
             elapsed_s=round(used))
         errs = errs + 1 if new_steps == 0 else 0
+        resume = resume or counter.steps > 0
+        if not resume:  # nothing recorded in the session yet: the next try starts a new one
+            session = str(uuid.uuid4())
         seg += 1
         left = budget - used
         why = stop_reason(cap - counter.steps, left, min_rem, cont, max_cont, errs, max_errs, auto)
@@ -389,21 +513,27 @@ def main() -> int:
             time.sleep(min(300, 30 * errs))
             left = budget - (time.time() - t0)
             if left < min_rem:
+                why = "time"
                 log(event="stop", reason="time", steps=counter.steps, continues=cont, elapsed_s=round(time.time() - t0))
                 break
         cont += 1
         rows = pred_rows()
-        prompt = continue_message(left, time.time() - t0, cap - counter.steps, counter.steps, rows)
+        prompt = (continue_message(left, time.time() - t0, cap - counter.steps, counter.steps, rows) if resume
+                  else instruction)
         log(event="continue", n=cont, after=(counter.result or {}).get("subtype"), steps=counter.steps,
             steps_left=cap - counter.steps, left_s=round(left), predictions_rows=rows)
+        st.update(session=session, seg=seg, cont=cont, claude_pid=None, claude_start=None)
+        save_state(state_path, st)
     transcript.close()
     stderr_f.close()
     final = {"steps": counter.steps, "sub_agent_steps": counter.sub_steps, "tool_calls": counter.tool_calls,
              "tools": counter.tools, "thinking_blocks": counter.thinking_blocks, "segments": seg, "continues": cont,
-             "session_id": counter.session_id or session, "elapsed_s": round(time.time() - t0),
+             "restarts": restarts, "session_id": counter.session_id or session, "elapsed_s": round(time.time() - t0),
              "egress_hosts": guard.counts if guard else None}
     with open(f"{LOGS}/steps.json", "w") as f:
         json.dump(final, f, indent=1)
+    st.update(seg=seg, cont=cont, claude_pid=None, claude_start=None, done=True)
+    save_state(state_path, st)
     log(event="done", **{k: v for k, v in final.items() if k != "tools"})
     return 0
 

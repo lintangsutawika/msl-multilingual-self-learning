@@ -75,21 +75,39 @@ def test_blocked_hosts():
     assert not cc_runner.blocked("notanthropic.com")
 
 
-def run_runner(tmp_path, **env):
+def start_runner(tmp_path, **env):
+    """One runner start as the agent class does it: python3 under the name msl-cc-supervisor (a symlink) on a copy
+    of cc_runner.py without a .py name. Returns the CompletedProcess."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
     logs = tmp_path / "logs"
     instr = tmp_path / "instruction.md"
     instr.write_text("Solve the task.")
     fake = tmp_path / "claude"
     fake.write_text(f"#!/bin/sh\nexec {sys.executable} {HERE / 'fake_claude.py'} \"$@\"\n")
     fake.chmod(0o755)
+    sup = tmp_path / "bin" / "msl-cc-supervisor"
+    if not sup.exists():
+        sup.parent.mkdir(exist_ok=True)
+        sup.symlink_to(sys.executable)
+        (tmp_path / "msl-cc-supervisor").write_text(RUNNER.read_text())
     e = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CC_LOGS_DIR": str(logs), "CC_CLAUDE_BIN": str(fake),
          "FAKE_STATE": str(tmp_path / "state.json"), "LLM_BASE_URL": "http://llm:39317/sessions/t__1r0/v1",
          "LLM_API_KEY": "sek", "LLM_MODEL": "litellm_proxy/qwen", "CC_DEBUG": "0", **env}
-    p = subprocess.run([sys.executable, str(RUNNER), str(instr)], env=e, capture_output=True, text=True, timeout=120)
-    assert p.returncode == 0, p.stdout + p.stderr
+    return subprocess.run([str(sup), str(tmp_path / "msl-cc-supervisor"), str(instr)], env=e, capture_output=True,
+                          text=True, timeout=120)
+
+
+def results(tmp_path):
+    logs = tmp_path / "logs"
     state = json.loads((tmp_path / "state.json").read_text())
     events = [json.loads(x) for x in (logs / "cc_runner.jsonl").read_text().splitlines()]
     return state, events, json.loads((logs / "steps.json").read_text()), logs
+
+
+def run_runner(tmp_path, **env):
+    p = start_runner(tmp_path, **env)
+    assert p.returncode == 0, p.stdout + p.stderr
+    return results(tmp_path)
 
 
 def test_auto_continue_until_step_cap(tmp_path):
@@ -159,3 +177,137 @@ def test_explicit_continuation_cap(tmp_path):
                                 LITE_MAX_CONTINUES="3", LITE_MIN_REMAINING_S="10")
     assert st2["continues"] == 3 and [e for e in e2 if e["event"] == "stop"][0]["reason"] == "continues"
 
+
+def test_runner_name_has_no_kill_patterns(tmp_path):
+    # the agent's pattern kills (grep python / run / train in /proc/*/cmdline, pkill python) must miss the runner
+    state, _, _, _ = run_runner(tmp_path, MAX_ITERATIONS="1")
+    cmd, comm = state["calls"][0]["parent_cmdline"], state["calls"][0]["parent_comm"]
+    names = [os.path.basename(x) for x in cmd.split()]  # (the test's tmp dirs are named after the test)
+    assert names[:2] == ["msl-cc-supervisor", "msl-cc-supervisor"], cmd
+    for pat in ("python", "run", "train", "pred"):
+        assert not any(pat in n for n in names) and pat not in comm, (pat, cmd, comm)
+
+
+def test_sigterm_is_ignored(tmp_path):
+    # the agent's `kill $(every pid)` sends SIGTERM to the runner too: it logs it and carries on
+    state, events, steps, _ = run_runner(tmp_path, MAX_ITERATIONS="4", FAKE_TURNS_PER_RUN="2",
+                                         FAKE_KILL_PARENT="TERM:1", LITE_MIN_REMAINING_S="10")
+    assert any(e["event"] == "signal_ignored" and e["signal"] == "SIGTERM" for e in events)
+    assert steps["steps"] == 4 and len(state["calls"]) == 2
+
+
+def test_restart_after_sigkill_resumes_the_run(tmp_path):
+    env = dict(MAX_ITERATIONS="6", FAKE_TURNS_PER_RUN="2", FAKE_KILL_PARENT="KILL:2", LITE_MIN_REMAINING_S="10",
+               LITE_AGENT_SECONDS="3600")
+    p = start_runner(tmp_path, **env)
+    assert p.returncode == -9, p.stdout + p.stderr  # killed by "the agent" during its 2nd segment
+    first = json.loads((tmp_path / "logs" / "cc_runner_state.json").read_text())
+    p = start_runner(tmp_path, **env)  # what LiteClaudeCode.run does on a signal death
+    assert p.returncode == 0, p.stdout + p.stderr
+    state, events, steps, _ = results(tmp_path)
+    calls = state["calls"]
+    sid = calls[0]["argv"][calls[0]["argv"].index("--session-id") + 1]
+    # 2 steps (seg 0) + 2 steps (seg 1, killed before its result) recounted from the transcript, then 2 more
+    assert steps["steps"] == 6 and steps["restarts"] == 1
+    assert calls[2]["argv"][calls[2]["argv"].index("--resume") + 1] == sid
+    assert calls[2]["prompt"].startswith(cc_runner.RESTART_NOTE) and "2 agent steps" in calls[2]["prompt"]
+    rs = [e for e in events if e["event"] == "restart"]
+    assert len(rs) == 1 and rs[0]["steps"] == 4 and rs[0]["resume"] is True
+    assert json.loads((tmp_path / "logs" / "cc_runner_state.json").read_text())["t0"] == first["t0"]
+    # a third start after the run ended does nothing
+    p = start_runner(tmp_path, **env)
+    assert p.returncode == 0 and len(json.loads((tmp_path / "state.json").read_text())["calls"]) == 3
+
+
+def test_restart_before_any_model_call_starts_over(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir(parents=True)
+    import time
+    (logs / "cc_runner_state.json").write_text(json.dumps({"t0": time.time() - 60, "session": "old", "seg": 1,
+                                                           "cont": 0, "restarts": 0, "mark_since": None}))
+    state, events, steps, _ = run_runner(tmp_path, MAX_ITERATIONS="2", LITE_MIN_REMAINING_S="10")
+    c = state["calls"][0]["argv"]
+    assert "--session-id" in c and c[c.index("--session-id") + 1] != "old" and state["calls"][0]["prompt"] == "Solve the task."
+    assert steps["steps"] == 2
+
+
+def test_restart_with_no_time_left_stops(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir(parents=True)
+    import time
+    (logs / "cc_runner_state.json").write_text(json.dumps({"t0": time.time() - 3590, "session": "s", "seg": 3,
+                                                           "cont": 2, "restarts": 0}))
+    p = start_runner(tmp_path, LITE_AGENT_SECONDS="3600", LITE_MIN_REMAINING_S="60")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert not (tmp_path / "state.json").exists()  # claude never started a segment
+    events = [json.loads(x) for x in (logs / "cc_runner.jsonl").read_text().splitlines()]
+    assert [e for e in events if e["event"] == "stop"][0]["reason"] == "time"
+    assert not any(e["event"] == "segment_start" for e in events)
+
+
+def test_kill_stale_claude():
+    p = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    assert cc_runner.kill_stale_claude(p.pid, cc_runner.proc_start(p.pid) + 1) is False  # a reused PID: left alone
+    assert cc_runner.kill_stale_claude(p.pid, cc_runner.proc_start(p.pid)) is True
+    assert p.wait(timeout=10) == -9
+    assert cc_runner.kill_stale_claude(None, None) is False
+
+
+def test_agent_runner_command_and_restart_policy():
+    pytest = __import__("pytest")
+    agent = pytest.importorskip("claude_code_agent")
+    cmd = agent.runner_command()
+    started = cmd.split("exec ", 1)[1].split(">>")[0]
+    assert cmd.count("exec ") == 1 and started.startswith(agent.SUPERVISOR_BIN + " " + agent.SUPERVISOR_SCRIPT)
+    for pat in ("python", "run", "train"):
+        assert pat not in started
+    assert agent.killed_by_signal(137) and agent.killed_by_signal(143) and agent.killed_by_signal(-9)
+    assert not agent.killed_by_signal(0) and not agent.killed_by_signal(1) and not agent.killed_by_signal(None)
+
+
+def _run_agent(tmp_path, rcs, **env):
+    """LiteClaudeCode.run against a fake environment whose runner execs return `rcs` in turn."""
+    import asyncio
+    import logging
+    import types
+    pytest = __import__("pytest")
+    agent = pytest.importorskip("claude_code_agent")
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    execs = []
+
+    class Env:
+        async def upload_file(self, source_path, target_path):
+            pass
+
+        async def exec(self, command, user=None, **kw):
+            execs.append(command)
+            return types.SimpleNamespace(return_code=rcs[len(execs) - 1], stdout="", stderr="")
+
+    me = types.SimpleNamespace(logs_dir=tmp_path, logger=logging.getLogger("t"), render_instruction=lambda s: s)
+    old = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
+    try:
+        asyncio.run(agent.LiteClaudeCode.run(me, "Solve.", Env(), None))
+    finally:
+        for k, v in old.items():
+            os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
+    return agent, execs
+
+
+def test_agent_restarts_a_killed_runner(tmp_path):
+    agent, execs = _run_agent(tmp_path, [137, 143, 0])
+    assert execs == [agent.runner_command()] * 3
+    assert [r["rc"] for r in json.loads((tmp_path / "cc_runner_restarts.json").read_text())] == [137, 143]
+
+
+def test_agent_gives_up_restarting_without_failing_the_trial(tmp_path):
+    agent, execs = _run_agent(tmp_path, [137] * 10, CC_RUNNER_RESTARTS="2")
+    assert len(execs) == 3  # first start + 2 restarts, then run() returns: the verifier grades what is there
+    agent, execs = _run_agent(tmp_path / "x", [137, 0], LITE_AGENT_SECONDS="100", LITE_MIN_REMAINING_S="600")
+    assert len(execs) == 1  # no time left for a restart
+
+
+def test_agent_runner_bug_still_fails(tmp_path):
+    pytest = __import__("pytest")
+    with pytest.raises(RuntimeError, match="cc_runner exited 1"):
+        _run_agent(tmp_path, [1])
