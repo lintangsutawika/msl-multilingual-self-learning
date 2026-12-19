@@ -39,6 +39,9 @@ FIELDS = ("hypothesis", "summary", "conclusion")
 # never let these into a lesson, whatever the agent wrote (defence in depth; the sources hold no test data)
 BANNED = re.compile(r"(test[_ -]?score|private\.json|grade\.json|score_key|answers?\.(csv|json)|ground[ _-]?truth|"
                     r"/var/lib/msl-lab|signed=|sig=)", re.I)
+# lab mechanics the single-agent student never sees (forks, auto-submit, record ids): dropped sentence by sentence
+LAB_JARGON = re.compile(r"(auto-submitted|experiments (submit|fork)|\bfork(ed)?\b|\be[0-9a-f]{10}\b|from (the )?prior "
+                        r"experiment|no write-up by the experiment|its last notes)", re.I)
 # MLE-bench lite tasks have no domain field: a coarse modality from the records' tags (tbs tasks: --domain-map)
 MODALITY = [("vision", {"cnn", "resnet", "efficientnet", "timm", "image", "vit", "convnext", "torchvision", "tta"}),
             ("text", {"tfidf", "bert", "roberta", "deberta", "nlp", "transformer", "text", "char-ngram", "tokenizer",
@@ -58,7 +61,7 @@ def clip(s: str | None, n: int) -> str:
 
 
 def clean(s: str) -> str:
-    return " ".join(x for x in re.split(r"(?<=[.!?])\s+", s) if not BANNED.search(x))
+    return " ".join(x for x in re.split(r"(?<=[.!?])\s+", s) if not BANNED.search(x) and not LAB_JARGON.search(x))
 
 
 def task_of(trial: str) -> str:
@@ -104,7 +107,7 @@ def load(runs: list[Path], holdout: set[str]) -> tuple[dict[str, list[dict]], di
                 except Exception:
                     continue
                 keep = {k: d.get(k) for k in ("id", "status", "score", "validated", "tags", "hypothesis", "summary",
-                                              "details", "conclusion", "submitted_at")}
+                                              "details", "conclusion", "submitted_at", "sha256")}
                 keep["trial"] = trial
                 recs[task][str(d.get("id"))] = keep
     return {t: list(v.values()) for t, v in recs.items()}, lower, prov
@@ -123,10 +126,31 @@ def next_steps(conclusion: str) -> str | None:
     return clip(m.group(2), 220) if m and m.group(2) else None
 
 
+def dedupe(good: list[dict]) -> list[dict]:
+    """One record per submission (sha256) and per (score, tags): forks that resubmit the best file say nothing new."""
+    seen, out = set(), []
+    for r in good:
+        keys = {("sha", r.get("sha256")) if r.get("sha256") else None, ("st", r["score"], tuple(r.get("tags") or []))}
+        keys.discard(None)
+        if keys & seen:
+            continue
+        seen |= keys
+        out.append(r)
+    return out
+
+
+def has_text(r: dict) -> bool:
+    if str(r.get("summary") or "").startswith("Auto-submitted by the lab"):
+        return False
+    return bool(clean(clip(r.get("summary") or r.get("hypothesis"), 260)).strip())
+
+
 def task_text(task: str, rs: list[dict], lower: bool, top: int, bottom: int, budget_chars: int) -> tuple[str, list[str]]:
     good = sorted([r for r in rs if ok(r)], key=lambda r: r["score"], reverse=not lower)
+    n_scored = len(good)
+    good = dedupe([r for r in good if has_text(r)])
     fails = [r for r in rs if r.get("status") != "submitted"]
-    n_val = len(good)
+    n_val = n_scored
     used: list[str] = []
     out = [f"# Lessons from earlier experiments on this task ({task})",
            f"{len(rs)} earlier experiments: {n_val} submitted with a validation score, {len(fails)} stopped before "
@@ -145,7 +169,7 @@ def task_text(task: str, rs: list[dict], lower: bool, top: int, bottom: int, bud
         out.append("\n## What did not work")
         for r in reversed(worst):
             used.append(r["id"])
-            out.append(f"- val {fmt_score(r['score'])}: {clean(clip(r.get('hypothesis'), 200))} "
+            out.append(f"- val {fmt_score(r['score'])}: {clean(clip(r.get('hypothesis') or r.get('summary'), 200))} "
                        f"Conclusion: {clean(clip(r.get('conclusion'), 220))}")
         if fails:
             out.append(f"- {len(fails)} experiments ended without a submission (stopped by the time or step limit "
@@ -193,7 +217,8 @@ def domain_text(domain: str, tasks: dict[str, list[dict]], lower: dict[str, bool
     lead, n_tasks, n_rec, n_fail = Counter(), 0, 0, 0
     bests = []
     for task, rs in sorted(tasks.items()):
-        good = sorted([r for r in rs if ok(r)], key=lambda r: r["score"], reverse=not lower.get(task, False))
+        good = sorted([r for r in rs if ok(r) and has_text(r)], key=lambda r: r["score"],
+                      reverse=not lower.get(task, False))
         n_tasks += 1
         n_rec += len(rs)
         n_fail += sum(1 for r in rs if r.get("status") != "submitted")
