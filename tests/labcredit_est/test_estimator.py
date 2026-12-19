@@ -111,15 +111,49 @@ def test_check_against_the_config():
 
 
 # --- a fake PeerSource ------------------------------------------------------------------------------------------
+# It serves FACTS only (the record dict, the verifier's grade with its rewards, the archive's private entries), built
+# so that today's accum_raw -> experiment_reward gives the R the test names: the estimator does the shaping.
+FAKE_KEY = b"fake-score-key"
+
+
+def _sign(comp: str, score: float) -> str:
+    import hashlib, hmac
+    s = repr(float(score))
+    return f"score={s} sig={hmac.new(FAKE_KEY, f'{comp}:{s}'.encode(), hashlib.sha256).hexdigest()[:16]}"
+
+
+def fake_facts(exp_id, task, R, scored, snap, uid):
+    """Facts whose accum_raw gives R (on either split) when scored, the no-submission value otherwise, and snap_r =
+    snap; every score is unique (no copy)."""
+    archive, private = [], {}
+    for j, v in enumerate(snap):
+        rid = f"{exp_id}-rec{j}"
+        archive.append({"id": rid, "sha256": f"sha-{rid}", "score": 100.0 + uid * 10 + j, "status": "submitted"})
+        private[rid] = {"test_score": 200.0 + uid * 10 + j, "test_valid": True, "reward": {"val": v, "test": v}}
+    store = []
+    grade = {"experiments": {}, "reward_spec": {}}
+    if scored:
+        val, test = 300.0 + uid, 400.0 + uid
+        store = [{"status": "submitted", "tag": "exp", "sha256": f"sha-{exp_id}", "score": val,
+                  "signed": _sign(task, val), "auto_submitted": False}]
+        grade["experiments"]["exp"] = {"score": test, "valid": True, "reward": {"val": R, "test": R}}
+    return {"lab": {"store": store, "archive": archive}, "grade": grade, "private": private}
+
+
 class FakeSource:
-    """In-memory PeerSource: experiments {id: facts}, a clock, snapshots {(task, t): rewards}."""
+    """In-memory PeerSource: experiments {id: facts}, a clock, snapshots {(task, t): rewards} (each experiment's own
+    archive), selections."""
 
     def __init__(self, now=1000.0):
         self.t_now, self.exps, self.snaps, self.sels, self.calls = now, {}, {}, {}, 0
 
     def add(self, exp_id, task="tk", t=0, R=0.5, finished=0.0, scored=True, status="scored", kind="experiment"):
         self.exps[exp_id] = {"exp_id": exp_id, "task": task, "kind": kind, "status": status, "reason": "", "t": t,
-                             "finished": finished, "reward": R, "scored": scored, "auto": False}
+                             "finished": finished, "_R": R, "_scored": scored}
+
+    def _facts(self, f):
+        uid = sorted(self.exps).index(f["exp_id"])
+        return fake_facts(f["exp_id"], f["task"], f["_R"], f["_scored"], self.snaps.get((f["task"], f["t"]), []), uid)
 
     def now(self):
         return self.t_now
@@ -127,25 +161,38 @@ class FakeSource:
     def experiment(self, exp_id):
         self.calls += 1
         f = self.exps.get(exp_id)
-        if f and f["kind"] == "experiment" and f["finished"] > self.t_now:
-            return {**f, "status": "pending"}
-        return f
+        if f is None:
+            return None
+        out = {k: v for k, v in f.items() if not k.startswith("_")}
+        if f["kind"] == "experiment":
+            out["facts"] = self._facts(f)
+            if f["finished"] > self.t_now:
+                out["status"] = "pending"
+        return out
 
     def peers(self, task, version_window, exclude_experiment):
         lo, hi = version_window or (None, None)
-        return [Peer(k, f["t"], f["reward"], "scored", f["finished"]) for k, f in sorted(self.exps.items())
+        return [Peer(k, f["t"], "scored", f["finished"], self._facts(f)) for k, f in sorted(self.exps.items())
                 if f["task"] == task and f["kind"] == "experiment" and f["status"] == "scored"
                 and f["finished"] <= self.t_now and k != exclude_experiment and (lo is None or lo <= f["t"] <= hi)]
-
-    def frontier(self, task, as_of_version, k=None):
-        s = sorted(self.snaps.get((task, as_of_version), []), reverse=True)
-        return s if k is None else s[:k]
 
     def selection(self, exp_id):
         return self.sels.get(exp_id)
 
     def credited(self, experiment_id):
         return False
+
+
+FAKE_KEYS_DIR = None
+
+
+@pytest.fixture(autouse=True)
+def fake_keys(tmp_path):
+    global FAKE_KEYS_DIR
+    d = tmp_path / "fake-keys" / "tk" / "environment"
+    d.mkdir(parents=True)
+    (d / "score_key").write_bytes(FAKE_KEY)
+    FAKE_KEYS_DIR = str(tmp_path / "fake-keys")
 
 
 def test_fake_is_a_peer_source():
@@ -166,6 +213,7 @@ def _seg(trial, n=2, start=0):
 
 def _est(src, **opts):
     from src.lab_credit.estimator import LabCreditEstimator
+    opts.setdefault("score_keys_dir", FAKE_KEYS_DIR)
     return LabCreditEstimator(None, LabCreditOptions(**opts), source=src)
 
 
@@ -380,7 +428,6 @@ def test_run_source_equals_engine(world, seed):
                 assert a == live[trial], (now, trial, case)
             else:
                 assert case.startswith("early-")
-    assert not src.frontier_conflicts
 
 
 def test_run_source_selectors_equal_engine(world):

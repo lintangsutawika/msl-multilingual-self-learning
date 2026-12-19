@@ -1,6 +1,7 @@
-"""E2 prerequisite: the LabCreditEstimator over the experience service (ServicePeerSource) gives the advantages it
-gives over the run's files (LabRunSource, E1's parity-checked source), on c3plat1 as E0 ingested it; and the service's
-lab_peers readiness is the estimator's decided-ness (credit.peer_term at the same clock)."""
+"""E2 prerequisite: the LabCreditEstimator over the experience service (ServicePeerSource: facts only) gives the
+advantages it gives over the run's files (LabRunSource, E1's parity-checked source), on c3plat1 as E0 ingested it; the
+service's lab_peers readiness (a count) coincides with the estimator's decided cases; and the service package holds
+no credit logic (it never imports lab_credit.credit / estimator)."""
 import shutil
 import sys
 from pathlib import Path
@@ -48,7 +49,7 @@ def test_service_source_equals_run_source(store, tmp_path):
     e = env(tmp_path)
     opts = options_from_env(e)
     client = LocalClient(store, "e0-c3plat1")
-    svc = service_source(opts.rule(), client=client, env=e)
+    svc = service_source(opts.rule(), client=client)
     files = run_source(opts.rule(), env=e)
     exps = [v["exp"] for v in store.experiences("e0-c3plat1", status="scored")]
     mt = max(v["outcome"]["finished_at"] for v in store.experiences("e0-c3plat1", status="scored"))
@@ -88,3 +89,15 @@ def test_ready_is_decided(store):
             dec = peer_term({"trial": v["exp"], "t": v["t"], "finished": v["outcome"]["finished_at"]}, done, now, R,
                             cfg["window"], cfg["min_peers"], cfg["peer_timeout"], 8) is not None
             assert (v["exp"] in ready) == dec, (v["exp"], now)
+
+
+def test_service_holds_no_credit_logic():
+    import subprocess
+
+    code = ("import sys; sys.path.insert(0, %r); "
+            "import src.experience.store, src.experience.service, src.experience.client, src.experience.payload, "
+            "src.experience.metrics, src.experience.admin; "
+            "bad = [m for m in ('src.lab_credit.credit', 'src.lab_credit.estimator', 'src.lab_credit.engine') "
+            "if m in sys.modules]; print(bad); sys.exit(1 if bad else 0)") % str(REPO)
+    p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert p.returncode == 0, p.stdout + p.stderr

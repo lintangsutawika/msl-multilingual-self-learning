@@ -14,8 +14,11 @@ trial is its own group. Every row's action tokens get the experience's advantage
                       credit.peer_term; F = credit.frontier_term over the snapshot's frontier (credit.frontier_ref)
   selector     A = sel_weight * [R_test(nominee) - R_test(best-validation candidate)], or sel_nonom (credit.sel_advantage)
 
-The math is credit.py's, unchanged; R(e) is credit.experiment_reward under these options, applied by the PeerSource
-(src/lab_credit/peers.py), which serves the experiment's facts, its peers and its snapshot's frontier as of its clock.
+The math is credit.py's, unchanged, and ALL of it is here: the PeerSource (src/lab_credit/peers.py) serves only facts
+(the experiment's and its peers' record dicts, the verifier's grades and rewards, finished times, versions) as of its
+clock; R(e) is credit.accum_raw -> credit.experiment_reward over those facts under these options (RewardShaper: the
+reward split, validation and copy guard, noval_r, auto-submit factor, frontier bonus), and the frontier comes from the
+experiment's own snapshot records (accum_raw's snap_r), exactly as today's engine computes them.
 
 assign NEVER waits. Readiness (the experience service's lab_peers ready policy, today's eligible()) hands a group out
 only once it has min_peers peers or peer_timeout has passed since it finished, so assign normally finds the case
@@ -34,7 +37,9 @@ froze A at the first CLAIM of one of the experiment's segments; here it is fixed
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
+from pathlib import Path
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
@@ -76,6 +81,12 @@ class LabCreditOptions:
     selector: bool = False             # SPOOL_LAB_SELECTOR
     sel_weight: float = 1.0            # SPOOL_SEL_WEIGHT
     sel_nonom: float = -0.1            # SPOOL_SEL_NONOM_A
+    # Reward shaping inputs (RewardShaper): where the tasks' score keys are (signed validation lines), and, for replays
+    # of runs graded before the verifier wrote rewards (SPOOL_REWARD_BACKFILL=verifier), the tasks and directions.
+    score_keys_dir: str | None = None  # SCORE_KEYS_DIR
+    tasks_dir: str | None = None       # SPOOL_TASKS_DIR
+    directions_file: str | None = None  # METRIC_DIRECTIONS
+    reward_backfill: bool = False      # SPOOL_REWARD_BACKFILL=verifier
     assign_timeout_s: float | None = 120.0   # platoon's assign_timeout_seconds (the source's reads only; None: none)
 
     def __post_init__(self) -> None:
@@ -130,7 +141,8 @@ def options_from_labconfig(cfg: LabConfig, **over) -> LabCreditOptions:
               peer_timeout=cfg.peer_timeout, fallback_n=cfg.fallback_n, reward_split=cfg.reward_split,
               validate=cfg.validate, noval_r=cfg.noval_r, auto_submit_factor=cfg.auto_r_factor,
               frontier_bonus=cfg.frontier_bonus, selector=cfg.sel_on, sel_weight=cfg.sel_weight,
-              sel_nonom=cfg.sel_nonom)
+              sel_nonom=cfg.sel_nonom, score_keys_dir=cfg.score_keys_dir, tasks_dir=str(cfg.tasks_dir),
+              directions_file=cfg.directions_file, reward_backfill=bool(cfg.backfill))
     kw.update(over)
     return LabCreditOptions(**kw)
 
@@ -169,6 +181,45 @@ def check_options(options: LabCreditOptions, ctx: Any) -> None:
         raise ValueError(f"max_staleness {options.max_staleness} differs from train.max_staleness {ms}")
 
 
+class RewardShaper:
+    """R(e) and the frontier from an experiment's unshaped facts under the estimator's rule: today's credit.accum_raw
+    (split, validation signature, copy guard, snapshot rewards) -> credit.experiment_reward (noval_r, auto-submit
+    factor, frontier bonus). Score keys: <score_keys_dir or tasks_dir>/<task>/environment/score_key."""
+
+    def __init__(self, rule: LabConfig, score_keys_dir: str | None = None, tasks_dir: str | None = None,
+                 directions_file: str | None = None, backfill: bool = False):
+        from .rewards import BackfillRewards, VerifierRewards
+
+        self.rule, self.dirs = rule, [d for d in (score_keys_dir, tasks_dir) if d]
+        directions = json.loads(Path(directions_file).read_text()) if directions_file and Path(directions_file).exists() else {}
+        self.rewards = (BackfillRewards(Path(tasks_dir), directions, rule.noval_r) if backfill and tasks_dir
+                        else VerifierRewards())
+        self._keys: dict[str, bytes | None] = {}
+
+    def key(self, task: str) -> bytes | None:
+        if task not in self._keys:
+            key = None
+            for d in self.dirs:
+                f = Path(d) / task / "environment" / "score_key"
+                if f.is_file():
+                    key = f.read_bytes().strip()
+                    break
+            self._keys[task] = key
+        return self._keys[task]
+
+    def raw(self, task: str, facts: dict) -> dict | None:
+        """accum_raw of the facts (None: no facts, or a reward the verifier did not write: not creditable / no peer)."""
+        if not facts or "lab" not in facts or "grade" not in facts:
+            return None
+        r = C.accum_raw(task, facts["lab"], facts["grade"], facts.get("private") or {}, self.rule.reward_split,
+                        self.rule.validate, lambda comp, line: C.verify_signed(comp, line, self.key(comp)),
+                        self.rewards)
+        return None if r["missing"] else r
+
+    def reward(self, raw: dict) -> float:
+        return C.experiment_reward(raw, self.rule)
+
+
 class NotCreditable(ScoringFailed):
     """A group the lab credit cannot credit (the module docstring): it fails alone and trains nothing."""
 
@@ -190,6 +241,8 @@ class LabCreditEstimator(CreditEstimatorBase):
 
             source = import_from_string(o.source)(o.rule(), **dict(o.source_options))
         self.source = source
+        self.shaper = RewardShaper(o.rule(), o.score_keys_dir, o.tasks_dir, o.directions_file, o.reward_backfill)
+        self._raw: dict[str, dict | None] = {}            # exp -> accum_raw (facts never change once finished)
         self._frozen: dict[str, tuple[float, str]] = {}    # checkpointed: settled groups' experiences
         self._pending: dict[str, tuple[float, str]] = {}   # credited, not yet settled
         self._lock = threading.Lock()                      # the source's reads run in a worker thread, one at a time
@@ -214,23 +267,38 @@ class LabCreditEstimator(CreditEstimatorBase):
                                      "candidates": sel["candidates"]}
         now = src.now()
         task, t, w = f["task"], f["t"], o.window
+        raw_e = self._shaped(exp_id, task, f.get("facts"))
+        if raw_e is None:
+            raise NotCreditable(f"{exp_id}: no facts, or the verifier wrote no reward on the {o.reward_split} split")
+        R_e = self.shaper.reward(raw_e)
         e = {"trial": exp_id, "t": t, "finished": f["finished"]}
 
         def term(peers, force):
-            R = {exp_id: f["reward"], **{p.exp_id: p.reward for p in peers}}
-            done = [{"trial": p.exp_id, "t": p.version, "finished": p.finished} for p in peers if p.status == "scored"]
+            R, done = {exp_id: R_e}, []
+            for p in peers:  # experiment-id order (the source's): the baseline's float sum is today's
+                if p.status != "scored":
+                    continue
+                raw_p = self._shaped(p.exp_id, task, p.facts)
+                if raw_p is None:
+                    continue
+                R[p.exp_id] = self.shaper.reward(raw_p)
+                done.append({"trial": p.exp_id, "t": p.version, "finished": p.finished})
             return C.peer_term(e, done, now, R, w, o.min_peers, o.peer_timeout, o.fallback_n, force=force)
 
         got = term(src.peers(task, (t - w, t + w), exp_id), False)
         if got is None or got[1] != "peers":          # short of peers: the fallback over all finished (never waits)
             got = term(src.peers(task, None, exp_id), True)
         a_peer, case, peers = got
-        snap = src.frontier(task, t, None if o.frontier_ref == "randk" else o.frontier_k)
-        rf = C.frontier_ref(exp_id, snap, o.frontier_ref, o.frontier_k)
-        F = C.frontier_term(f["reward"], rf, bool(f["scored"]), bool(o.normalize))
+        rf = C.frontier_ref(exp_id, raw_e["snap_r"], o.frontier_ref, o.frontier_k)   # its own snapshot's records
+        F = C.frontier_term(R_e, rf, raw_e["test"] is not None, bool(o.normalize))
         a = C.combine_advantage(a_peer, F, o.alpha, bool(o.normalize), o.noval_r)
-        return a, case, {"task": task, "t": t, "R": f["reward"], "peers": peers, "frontier": rf, "F": F,
-                         "now": now, "auto": f.get("auto")}
+        return a, case, {"task": task, "t": t, "R": R_e, "peers": peers, "frontier": rf, "F": F,
+                         "now": now, "auto": bool(raw_e.get("auto"))}
+
+    def _shaped(self, exp_id: str, task: str, facts: dict | None) -> dict | None:
+        if exp_id not in self._raw:
+            self._raw[exp_id] = self.shaper.raw(task, facts or {})
+        return self._raw[exp_id]
 
     def _credit(self, exp_id: str) -> tuple[float, str, dict]:
         with self._lock:

@@ -52,6 +52,7 @@ class LabCredit:
         self.episode_of: dict[str, str] = {} if episode_of is None else episode_of  # segment first id -> episode
         self.seg_trial: dict[str, str] = {}      # segment first id -> trial
         self.raw: dict[str, dict] = {}            # finished trial -> facts (never change once finished)
+        self.inputs: dict[str, dict] = {}         # finished trial -> its unshaped facts (lab, grade, private): PeerSource
         self.sel_raw: dict[str, dict] = {}
         self.logged: dict[str, str] = {}
         self.cases: dict[str, int] = {}
@@ -159,10 +160,13 @@ class LabCredit:
             if not self.wanted(trial):
                 continue
             if trial not in self.raw:
-                got = self.trial_facts(trial, index_file=f)
+                inp: dict = {}
+                got = self.trial_facts(trial, index_file=f, inputs=inp)
                 if got is None:
                     continue  # still running
                 self.raw[trial] = got
+                if inp:
+                    self.inputs[trial] = inp
                 if "skip" in got:
                     self.log(f"accum {trial}: skipped ({got['skip']})")
                     continue
