@@ -11,7 +11,8 @@ Checks (each PASS / FAIL with its evidence):
   norm        per-experiment normalization on: PLATOON_EXPERIMENT_NORM=1 in the frontend, num_microbatches 1
   selector    at least one selector group trained in the steps (pipeline log kind=selector with action tokens, and a
               nonzero advantage)
-  credit      every group credited (credit/engine/undecided 0 for all trained groups)
+  credit      every group credited with a decided case (credit: lab: no early-fallback case, no
+              credit/failures; engine: credit/engine/undecided 0)
   consumed    every trained experience is consumed in the service once the final checkpoint is written
   exports     hf/step_<k> for each step; unlend logged
 """
@@ -84,7 +85,13 @@ def main() -> int:
     g["selector"] = {"ok": len(sel) > 0, "selector_groups": len(sel), "experiment_groups": len(trained) - len(sel),
                      "selector_zero_adv_frac": [round(r["zero_adv_tokens"] / r["action_tokens"], 3) for r in sel]}
     und = [st[k].get("credit/engine/undecided") for k in sorted(st)]
-    g["credit"] = {"ok": all((u or 0) == 0 for u in und), "undecided_per_step": und}
+    early = [{key: v for key, v in st[k].items() if key.startswith("credit/lab/case/early")} for k in sorted(st)]
+    fails = [st[k].get("credit/failures") for k in sorted(st)]
+    cases = [{key[len("credit/lab/case/"):]: v for key, v in st[k].items() if key.startswith("credit/lab/case/")}
+             for k in sorted(st)]
+    g["credit"] = {"ok": all((u or 0) == 0 for u in und) and not any(any(v > 0 for v in e.values()) for e in early)
+                   and all((f or 0) == 0 for f in fails), "undecided_per_step (engine)": und,
+                   "cases_per_step (lab)": cases, "failures_per_step": fails}
     claims = svc.get("claims") or {}
     g["consumed"] = {"ok": claims.get("consumed", 0) >= len(trained) and claims.get("consumed", 0) > 0,
                      "claims": claims, "reclaimed": svc.get("reclaimed")}
