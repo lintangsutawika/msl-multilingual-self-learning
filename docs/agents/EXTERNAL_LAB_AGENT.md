@@ -1,6 +1,7 @@
-# External lab agent (design, not implemented)
+# External lab agent (design; Stages 0-1 implemented)
 
-Status: proposal for review, branch `design/external-agent` (off `port/platoon-c3` 242eb67). No code yet.
+Status: design on `design/external-agent` (off `port/platoon-c3` 242eb67); Stages 0 and 1 implemented on
+`port/external-agent` with the decisions of §15 (see §16 for what the implementation changed or found).
 Target architecture: the user's page (https://claude.ai/artifact/DKCh7g6t323rtp9jZb5cdh). The bar: lab format v2,
 deep preset, **54.5% any-medal for the 35B** (and the 9B result when it lands).
 
@@ -56,6 +57,10 @@ How hard the executors are (verified in tools 1.62.0):
   user="root")`. Plus 4 small host-coupling overrides: `_is_tmux_available` (sandbox), `build_terminal_env` (the
   sandbox's env, never the host's: it would leak host secrets), `process_priority_prefix` (sandbox `nice` + jail
   argv, today's `install_jail`), `_socket_creation_lock`/`mark_socket_owner` (no-op on host). Estimated ~250 lines.
+  Correction (code of 1.62.0, and the differential test in tests/extagent): an INDEPENDENT command does not get a
+  new pane while an earlier one still runs; it checks out the free pane, which `_prepare_pooled_session` interrupts
+  (Ctrl-C) first. Panes > 1 only with concurrent tool calls. Background work survives only with `&`/`nohup`, as in
+  the sandbox today (same code, same behaviour).
 - **Polling cost.** `TerminalSession` polls `read_screen` every ≤0.5 s (`POLL_INTERVAL`) while a command runs, i.e.
   one `exec` (`capture-pane`) per poll. Mitigation built in from the start: `read_screen` calls a sandbox helper
   `msl-tmux wait --since <hash> --max 2s` that returns as soon as the pane changes, so an idle long command costs
@@ -63,7 +68,8 @@ How hard the executors are (verified in tools 1.62.0):
 - **File editor.** Too many direct filesystem calls to shim. Run the unchanged OpenHands `FileEditor` **in the
   sandbox** as a one-shot helper (`/installed-agent/oh-file-editor '<action json>'` → observation JSON), with the
   same openhands-tools 1.62.0 Harbor installs there today. Undo history must persist across calls: the helper keeps
-  `FileHistoryManager` state under `/var/lib/msl-lab/fe/<exp>/`. Runs as root, as today (the runner is root).
+  `FileHistoryManager` state under `/var/lib/msl-lab/fe/<exp>/`. Runs as the experiment's user (§15 decision 2;
+  today's runner, root, created root-owned files).
 - **Threads ↔ asyncio.** Conversations run in threads (as today); the executors call `environment.exec` with
   `asyncio.run_coroutine_threadsafe(..., harbor_loop)`. Every bridged call has a timeout and is cancellable, so a
   stuck tool call can always be unblocked (§8).
@@ -142,7 +148,7 @@ Host files (never collide with downloaded `/logs/agent` names): `agent/trajector
 - litellm (1.99 verified; re-verify on the version openhands-sdk 1.62.0 needs, `>=1.104.3,<1.106`) keeps unknown
   choice keys in `choices[i].provider_specific_fields` (`prompt_token_ids`, `response_token_ids`), keeps
   `choices[i].logprobs`, and sets unknown top-level keys (`metadata`) as attributes.
-- Seam: `CapturingLLM(LLM)` overrides `_build_completion_result(resp, session)`, the one place every accepted chat
+- Seam: `CapturingLLM(LLM)` overrides `_build_completion_result(resp)`, the one place every accepted chat
   completion passes (agent steps and condenser summaries alike; retried/invalid samples never reach it). It
   appends one call record to the conversation's sink (a private attribute kept by `model_copy`, so the condenser's
   `usage_id="condenser"` copy shares it), keyed by `resp.id`, which OpenHands stores as
@@ -247,7 +253,8 @@ The jail is still needed: it protects siblings and the tmux server, not the runn
 
 ## 9. The forwarder's reduced role
 
-Keeps: session routing `/sessions/<trial>~<tag>/v1` (sticky engine per experiment → prefix cache), engine routing
+Keeps: session routing `/sessions/<trial>.<tag>/v1` (sticky engine per experiment → prefix cache; `.`, not `~`: the
+spool file name keeps only `[A-Za-z0-9_.-]`, so `~` would vanish and break the session <-> spool join), engine routing
 (the router drops `response_token_ids`), lent-engine and LoRA routing, `request_defaults`, `MAX_GEN_TOKENS` cap and
 its context-length retry, admin-route block, health. Changes:
 - Pass ids through: no `_strip_for_client` of id fields; add `logprobs/return_*` as today.
@@ -350,3 +357,53 @@ harbor run -d <tasks> -m litellm_proxy/<model> -e src.sandbox.hpc_sandbox_env:Hp
 8. Parity margin for Stage 2, fixed before the run: which noise estimate and how many runs?
 9. Claude Code agent tokens: leave CC on the forwarder spool (capture stays for CC only) or out of scope?
 10. `input_ids` (TITO) as a later experiment, given 2.6 segments/experiment today?
+
+## 16. Implementation (Stages 0-1, branch `port/external-agent`)
+
+Decisions of §15 applied: 1 `src.agents` (`src.agents.lab_openhands_agent:LabAgent`); 2 the file editor runs in the
+sandbox as the experiment's user; 3 full prompt ids per step, `tokens=on|off` (off for `mode=lab` unless set, on for
+experiment / selector; the smoke sets it on); 4 condenser calls are captured (`metrics.extra.usage_id = condenser`);
+5 the archive is uploaded without `keep/`, kept files are uploaded when a command runs `experiments fork ID`
+(the host sees it in the command before running it; no CLI round trip needed); 6 the training selector is its own
+trial (`mode=selector`); 7 no `private.json`: `lab_credit.trials.private_from_trials` joins record.trial -> grade.json;
+8 Stage 2 not run; 9 Claude Code unchanged; 10 no `input_ids`.
+
+What the code is (and where it differs from §2-§12):
+- Modules instead of one `lab_tools.py`: `bridge.py` (thread -> asyncio exec with stats), `remote_tmux.py`,
+  `remote_file_editor.py` + `sandbox/oh_file_editor.py`, `capture.py`, `atif.py`, `record_store.py`,
+  `sandbox/lab_sandbox.py`.
+- Remote tmux: libtmux's `tmux_cmd` is replaced by a dispatcher that routes only servers whose `tmux_bin` is an
+  `msl-remote:<key>` token; `RemoteTmuxPanePool` / `RemoteTerminalExecutor` override only `initialize` /
+  `_create_pane` / `__init__` (host couplings). The tmux server starts under `env -i <sandbox env + exp env>`.
+  `read_screen` waits in the sandbox (`lab_sandbox.py screen`, up to 2 s) only inside a poll loop.
+- No hidden `experiments _auto-submit/_nosub/_publish` subcommands: `lab_sandbox.py` (run with the OpenHands venv's
+  python, `MSL_LAB_PURE=1`) calls `lab_runner.publish / choose_final / Jail` and the CLI's `auto_submit_record /
+  nosub_record / candidates` directly, so the sandbox side is byte-for-byte the runner's. `lab_runner.py` imports
+  OpenHands optionally and reads its configuration through `ENV`, a per-thread overlay of os.environ (the host runs
+  several trials' configurations per process); unchanged in the sandbox.
+- The conversation workspace is the sandbox path (it is in the file editor's tool description); LocalConversation's
+  host `mkdir` of it is skipped for registered sandbox dirs. `OH_PERSISTENCE_DIR` is set to an empty dir before
+  OpenHands is imported (ABCI's `~/.openhands` exists).
+- Sessions are `<trial>.<tag>` (§9 note); the forwarder's `FWD_PASS_IDS=1` keys shadow spool records by the response
+  id, which is the trajectory step's `call_id`, so trajectories and spool join call by call.
+- The dispatcher (`DISPATCH_AGENT_KIND=external`) passes the key as `MSL_LLM_API_KEY` only; with the record it writes
+  `lab_index` / `sel_index` from the trajectory's `extra.lab.t` after the trial.
+- Harbor patches: the MSL venv differs from harbor c178c20 in 5 files (trial.py config scrub, installed
+  openhands_sdk{,_runner}.py, mini_swe_agent.py, singularity.py); the external agent uses none of them and its venv
+  (`scripts/port/mk_ext_venv.sh`, `~/msl-ext-venv`: litellm 1.105.7, libtmux 0.70.0) has none. The `job resume`
+  check of §13 Stage 1 was not run.
+- Found: Harbor uploads the host agent dir back into the sandbox after `run()` (`_upload_agent_logs`), so token
+  trajectories are copied into the sandbox before the verifier (cost; see Stage 2 prerequisites).
+
+Stage 0 (CPU, all green): MSL suites 169 passed (installed path unchanged); tests/extagent 18 passed (remote tmux incl.
+a differential test against OpenHands' local terminal, env isolation, file editor = local editor action for action
+incl. undo and a 180 kB create, capture through litellm 1.105.7 and through the forwarder vs its shadow spool, ATIF,
+record store with 6 concurrent appenders, config / dispatch); tests/accum/test_trialscan.py; rollout-c3plat1:
+55 spool files / 1714 calls converted, facts, eligible lists and 111 datums (119 MB) byte-equal at 4 polls. CPU end to
+end (fake SGLang, real dispatcher / forwarder / hpc-sandbox pod): 22/22 calls token-equal, TrialScan == SpoolScan,
+submit + auto-submit + time notes + selector nomination + verifier grade; exec p50 6 ms (tmux), file editor 3.8 s per
+call (OpenHands import in the one-shot helper), harness CPU 1.5% of wall.
+
+Before Stage 2: a persistent file-editor helper (3.8 s per edit vs ms today: a time-budget drift); token
+trajectories outside the upload-back (or `tokens=off` evals as planned); the parity margin (§15 decision 8); the
+Stage 1 gates on the GPU smoke; `harbor job resume` without the trial.py patch.
