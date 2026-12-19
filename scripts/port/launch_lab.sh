@@ -131,7 +131,10 @@ start_backend() {
     return 0
   fi
   [ -f "$script" ] || { log "BACKEND_SCRIPT $script not found"; return 1; }
-  TRAINER_JOB=$(env ROLLOUT_JSON="${S}/${TRAINER_RUN}/rollout.json" BACKEND_RUN_ID="$BACKEND_RUN_ID" RUN_NAME="$TRAINER_RUN" \
+  # the experience path's settings are in its run config: no SPOOL_LAB_* reaches its frontend (it refuses them)
+  local unset_lab=()
+  if [ "${EXPERIENCE:-0}" = 1 ]; then for v in $(compgen -e | grep '^SPOOL_LAB_' || true); do unset_lab+=(-u "$v"); done; fi
+  TRAINER_JOB=$(env "${unset_lab[@]}" ROLLOUT_JSON="${S}/${TRAINER_RUN}/rollout.json" BACKEND_RUN_ID="$BACKEND_RUN_ID" RUN_NAME="$TRAINER_RUN" \
     TRAINER_DIR="${S}/${TRAINER_RUN}" SPOOL_DIR="${S}/${ROLLOUT_RUN}/spool" POOL_SPEC="$POOL_SPEC" MSL_REPO="$REPO" \
     SPOOL_EXCLUDE_TASKS="$EXCLUDE" SPOOL_SATURATED="@${SATURATED:-/groups/gai51740/aci18914wh/msl/base/saturated_tasks_dojo.json}" \
     SPOOL_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" METRIC_DIRECTIONS="$D" \
@@ -153,35 +156,39 @@ start_experience() {
   [ "${EXPERIENCE:-0}" = 1 ] || return 0
   [ "$TRAINER_BACKEND" = platoon ] || { log "EXPERIENCE=1 needs TRAINER_BACKEND=platoon"; return 1; }
   [ "${DISPATCH_AGENT_KIND:-installed}" = external ] || { log "EXPERIENCE=1 needs DISPATCH_AGENT_KIND=external"; return 1; }
+  [ -f "${RUN_CONFIG:-}" ] || { log "EXPERIENCE=1 needs RUN_CONFIG=configs/runs/<name>.yaml (docs/agents/EXPERIENCE_AND_CREDIT.md §3.10)"; return 1; }
+  local rc
+  rc=$(PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.runconfig shell --config "$RUN_CONFIG") || { log "run config $RUN_CONFIG invalid"; return 1; }
+  eval "$rc"
+  EXP_STORE="${RC_STORE:-$EXP_STORE}"
   mkdir -p "$EXP_STORE"
   if ! PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.admin wait --store "$EXP_STORE" --timeout 5 >/dev/null 2>&1; then
     EXPERIENCE_JOB=$(qsub -N "exp-${NAME}" -j oe -o logs/ -P "$PROJECT" -q "$QUEUE" -v RTYPE=rt_HC,EXPERIENCE_STORE="$EXP_STORE",MSL_REPO="$REPO" \
       -l select=1 -l walltime="${EXPERIENCE_WALLTIME:-72:00:00}" scripts/experience/service.pbs)
     log "experience service job ${EXPERIENCE_JOB} (store $EXP_STORE)"
   fi
-  local url ms win
+  local url cfg tok
   url=$(PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.admin wait --store "$EXP_STORE" --timeout "${EXPERIENCE_WAIT:-1800}") \
     || { log "experience service not up"; return 1; }
-  ms="${SPOOL_MAX_STALENESS:-4}"; win="${SPOOL_LAB_WINDOW:-$ms}"
-  local cfg
-  cfg=$(printf '{"version_shift": %s, "max_staleness": %s, "ready_policy": "lab_peers", "ready_options": {"window": %s, "min_peers": %s, "peer_timeout": %s}, "kinds": ["experiment", "selector"]}' \
-    "${SPOOL_VERSION_SHIFT:--1}" "$ms" "$win" "${SPOOL_LAB_MIN_PEERS:-2}" "${SPOOL_LAB_PEER_TIMEOUT:-10800}")
-  local tok
+  cfg=$(printf '{"version_shift": %s, "max_staleness": %s, "critic_only_steps": %s, "ready_policy": "lab_peers", "ready_options": %s, "kinds": %s}' \
+    "$RC_VERSION_SHIFT" "$RC_MAX_STALENESS" "$RC_CRITIC_ONLY" "$RC_READY" "$RC_KINDS")
   tok=$(PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.admin create --store "$EXP_STORE" --run "$ROLLOUT_RUN" --config "$cfg") \
     || { log "experience run $ROLLOUT_RUN not created"; return 1; }
-  # the credit layer's settings for the plugin (outcomes) and the engine estimator: today's trainer settings
+  # the resolved run config, recorded in the run dirs: what the frontend reads
+  mkdir -p "${S}/${ROLLOUT_RUN}" "${S}/${TRAINER_RUN}"
+  RESOLVED_CONFIG="${S}/${TRAINER_RUN}/run-config.yaml"
+  PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.runconfig resolve --config "$RUN_CONFIG" --out "$RESOLVED_CONFIG" \
+    --url "$url" --run "$ROLLOUT_RUN" --token-file "$tok" --store "$EXP_STORE" >/dev/null || return 1
+  cp "$RESOLVED_CONFIG" "${S}/${ROLLOUT_RUN}/run-config.yaml"
+  # the Harbor plugin's outcome settings (rollout side; stage 2 moves it to the config too)
   local labenv="${S}/${ROLLOUT_RUN}/experience-lab-env.json"
-  mkdir -p "${S}/${ROLLOUT_RUN}"
-  env SPOOL_TRIALS_DIR="${S}/${ROLLOUT_RUN}/trials" SPOOL_RECORDS_DIR="${S}/${ROLLOUT_RUN}/records" \
-    SPOOL_LAB_INDEX_DIR="${S}/${ROLLOUT_RUN}/lab_index" SPOOL_SEL_DIR="${S}/${ROLLOUT_RUN}/selections" \
-    SPOOL_DIR="${S}/${ROLLOUT_RUN}/spool" SPOOL_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" METRIC_DIRECTIONS="$D" SPOOL_SOURCE=trials \
-    SPOOL_EXCLUDE_TASKS="$EXCLUDE" SPOOL_MAX_STALENESS="$ms" SPOOL_VERSION_SHIFT="${SPOOL_VERSION_SHIFT:--1}" \
-    SPOOL_MAX_TOKENS="${SPOOL_MAX_TOKENS:-$SPOOL_MAX_TOKENS_DEFAULT}" \
-    python3 -c 'import json, os, sys; json.dump({k: v for k, v in os.environ.items() if k.startswith(("SPOOL_", "LAB_VALIDATE")) or k in ("SCORE_KEYS_DIR", "METRIC_DIRECTIONS")}, open(sys.argv[1], "w"), indent=1)' "$labenv"
+  PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.runconfig plugin-env --config "$RESOLVED_CONFIG" --out "$labenv" \
+    --rollout-dir "${S}/${ROLLOUT_RUN}" --exclude "$EXCLUDE" >/dev/null || return 1
   export DISPATCH_EXPERIENCE_URL="$url" DISPATCH_EXPERIENCE_RUN="$ROLLOUT_RUN" DISPATCH_EXPERIENCE_TOKEN_FILE="$tok" DISPATCH_EXPERIENCE_LAB_ENV="$labenv"
-  export EXPERIENCE_URL="$url" EXPERIENCE_RUN="$ROLLOUT_RUN" EXPERIENCE_TOKEN_FILE="$tok" EXPERIENCE_LAB_ENV="$labenv"
-  export FRONTEND_CMD="${EXP_PY} -m src.experience.frontend --run-dir \$TRAINER_DIR/backend"
-  log "experience: $url run $ROLLOUT_RUN (credit ${EXPERIENCE_CREDIT:-lab}, ${GLOBAL_BATCH_SIZE} experiences per step); lab env $labenv"
+  # the backend job reads KL_COEF; the steps / batch go to its logs and the trainer's NUM_ROLLOUT, from the config
+  export KL_COEF NUM_ROLLOUT="$RC_STEPS" GLOBAL_BATCH_SIZE="$RC_BATCH" ROLLOUT_BATCH_SIZE="$RC_BATCH"
+  export FRONTEND_CMD="${EXP_PY} -m src.experience.frontend --run-dir \$TRAINER_DIR/backend --config $RESOLVED_CONFIG"
+  log "experience: $url run $ROLLOUT_RUN; config $RUN_CONFIG -> $RESOLVED_CONFIG ($RC_STEPS steps x $RC_BATCH experiences)"
 }
 check_backend_marker() {
   local m="${S}/${TRAINER_RUN}/BACKEND"

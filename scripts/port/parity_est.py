@@ -32,6 +32,7 @@ ap.add_argument("--out", required=True)
 ap.add_argument("--config", default="accum1", choices=["accum1", "labsel"])
 ap.add_argument("--passes", default="claim,ready")
 ap.add_argument("--examples", type=int, default=12)
+ap.add_argument("--run-config", default="", help="build the estimator options from this run config (credit.options)")
 a = ap.parse_args()
 
 run = Path(a.run)
@@ -75,7 +76,20 @@ takes = {"claim": claim_poll, "ready": ready_poll}
 cfg = LabConfig.from_env()
 quiet = lambda m: None
 lab = LabCredit(cfg, log=quiet)
-opts = options_from_labconfig(cfg, assign_timeout_s=None)  # a replay: the source s first view of 16k trials takes minutes
+opts = options_from_labconfig(cfg, assign_timeout_s=None)
+if a.run_config:  # the experience path's options: credit.options of a run config, with this replay's paths
+    import dataclasses
+    from src.experience import runconfig as RCF
+    from src.lab_credit.estimator import LabCreditOptions
+    o = dict(RCF.load(a.run_config)["credit"]["options"])
+    o.update(score_keys_dir=opts.score_keys_dir, tasks_dir=opts.tasks_dir, directions_file=opts.directions_file,
+             reward_backfill=opts.reward_backfill, assign_timeout_s=None, max_staleness=opts.max_staleness)
+    from_cfg = LabCreditOptions(**o)
+    if dataclasses.replace(from_cfg, source=opts.source, source_options=opts.source_options) != opts:
+        raise SystemExit(f"run config {a.run_config}: credit options differ from this replay's environment:\n"
+                         f"{from_cfg}\nvs\n{opts}")
+    opts = from_cfg
+    print(f"options from run config {a.run_config} (equal to the environment's)", flush=True)  # a replay: the source s first view of 16k trials takes minutes
 src = {p: LabRunSource(lab) for p in passes}
 est = {p: LabCreditEstimator(None, opts, source=src[p]) for p in passes}
 by_poll = {p: {} for p in passes}

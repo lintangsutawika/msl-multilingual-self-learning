@@ -179,9 +179,7 @@ class ServicePeerSource:
         self._clock = now
 
     def now(self) -> float:
-        if self._clock is not None:
-            return float(self._clock)
-        return float(os.environ.get("SPOOL_NOW") or time.time())
+        return float(self._clock) if self._clock is not None else time.time()
 
     @staticmethod
     def _peer_facts(v: dict) -> dict:
