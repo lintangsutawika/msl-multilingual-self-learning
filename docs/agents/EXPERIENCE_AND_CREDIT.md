@@ -632,6 +632,30 @@ learning. As expected at lr 2e-6, 20 steps moves no reward trend beyond noise. N
 The C4 "FAIL" verdict comes from arm A's own staleness defect and from comparing segments with experiences. For a
 row-equivalent batch, set `batch_experiences` to about 35 (open decision 1).
 
+**Counts reconciled** (`~/wbq/lab/experience/c4/counts.txt`):
+
+| | Arm A (`c4-A2`) | Arm B (`c4-B`) |
+|---|---|---|
+| Trials with result.json | 873 = 787 experiments + 86 selectors | 1,070 = 963 experiments + 107 selectors |
+| Experiments with facts | 784 (3 crashed) | 961 scored, 2 error, 1 unfinished (the service; the plugin's decision) |
+| Groups trained | 128 segments × 20 steps | 980 credited and consumed (879 experiments + 101 selectors) of 1,068 scored; the rest were still unclaimed at step 20 |
+| Experiment trials per hour | 265 (span 2.97 h) | 250 (span 3.85 h) |
+| Per slot-hour (48 slots) | 5.53 | 5.21 |
+| Mean experiment duration | 9.6 min (p50 7.0) | 10.4 min (p50 7.4) |
+
+- **"B 253" in `c4.json` was a comparison-script bug.**
+  - Arm B's rollout dir also holds the forwarder's shadow spool, so the script read B with `SPOOL_SOURCE=spool`.
+  - Under that source, archived records' rewards come from `records/<task>/private.json`, which the external-agent
+    path never writes.
+  - So 708 experiments were skipped as "missing verifier reward".
+- **Fix (`c4_compare.py`):** the trials source is used whenever the trial dirs hold external-agent trajectories.
+- **Correct reward trend for B:** the service's credited R by hour above (879 experiments).
+- **"Trials done 1029":** a status snapshot taken before the end of the run.
+- **Throughput:** arm B is about 6% slower per slot-hour. Both arms run the same 48-slot fleet with
+  `LAB_INFLIGHT=48`; the difference is the external agent's longer experiments (+0.8 min mean). That fits host-side
+  tool execution (remote tmux polling, the file-editor server's start of about 3 s per experiment). It is small enough
+  not to block labsel1.
+
 **Eval of `c4-B`'s checkpoint:** not worth it now. At 20 steps × lr 2e-6, the KL to the reference is 0.0035, so a
 lab eval subset cannot separate it from the base. The mechanics check is the validation. Run evals on the first real
 training run on this path, at its usual checkpoints.

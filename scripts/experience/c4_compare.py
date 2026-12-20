@@ -117,7 +117,8 @@ def rewards_by_hour(name: str, rule_cfg: Path) -> dict:
            "SPOOL_TASKS_DIR": o["tasks_dir"], "SCORE_KEYS_DIR": o["score_keys_dir"], "METRIC_DIRECTIONS": o["directions_file"],
            "SPOOL_LAB_REWARD_SPLIT": o["reward_split"], "LAB_VALIDATE": "on" if o["validate"] else "off",
            "SPOOL_SEG_INDEX": "off", "SPOOL_STATE": "/dev/null", "SPOOL_LAB_FIXED": "/nonexistent/fixed.json",
-           "SPOOL_SOURCE": "trials" if (rd / "trials").exists() and not any((rd / "spool").glob("*.jsonl")) else "spool"}
+           # the external agent's run also keeps the forwarder's shadow spool: its trajectories decide the source
+           "SPOOL_SOURCE": "trials" if next(iter((rd / "trials").glob("*/*/agent/trajectories/*.json")), None) else "spool"}
     lab = LabCredit(LabConfig.from_env(env), log=lambda m: None)
     shaper = RewardShaper(opts.rule(), opts.score_keys_dir, opts.tasks_dir, opts.directions_file)
     exps = lab.experiments()
