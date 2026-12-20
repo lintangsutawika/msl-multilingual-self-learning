@@ -1,0 +1,32 @@
+#!/bin/bash
+#PBS -j oe
+#PBS -N c4-extra
+O=~/wbq/lab/experience/c4
+/home/aci18914wh/hf-dev/train/platoon-msl-venv/bin/python - > $O/extra2.txt 2>&1 <<'EOP'
+import json, sqlite3, statistics as st
+from collections import defaultdict
+r = json.load(open("/home/aci18914wh/wbq/lab/experience/c4/c4.json"))
+A, B = r["steps"]["A"], r["steps"]["B"]
+def m(xs): xs=[x for x in xs if x is not None]; return (round(st.mean(xs),5), round(st.pstdev(xs),5), len(xs)) if xs else None
+full = [k for k,v in A.items() if v.get("optim/num_datums") == 128.0]
+print("A full-batch steps:", full)
+for key in ("optim/grad_norm","optim/entropy","optim/server_loss","optim/kl_sample_train_v1","optim/kl_ref_token_mean","optim/num_datums","workload/training_batch/total_action_tokens","optim/num_tokens","wall_s"):
+    print(key, "A(full)", m([A[k][key] for k in full]), "B(same steps)", m([B[k][key] for k in full]), "B(all)", m([v[key] for v in B.values()]))
+for tag, S in (("A", {k: A[k] for k in full}), ("B", B)):
+    at = [v["workload/training_batch/total_action_tokens"] for v in S.values()]
+    nd = [v["optim/num_datums"] for v in S.values()]
+    print(tag, "action tokens / row", round(sum(at)/sum(nd),1), "rows / step", round(st.mean(nd),1))
+db = "/groups/gai51740/aci18914wh/msl/experience/c4-B/experience.sqlite"
+con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+fin = {e: f for e, f in con.execute("SELECT exp, finished_at FROM experiences WHERE run='rollout-c4-B'") if f is not None}
+rows = [json.loads(x) for (x,) in con.execute("SELECT rec FROM credit_log WHERE run='rollout-c4-B'")]
+st_count = dict(con.execute("SELECT outcome_status, COUNT(*) FROM experiences WHERE run='rollout-c4-B' GROUP BY outcome_status"))
+print("B outcomes", st_count, "credited", len(rows))
+t0 = min(fin.values())
+byh = defaultdict(list)
+for x in rows:
+    if "R" in x and x["exp_id"] in fin:
+        byh[int((fin[x["exp_id"]] - t0)//3600)].append(x["R"])
+print("B R(e) of credited experiments by hour:", {h: m(v) for h, v in sorted(byh.items())})
+print("B credited experiments rows/experiment:", None)
+EOP

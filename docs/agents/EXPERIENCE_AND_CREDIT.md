@@ -542,3 +542,96 @@ Instrumentation:
 - **Trainer:** busy fraction 0.83 per step.
 - **Weight pushes:** pause p50 12.1 s (max 15.9 s). Agent call latency during a push was p50 1.7 s (p90 12.3 s),
   against p50 0.74 s (p90 4.6 s) outside pushes.
+
+### E3 / C4 result (arm B `c4-B`, arm A `c4-A2`; 20 steps each; `~/wbq/lab/experience/c4/{c4.json,compare.txt,extra*.txt}`)
+
+The first arm A (`c4-A`) trained nothing. The `/groups` project quota (project 5174001, then about 97.5% full) was hit
+10 minutes in, the relay died, and the dispatcher stayed paused. It was relaunched unchanged as `c4-A2`.
+
+**Arm A's staleness collapse is a defect of today's path running on platoon.** It is not the C4 launcher and not the
+quota incident; `c4-A2` used fresh run directories.
+- `SpoolWorkflow` checks a segment's staleness when it claims it, at the current policy version v.
+- Platoon's draws run one step ahead (`max_concurrent_rollouts` = batch), so a group claimed at v is trained at v + 1.
+- `SpoolQueue` claims the oldest ready segments first. Once a backlog of eligible segments builds up, the oldest ones
+  sit exactly at the bound: age 6 at claim (`policy 8 − version 2`), age 7 when trained.
+- At step 10 all 128 prefetched datums (version 2) were stale at policy 9: "Stale rollout detected ... oldest datum
+  version 2". Steps 10–11 trained nothing, and steps 12–20 lost 27–110 of 128 rows each.
+- The MILES adapter claims and trains in the same step, so it never had this off-by-one.
+- Arm B judges staleness the same way, but it had no backlog: claims came p50 0.7 s after readiness. Its claimed
+  segments' staleness histogram was {0: 1818, 1: 1270, 2: 422, 3: 135, 4: 19}, nothing was dropped, and it had 0
+  stale datums on all 20 steps.
+- Fix, only if the old path is kept: claim with `step + 1` (the lookahead), or newest-first within the eligible set.
+
+**Which of the 5 verdict flags are real:**
+
+| Flag | Verdict |
+|---|---|
+| `kl_sample_train_v1 missing` | **artifact**: arm A has no optimizer step at steps 10–11 |
+| `num_datums` (+87.6) | **units**: segments (A, fixed 128) vs rows of 49 experiences (B: 182 ± 26). Arm B's experiments averaged 3.7 rows, not the 2.6 assumed from the older runs. Per row the batches match: 5,605 (A) vs 5,590 (B) action tokens per row |
+| `total_action_tokens` (+568k) | **units**, the same cause: B's batch is about 1.42× A's in rows and tokens. A row-equivalent B batch would be about 35 experiences |
+| `entropy` (−0.023) | **mostly arm A's degradation**: over A's full-batch steps 1–9 it is 0.267 ± 0.021 (A) vs 0.261 ± 0.014 (B), within noise. The difference comes from A's steps 12–20 (few rows, larger per-token weights) |
+| `kl_ref_token_mean` (−0.0003) | **mostly arm A's degradation**: steps 1–9 give 0.00096 (A) vs 0.00087 (B). Afterwards A drifts faster per step on 18–101 rows; B reaches 0.0035 at step 20 |
+
+**Like for like, on arm A's full-batch steps 1–9** (mean ± sd; B on the same steps):
+
+| Metric | A | B |
+|---|---|---|
+| grad norm | 0.0236 ± 0.0092 | 0.0185 ± 0.0070 (B's bigger batch) |
+| server loss | −0.0086 ± 0.0077 | −0.0121 ± 0.0085 |
+| entropy | 0.267 ± 0.021 | 0.261 ± 0.014 |
+| kl_sample_train_v1 | 0.00073 | 0.00053 |
+| kl_ref_token_mean | 0.00096 | 0.00087 |
+| action tokens per row | 5,605 | 5,590 |
+| wall time per step | 796 s | 725 s |
+
+Both arms have exact tokens: the sampler-vs-trainer KL stayed at or below 0.0024 on every trained step of either arm.
+A's grad-norm spike (0.57 at step 19) is the 18-row step.
+
+**Reward trend** (R(e) of finished experiments by hour, the same rule):
+
+| Hour | A (`c4-A2`, files) | B (credited, from the service) |
+|---|---|---|
+| 0 | 0.255 (n 269) | 0.255 (n 258) |
+| 1 | 0.215 (n 274) | 0.266 (n 239) |
+| 2 | 0.123 (n 241) | 0.158 (n 246) |
+| 3 | — | 0.256 (n 136) |
+
+The hour-2 dip appears in both arms. Both use the same shuffled task order (seed 1219), so it is the task mix, not
+learning. As expected at lr 2e-6, 20 steps moves no reward trend beyond noise. Neither arm diverges.
+
+**Arm B's credit cases** (980 groups; arm A: 746 credited trials from its log):
+
+| Case | B: n, mean A ± sd | A: n, mean A ± sd |
+|---|---|---|
+| peers | 879, 0.036 ± 0.148 | 672, 0.034 ± 0.146 |
+| sel-agree | 70, 0 | 38, 0 |
+| sel-differ | 26, −0.009 ± 0.025 | 28, −0.076 ± 0.130 |
+| sel-no-nomination | 5, −0.1 | 8, −0.1 |
+
+- Selector share is 10.3% (B) vs 9.9% (A).
+- Arm B had no early-fallback case and no credit failure.
+- Its outcomes: 1,068 scored, 2 error, 1 open (a trial still running at teardown).
+
+**Pipeline:**
+- **Trainer busy fraction:** p50 0.79 (B) vs 0.75 (A).
+- **Weight-push pause:** p50 10.5 s (B) vs 10.6 s (A). Agent call latency during a push was p50 9.3 s, against 1.1 s
+  outside pushes (B, 54k calls).
+- **Arm B frontend:**
+  - claim round trip p50 9.2 s (long polls while the queue was empty);
+  - finished → claimed p50 0.7 s;
+  - 0% dropped as stale;
+  - 2.6% zero-advantage action tokens.
+
+**Bottom line: the new path is validated as a training stack.**
+- Over 20 steps it trained full batches without staleness.
+- It used exact tokens, with a sampler-vs-trainer KL below 0.001.
+- Its credit distributions per case match today's credit.
+- Its consumption, cleanup and instrumentation worked.
+- Its learning signals match arm A wherever A trained a full batch.
+
+The C4 "FAIL" verdict comes from arm A's own staleness defect and from comparing segments with experiences. For a
+row-equivalent batch, set `batch_experiences` to about 35 (open decision 1).
+
+**Eval of `c4-B`'s checkpoint:** not worth it now. At 20 steps × lr 2e-6, the KL to the reference is 0.0035, so a
+lab eval subset cannot separate it from the base. The mechanics check is the validation. Run evals on the first real
+training run on this path, at its usual checkpoints.
