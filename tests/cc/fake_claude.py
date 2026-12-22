@@ -6,7 +6,8 @@ min(FAKE_TURNS_PER_RUN, --max-turns) model calls (one tool_use each, plus a thin
 event (subtype success, or error_max_turns when it hit --max-turns). FAKE_SLEEP: seconds per model call.
 FAKE_KILL_PARENT=<SIG>:<call>: on that invocation (1-based), after its model calls, send SIG (KILL, TERM) to the
 runner (the agent's `kill -9 <every python>`). FAKE_CHILD_WAIT=<s>: start a `sleep` child (a tool command), wait, and
-record its oom_score_adj and this process's own (the runner's oom-mark sweep)."""
+record its oom_score_adj and this process's own (the runner's oom-mark sweep). FAKE_TEXT_ONLY=1: model calls answer
+with text and no tool call. FAKE_DETACHED_JOB_S=<s>: leave a detached `sleep <s>` running (a background job)."""
 import json, os, signal, subprocess, sys, time, uuid
 
 argv = sys.argv[1:]
@@ -33,10 +34,17 @@ max_turns = int(argv[argv.index("--max-turns") + 1])
 sid = argv[argv.index("--resume") + 1] if "--resume" in argv else argv[argv.index("--session-id") + 1]
 n = min(int(os.environ.get("FAKE_TURNS_PER_RUN", "3")), max_turns)
 print(json.dumps({"type": "system", "subtype": "init", "session_id": sid}), flush=True)
+if os.environ.get("FAKE_DETACHED_JOB_S"):  # a `nohup train.py &` that outlives this claude process
+    subprocess.Popen(["sleep", os.environ["FAKE_DETACHED_JOB_S"]], start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # (not holding claude's stdout open)
 for i in range(n):
     mid = "msg_" + uuid.uuid4().hex
     print(json.dumps({"type": "assistant", "session_id": sid, "parent_tool_use_id": None,
                       "message": {"id": mid, "content": [{"type": "thinking", "thinking": "hm"}]}}), flush=True)
+    if os.environ.get("FAKE_TEXT_ONLY") == "1":  # "Waiting..." / "Confirmed, final": a reply without a tool call
+        print(json.dumps({"type": "assistant", "session_id": sid, "parent_tool_use_id": None,
+                          "message": {"id": mid, "content": [{"type": "text", "text": "Confirmed."}]}}), flush=True)
+        continue
     print(json.dumps({"type": "assistant", "session_id": sid, "parent_tool_use_id": None,
                       "message": {"id": mid, "content": [{"type": "tool_use", "id": f"t{i}", "name": "Bash",
                                                           "input": {"command": "ls"}}]}}), flush=True)

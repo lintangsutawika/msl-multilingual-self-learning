@@ -16,6 +16,13 @@ is resumed (--resume <session>) with a short note of the time and steps left (LI
 LITE_MAX_CONTINUES times, 0 = no cap: the time and step budgets end the run; not with less than LITE_MIN_REMAINING_S
 left). At the deadline the claude process group is terminated; /workspace/predictions.csv is graded as it is.
 
+Idle pacing (CC_IDLE_WAIT_S, default 300; 0 = off): a segment that ends with at most CC_IDLE_STEPS (2) model calls and
+no tool call is "idle" (the model waits for its background job, or considers itself done). Continuing it at once
+made Qwen3.6 base answer every continue in ~1.5 s with one "Confirmed, final" step: 37k of 41k segments in
+litecc2-q36-base, and 21 of 60 runs spent their 3,000 steps by ~7 h of 12. After an idle segment the runner waits
+CC_IDLE_WAIT_S x 2^(consecutive idle segments - 1), at most CC_IDLE_WAIT_MAX_S (1800), and wakes early when one of the
+agent's own processes (e.g. a nohup training job) ends; the continue message says how long it waited and why.
+
 Surviving the agent's own kills (litecc-q36-base: 16 of 60 runs lost, every one to a command of the agent such as
 `for pid in /proc/[0-9]*; ... grep python && kill -9 $pid`, `pkill -9 python`, `kill $(pidof python3)`, `kill -9 -1`):
   * the runner is started under a name without "python", "run" or "train" (claude_code_agent.py: a symlink
@@ -227,6 +234,48 @@ def proc_start(pid: int) -> int | None:
     return st[1] if st else None
 
 
+def agent_processes(since: int, exclude: set[int], spare_children_of: int | None = None) -> set[tuple[int, int]]:
+    """(PID, start) of every live, non-zombie process of this user started at or after `since` that is not in
+    `exclude`, not PID 1 and not a child of `spare_children_of`: the agent's own commands and jobs."""
+    out, uid = set(), os.getuid()
+    try:
+        pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return out
+    for pid in pids:
+        if pid in exclude or pid == 1:
+            continue
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            state, ppid, start = fields[0], int(fields[1]), int(fields[19])
+        except (OSError, IndexError, ValueError):
+            continue
+        if state in ("Z", "X") or start < since or (spare_children_of is not None and ppid == spare_children_of):
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != uid:  # another user's process (outside a sandbox's PID namespace)
+                continue
+        except OSError:
+            continue
+        out.add((pid, start))
+    return out
+
+
+def idle_wait(max_s: float, list_jobs, poll_s: float = 5.0) -> tuple[float, str]:
+    """Wait up to `max_s`, waking early when a job listed by `list_jobs()` at the start has ended.
+    Returns (seconds waited, "job_ended" | "timeout")."""
+    t = time.time()
+    before = list_jobs()
+    while True:
+        left = max_s - (time.time() - t)
+        if left <= 0:
+            return time.time() - t, "timeout"
+        time.sleep(min(poll_s, left))
+        if before and before - list_jobs():
+            return time.time() - t, "job_ended"
+
+
 def mark_oom_preferred(since: int, exclude: set[int], adj: int = 1000, spare_children_of: int | None = None) -> int:
     """Raise oom_score_adj to `adj` for every process started at or after `since` (clock ticks) that is not in
     `exclude` and not a child of `spare_children_of` (the runner: its children are claude, race-free); returns how
@@ -414,6 +463,9 @@ def main() -> int:
     max_errs = int(env0.get("CC_MAX_ERRORS") or 5)
     grace = float(env0.get("CC_KILL_GRACE_S") or 20)
     mark_every = float(env0.get("CC_OOM_MARK_S") or 2)
+    idle_steps = int(env0.get("CC_IDLE_STEPS") or 2)
+    idle_base = float(env0.get("CC_IDLE_WAIT_S") if env0.get("CC_IDLE_WAIT_S") is not None else 300)
+    idle_max = float(env0.get("CC_IDLE_WAIT_MAX_S") or 1800)
     os.makedirs(f"{LOGS}/sessions", exist_ok=True)
     state_path = f"{LOGS}/cc_runner_state.json"
     env = claude_env(env0)
@@ -482,7 +534,12 @@ def main() -> int:
 
         threading.Thread(target=marker, daemon=True).start()
 
-    errs = 0
+    errs, idle_streak, idle_note = 0, 0, ""
+    jobs_since = mark_since if mark_since is not None else proc_start(os.getpid())
+
+    def list_jobs():
+        return agent_processes(jobs_since, ancestors(os.getpid()), spare_children_of=os.getpid())
+
     if resume:
         left = budget - (time.time() - t0)
         prompt = RESTART_NOTE + "\n\n" + continue_message(left, time.time() - t0, cap - counter.steps, counter.steps,
@@ -580,10 +637,30 @@ def main() -> int:
                 why = "time"
                 log(event="stop", reason="time", steps=counter.steps, continues=cont, elapsed_s=round(time.time() - t0))
                 break
+        idle = (new_steps <= idle_steps and counter.tool_calls == tools_before and not killed["why"] and rc == 0
+                and not errs)
+        idle_streak = idle_streak + 1 if idle else 0
+        idle_note = ""
+        if idle and idle_base > 0:
+            wmax = min(idle_max, idle_base * 2 ** (idle_streak - 1), budget - (time.time() - t0) - min_rem)
+            if wmax > 0:
+                n_jobs = len(list_jobs())
+                waited, how = idle_wait(wmax, list_jobs)
+                log(event="idle_wait", seg=seg - 1, streak=idle_streak, max_s=round(wmax), waited_s=round(waited),
+                    woke=how, jobs=n_jobs)
+                idle_note = (f"(You ended your last turn without running anything; the harness waited "
+                             f"{_fmt(waited)}{' until one of your background processes ended' if how == 'job_ended' else ''}"
+                             f" before this message.) ")
+                left = budget - (time.time() - t0)
+                if left < min_rem:
+                    why = "time"
+                    log(event="stop", reason="time", steps=counter.steps, continues=cont,
+                        elapsed_s=round(time.time() - t0))
+                    break
         cont += 1
         rows = pred_rows()
-        prompt = (continue_message(left, time.time() - t0, cap - counter.steps, counter.steps, rows) if resume
-                  else instruction)
+        prompt = (idle_note + continue_message(left, time.time() - t0, cap - counter.steps, counter.steps, rows)
+                  if resume else instruction)
         log(event="continue", n=cont, after=(counter.result or {}).get("subtype"), steps=counter.steps,
             steps_left=cap - counter.steps, left_s=round(left), predictions_rows=rows)
         st.update(session=session, seg=seg, cont=cont, claude_pid=None, claude_start=None)

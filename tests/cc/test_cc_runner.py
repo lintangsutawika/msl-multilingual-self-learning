@@ -337,3 +337,46 @@ def test_agent_runner_bug_still_fails(tmp_path):
     pytest = __import__("pytest")
     with pytest.raises(RuntimeError, match="cc_runner exited 1"):
         _run_agent(tmp_path, [1])
+
+
+def test_idle_segments_are_paced(tmp_path):
+    # text-only 1-step segments: waits of 1, 2, 3 (cap) s before the continues, noted in the continue message
+    state, events, steps, _ = run_runner(tmp_path, MAX_ITERATIONS="4", FAKE_TURNS_PER_RUN="1", FAKE_TEXT_ONLY="1",
+                                         CC_IDLE_WAIT_S="1", CC_IDLE_WAIT_MAX_S="3", LITE_AGENT_SECONDS="3600",
+                                         LITE_MIN_REMAINING_S="10")
+    waits = [e for e in events if e["event"] == "idle_wait"]
+    # (outside a sandbox other processes of this user may end meanwhile and wake a wait early: "job_ended")
+    assert [w["max_s"] for w in waits] == [1, 2, 3] and all(w["woke"] in ("timeout", "job_ended") for w in waits)
+    assert [w["streak"] for w in waits] == [1, 2, 3] and steps["steps"] == 4
+    assert "the harness waited 0 h 00 min" in state["calls"][1]["prompt"]
+    assert "The run is not over" in state["calls"][1]["prompt"]
+
+
+def test_idle_wait_wakes_when_a_background_job_ends(tmp_path):
+    state, events, steps, _ = run_runner(tmp_path, MAX_ITERATIONS="2", FAKE_TURNS_PER_RUN="1", FAKE_TEXT_ONLY="1",
+                                         FAKE_DETACHED_JOB_S="10", CC_IDLE_WAIT_S="90", LITE_AGENT_SECONDS="3600",
+                                         LITE_MIN_REMAINING_S="10")
+    w = [e for e in events if e["event"] == "idle_wait"][0]
+    assert w["woke"] == "job_ended" and w["jobs"] >= 1 and w["waited_s"] < 60, w
+    assert "until one of your background processes ended" in state["calls"][1]["prompt"]
+
+
+def test_working_segments_are_not_paced(tmp_path):
+    _, events, steps, _ = run_runner(tmp_path, MAX_ITERATIONS="3", FAKE_TURNS_PER_RUN="1", CC_IDLE_WAIT_S="60",
+                                     LITE_MIN_REMAINING_S="10")
+    assert steps["steps"] == 3 and not any(e["event"] == "idle_wait" for e in events)  # each segment ran a tool
+
+
+def test_agent_processes_skips_zombies_and_old():
+    since = cc_runner.proc_start(os.getpid())
+    p = subprocess.Popen(["sleep", "30"])
+    z = subprocess.Popen(["true"])
+    import time
+    time.sleep(0.5)  # z exits and stays a zombie until waited for
+    try:
+        jobs = {pid for pid, _ in cc_runner.agent_processes(since, set())}
+        assert p.pid in jobs and z.pid not in jobs
+        assert p.pid not in {pid for pid, _ in cc_runner.agent_processes(since, set(), spare_children_of=os.getpid())}
+        assert not cc_runner.agent_processes(cc_runner.proc_start(p.pid) + 10 ** 6, set())
+    finally:
+        p.kill(), p.wait(), z.wait()
