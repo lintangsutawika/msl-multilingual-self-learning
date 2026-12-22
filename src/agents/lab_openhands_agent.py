@@ -272,7 +272,8 @@ class LabTerminalTool(TerminalTool):
 class LabFileEditorExecutor(RemoteFileEditorExecutor):
     def __init__(self, ctx: ExpContext, workspace_root: str):
         self.ctx = ctx
-        super().__init__(ctx.bridge, workspace_root, f"{LAB}/fe/{Path(ctx.d).name}", user=ctx.user)
+        super().__init__(ctx.bridge, workspace_root, f"{LAB}/fe/{Path(ctx.d).name}", user=ctx.user,
+                         hang_log=ctx.run.host_dir / "fe_slow.jsonl")
         ctx.executors.append(self)
 
     def __call__(self, action, conversation=None):
@@ -312,6 +313,52 @@ def install_tools() -> None:
     _patch_conversation_paths()
     register_tool("terminal", LabTerminalTool)
     register_tool("file_editor", LabFileEditorTool)
+
+
+# --- crash back-off ------------------------------------------------------------------------------------------------
+class CrashGuard:
+    """The continuous lab must not spin when experiments cannot run (Stage 2b: the model pool went down and 12,831
+    experiments "ended by crash" within seconds of starting, each one counted as one step against the budget). After
+    `limit` crashes in a row (LAB_CRASH_LIMIT, default 3) every new experiment first waits, `base` seconds doubled per
+    further crash up to `cap` (LAB_CRASH_BACKOFF_S 60, LAB_CRASH_BACKOFF_MAX_S 900); after `give_up` crashes in a row
+    (LAB_CRASH_GIVE_UP, default 12) the lab starts no more experiments. Any experiment that does not crash resets it.
+    Pure apart from `sleep` (tests)."""
+
+    def __init__(self, limit=3, base=60.0, cap=900.0, give_up=12, sleep=time.sleep, log=print):
+        self.limit, self.base, self.cap, self.give_up_n = int(limit), float(base), float(cap), int(give_up)
+        self.sleep, self.log = sleep, log
+        self.streak = 0
+        self.total = 0
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def crashed(result: dict | None) -> bool:
+        return bool(result) and (result.get("ended_by") == "crash" or str(result.get("status", "ok")).startswith("error"))
+
+    def record(self, result: dict | None) -> None:
+        with self.lock:
+            if self.crashed(result):
+                self.streak += 1
+                self.total += 1
+            else:
+                self.streak = 0
+
+    @property
+    def give_up(self) -> bool:
+        return self.give_up_n > 0 and self.streak >= self.give_up_n
+
+    def wait_s(self) -> float:
+        if self.streak < self.limit:
+            return 0.0
+        return min(self.cap, self.base * 2 ** (self.streak - self.limit))
+
+    def before_start(self, deadline: float | None = None) -> None:
+        w = self.wait_s()
+        if deadline is not None:
+            w = max(0.0, min(w, deadline - time.time()))
+        if w > 0:
+            self.log(f"[lab] {self.streak} experiment(s) in a row crashed: waiting {w:.0f}s before the next one")
+            self.sleep(w)
 
 
 # --- the lab on the host -------------------------------------------------------------------------------------------
@@ -757,11 +804,24 @@ class LabRun:
         if self.mode == "lab":
             ccfg = lr.continuous_cfg()
             self.run_t_end = time.time() + ccfg["total_seconds"]
+            crash = CrashGuard(cfg.get("LAB_CRASH_LIMIT") or 3, cfg.get("LAB_CRASH_BACKOFF_S") or 60,
+                               cfg.get("LAB_CRASH_BACKOFF_MAX_S") or 900, cfg.get("LAB_CRASH_GIVE_UP") or 12,
+                               log=lambda m: print(m, flush=True))
+            self.crash_guard = crash
 
             def runner(tag, d, prompt, *a, **kw):
                 self.overlay()
                 try:
+                    if crash.give_up:
+                        self.results[tag] = {"dir": str(d), "status": "skipped: crash limit", "calls": 0}
+                        return
+                    crash.before_start(self.run_t_end - 300)
                     self.run_experiment(tag, d, prompt, self.results, hard_deadline=self.run_t_end, **kw)
+                    crash.record(self.results.get(tag))
+                    if crash.give_up:
+                        print(f"[lab] {crash.streak} experiments in a row crashed: starting no more experiments",
+                              flush=True)
+                        ccfg["total_steps"] = 0  # plan_next starts nothing more; run_continuous ends with the runners
                 finally:
                     lr.env_overlay(None)
             print(f"[lab] continuous lab {ccfg}", flush=True)
@@ -815,7 +875,9 @@ class LabRun:
                "experiments": self.results, "store": recs.get("store") or [],
                "archive": [{k: r.get(k) for k in keep} for r in recs.get("archive") or []],
                "final": self.final, "selection": self.selection, "fatal": self.fatal,
-               "exec": self.bridge.stats.summary(), "host": self.agent.host_usage()}
+               "exec": self.bridge.stats.summary(), "host": self.agent.host_usage(),
+               "crashes": ({"total": self.crash_guard.total, "streak": self.crash_guard.streak,
+                            "gave_up": self.crash_guard.give_up} if getattr(self, "crash_guard", None) else None)}
         try:
             self.host_dir.mkdir(parents=True, exist_ok=True)
             (self.host_dir / "lab.json").write_text(json.dumps(lab, indent=1, default=str))

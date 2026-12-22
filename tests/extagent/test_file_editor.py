@@ -65,3 +65,37 @@ def test_remote_equals_local(bridge, tmp_path, server):
         remote.close()
     else:
         assert kinds["fe_oneshot"]["n"] >= len(actions(remote_root))
+
+
+def test_server_timeout_logged_and_retried_one_shot(bridge, tmp_path, monkeypatch):
+    """An action whose server call times out (hpc-sandbox's 124) is logged (command, path, argument sizes; no
+    contents), the server is restarted, and the action is run once more by the one-shot helper."""
+    import json
+    import uuid
+    from openhands.tools.file_editor.definition import FileEditorAction as A
+    from src.agents.remote_file_editor import RemoteFileEditorExecutor
+    root = tmp_path / "R"
+    root.mkdir()
+    hist = Path(f"/tmp/fehist-{uuid.uuid4().hex[:8]}")
+    log = tmp_path / "fe_slow.jsonl"
+    ex = RemoteFileEditorExecutor(bridge, str(root), str(hist), python=sys.executable,
+                                  helper=str(REPO / "src/agents/sandbox/oh_file_editor.py"), hang_log=log)
+    real = ex._exec
+    seen = []
+
+    def fake(cmd, **kw):
+        seen.append(kw.get("kind"))
+        if "--client" in cmd and seen.count("fe") == 1:
+            from types import SimpleNamespace
+            return SimpleNamespace(return_code=124, stdout="", stderr="hpc-sandbox: command timed out after 1200 s")
+        return real(cmd, **kw)
+    monkeypatch.setattr(ex, "_exec", fake)
+    o = ex(A(command="create", path=f"{root}/x.py", file_text="secret-contents\n" * 10))
+    assert not o.is_error and (root / "x.py").is_file()
+    assert seen[:2] == ["fe", "fe_oneshot"]
+    rec = json.loads(log.read_text().splitlines()[0])
+    assert rec["where"] == "server" and rec["command"] == "create" and rec["sizes"] == {"file_text": 160}
+    assert "secret-contents" not in log.read_text()
+    o = ex(A(command="view", path=f"{root}/x.py"))           # the server is restarted for the next action
+    assert not o.is_error and seen[-1] == "fe" and ex.server_up
+    ex.close()

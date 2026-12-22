@@ -186,18 +186,80 @@ class RemoteServer(libtmux.Server):
             raise libtmux.exc.LibTmuxException("remote tmux server is not running")
 
 
+class _RemotePane(libtmux.Pane):
+    """libtmux's Pane.__repr__ queries tmux for the window and session (2 commands); OpenHands' pool formats the
+    pane into debug messages on every checkout / checkin (f-strings are evaluated even when debug is off): 4 remote
+    execs per terminal call. Same object, cheap repr."""
+
+    def __repr__(self) -> str:
+        return f"Pane({self.pane_id})"
+
+
+PREFETCH_S = 1.0  # a capture taken with the keys is used by a read_screen this soon after
+
+
 class RemoteTmuxTerminal(PooledTmuxTerminal):
-    """A pooled pane whose read_screen may wait in the sandbox for the pane to change."""
+    """A pooled pane whose read_screen may wait in the sandbox for the pane to change, and whose send_keys sends the
+    keys (+ Enter) and captures the pane in ONE exec (tmux commands joined by ';'): TerminalSession reads the screen
+    right after sending, and that read uses the capture (one exec per command instead of three)."""
 
     _sbx: SandboxTmux | None = None
+
+    def send_keys(self, text: str, enter: bool = True) -> None:
+        """TmuxTerminal.send_keys (same key handling: named specials, Ctrl-<letter>, literal text + Enter unless it
+        ends in a newline), batched with a capture-pane."""
+        from libtmux.common import escape_trailing_separator
+        from openhands.tools.terminal.terminal.interface import parse_ctrl_key
+        from openhands.tools.terminal.terminal.tmux_terminal import _TMUX_SPECIALS
+        if not self._initialized or not isinstance(self.pane, libtmux.Pane):
+            raise RuntimeError("Tmux terminal is not initialized")
+        pid = self.pane.pane_id
+        upper = text.strip().upper()
+        ctrl = parse_ctrl_key(text)
+        if upper in _TMUX_SPECIALS:
+            cmds = [["send-keys", "-t", pid, _TMUX_SPECIALS[upper]]]
+        elif ctrl is not None:
+            cmds = [["send-keys", "-t", pid, ctrl]]
+        else:
+            cmds = [["send-keys", "-t", pid, "-l", "--", escape_trailing_separator(text)]]
+            if enter and not text.endswith("\n"):
+                cmds.append(["send-keys", "-t", pid, "Enter"])
+        cmds.append(["capture-pane", "-J", "-p", "-S", "-", "-t", pid])
+        argv = ["-S", self._sbx.socket_path]
+        for i, c in enumerate(cmds):
+            argv += ([";"] if i else []) + c
+        rc, out, err = self._sbx.run(argv, kind="tmux")
+        if rc != 0:
+            self._prefetch = None
+            raise libtmux.exc.LibTmuxException(err.strip() or f"send-keys failed (rc {rc})")
+        self._prefetch = (out, time.monotonic())
+
+    def clear_screen(self) -> None:
+        """TmuxTerminal.clear_screen (`clear` + Enter, 0.1 s, clear-history) with the two keys in one exec."""
+        if not self._initialized or not isinstance(self.pane, libtmux.Pane):
+            raise RuntimeError("Tmux terminal is not initialized")
+        pid = self.pane.pane_id
+        self._prefetch = None
+        rc, _, err = self._sbx.run(["-S", self._sbx.socket_path, "send-keys", "-t", pid, "--", "clear", ";",
+                                    "send-keys", "-t", pid, "Enter"], kind="tmux")
+        if rc != 0:
+            raise libtmux.exc.LibTmuxException(err.strip() or f"send-keys failed (rc {rc})")
+        time.sleep(0.1)
+        rc, _, err = self._sbx.run(["-S", self._sbx.socket_path, "clear-history", "-t", pid], kind="tmux")
+        if rc != 0:
+            raise libtmux.exc.LibTmuxException(err.strip() or f"clear-history failed (rc {rc})")
 
     def read_screen(self) -> str:
         if not self._initialized or not isinstance(self.pane, libtmux.Pane):
             raise RuntimeError("Tmux terminal is not initialized")
         now = time.monotonic()
         st = getattr(self, "_rs", None) or {"t": 0.0, "h": None, "same": False}
+        pre, self._prefetch = getattr(self, "_prefetch", None), None
         wait = READ_WAIT_S if (st["h"] and st["same"] and now - st["t"] < WAIT_IF_POLLED_WITHIN) else 0.0
-        raw = self._sbx.screen(self.pane.pane_id, st["h"], wait)
+        if pre is not None and now - pre[1] < PREFETCH_S:
+            raw = pre[0]
+        else:
+            raw = self._sbx.screen(self.pane.pane_id, st["h"], wait)
         h = hashlib.md5(raw.encode("utf-8", "backslashreplace")).hexdigest()
         self._rs = {"t": time.monotonic(), "h": h, "same": h == st["h"]}
         lines = raw.split("\n")
@@ -246,6 +308,7 @@ class RemoteTmuxPanePool(TmuxPanePool):
         terminal.server = self._server
         terminal.session = self._session
         terminal.window = window
+        active_pane.__class__ = _RemotePane
         terminal.pane = active_pane
         ps1 = terminal.PS1
         active_pane.send_keys(f'set +H; export PROMPT_COMMAND=\'export PS1="{ps1}"\'; export PS2=""')
