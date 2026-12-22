@@ -1,0 +1,329 @@
+# Experience service and credit estimators (design)
+
+Status: design, companion to `EXTERNAL_LAB_AGENT.md` (§17 there points here). Branch `port/external-agent`.
+Architecture: the user's page (https://claude.ai/artifact/DKCh7g6t323rtp9jZb5cdh), figures 1-5.
+
+Naming: miles-tinker = **Trainer**; platoon = **frontend**; the spool becomes the **experience service**.
+
+Versions checked in source: platoon 0.6.0 (`~/hf-dev/train/platoon-msl-venv`, with our loss-weights patch), Harbor
+0.22.0 (`~/msl-ext-venv`, same version as the MSL venv). Every platoon / Harbor claim below cites the file it was read in.
+
+Three decided pieces:
+1. A separate, durable, always-on **experience service** (option (a)); platoon is one of its clients.
+2. **LabCredit** as a platoon credit estimator.
+3. **OPCD** (`ContextDistill`) as a platoon credit estimator.
+
+## 1. What platoon gives us (verified)
+
+| Fact | Where (platoon 0.6.0) |
+|---|---|
+| `environments[].credit` + `credit_options`. A name resolves as a built-in (`group`, `keyed`, `reverse_kl`), then `@credit_estimator` registrations, then `module:Class`. Options are parsed against `options_schema`, then `check(options, ctx)` runs. Errors are `ConfigError` (exit 78). `lock.json` records the choice with its parsed options. | `train/credit/registry.py` (`choose_credit`, `credit_lock_records`) |
+| The workflow must declare `applies_credit = True`. Otherwise loading refuses an entry's `credit`. `GroupRolloutWorkflow` declares it. A subclass loses it only by overriding `compute_baselines` or `assign_advantages`. | `registry.workflow_problems`, `workflow/protocol.py`, `workflow/group.py` |
+| `assign(group)` runs once per training group, in the trainer process, after every member has settled and **before** the error-token filter and `group_verdict`. Groups are credited concurrently; each yields at its awaits. | `workflow/group.py` `_run_group`, `credit/api.py` |
+| `assign_timeout_seconds` defaults to 600; `None` means no limit. An `assign` that raises or times out **stops the run** (`CreditEstimatorError`). Only `ScoringFailed` fails the group alone (`credit/failures`). | `credit/runtime.py` `assign_credit` |
+| `settle(group)` is synchronous. It is called when the run files the group with the groups a full checkpoint keeps. `state()`/`load_state()` are saved at the same point, so a checkpoint never holds state for a group it does not hold. | `credit/runtime.py` `settle_credit`, `credit_states` |
+| `PolicyView.score(datums)` is the policy's `sampling_client.compute_logprobs_async(model_input + last target)`. It returns one logprob per target token and is bounded by the policy's `sample_timeout_seconds`. A frozen policy is a `policies:` entry with `trainable: false` and may have its own `tinker_base_url`. | `train/policy/policy.py` `score`, `policy/spec.py` |
+| `reverse_kl` sets the advantage to `-kl_coef (logp_student_sampled - logp_teacher) + reward_coef (r - baseline)` on action tokens. Its `assign_timeout_seconds` is None. It refuses a teacher with a different tokenizer. | `credit/reverse_kl.py` |
+| Conversion runs in the rollout body (worker or in-process), not in the credit stage: `get_train_data_for_trajectory_collection(collection, interactions{completion_id: TinkerLLMInteraction(obs, action, version)}, ...)` → `TrajectoryCollectionResult(datums, task_reward, task_reward_valid, own_versions, datum_calls, ...)`. `trajectory_to_data` merges calls whose prompts extend each other: one MSL segment = one datum (verified in C1). | `train/workers/run.py` `convert`, `utils/tinker_data_processing.py` |
+| `train.batch_size` counts **groups**, not datums. | `train/config_defs.py` |
+| The stale filter is `policy version - datum version > max_staleness`, per datum under `stale_filter: datum` (with `own_versions`). | `train/step/staleness.py`, `tinker_data_processing.py` |
+| The outcome taxonomy: `scored`, `invalid`, `error`, `timeout`, `cancelled`. Only `scored` trains. `Outcome.infra(failure_kind)` is "untrainable, says nothing about the policy". | `envs/service.py` |
+
+Harbor 0.22.0 (verified): `Trial._finalize` writes `result.json`, **then** emits `TrialEvent.END` with the full
+`TrialResult` (including `verifier_result`). A trial that is cancelled emits `TrialEvent.CANCEL` (`harbor/trial/trial.py`). Hooks are registered
+by a **job plugin**: `harbor run --plugin module:Class --pk key=value` builds a `BaseJobPlugin`, whose `on_job_start(job)`
+can call `job.on_trial_ended(cb)` (`harbor/cli/jobs.py`, `cli/job_plugins.py`, `models/job/plugin.py`; the Harbor
+Hub uploader is built this way). **No wrapper and no Harbor patch are needed** for the rewards path.
+
+## 2. Component map
+
+| Piece | Today (C3 / Stage 1) | New | Status |
+|---|---|---|---|
+| Token source | forwarder spool → `SpoolScan`; or trial dirs → `TrialScan` | LabAgent streams steps to the **experience service**, and still writes ATIF into the trial dir | the trial dir stays Harbor's artifact; the service is what the trainer reads |
+| Rewards | `lab_credit` reads `grade.json` / `trajectory.json` from trial dirs at each poll | Harbor job plugin `src.experience.harbor_plugin:ExperiencePlugin` posts the outcome at `TrialEvent.END` | — |
+| Readiness, consumed set | `SpoolQueue` + `trainer_consumed.json` + `accum_fixed.json` in the trainer | the service's **ready policy** + take/consume log | the peer wait moves here |
+| Credit | `lab_credit.LabCredit.eligible()` at claim time; A frozen on the first claim | `src.credit.lab:LabCredit` platoon estimator (`credit: lab`) over the service's read API | pure functions in `lab_credit/credit.py` reused unchanged |
+| Workflow | `SpoolWorkflow` / `TrialWorkflow` (custom, returns finished datums, bypasses credit) | `src.experience.workflow:ExperienceWorkflow` (a `GroupRolloutWorkflow` subclass: returns converted trajectories; platoon's converter and credit stage run) | — |
+| Loss normalization | `norm_group` side channel + `PLATOON_EXPERIMENT_NORM` patch | unchanged; the workflow stamps `norm_group` = experience | — |
+| OPCD | MHO `harnessforge.train.credit_opcd:ContextDistill` | `src.credit.opcd:ContextDistill` (`credit: opcd`); lessons come from the service | — |
+| Old path | — | `SpoolWorkflow` + `lab_credit` are kept, and stay the **default**, for C4 arm A and labsel1 replays; retired after E3 | retire = delete after one release |
+
+## 3. Experience service
+
+### 3.1 Shape
+- One process per deployment, a FastAPI app (available in both venvs). It runs on a CPU node as its own qsub job,
+  started before any trainer or rollout job and outliving them. A restart rebuilds its state from disk, so walltime
+  ends cost minutes, not data.
+- **Single writer.** Only the service writes its store, so durability needs no cross-host locking on Lustre.
+- Clients:
+  - the LabAgent and single-agent harnesses (ingest);
+  - the Harbor plugin (outcomes);
+  - `ExperienceWorkflow` (take/consume, version);
+  - estimators (read);
+  - the OPCD lesson builder and analysis (read, write lessons).
+
+### 3.2 Data model
+
+| Entity | Key | Content |
+|---|---|---|
+| run | `run_id` | config: `version_shift`, `max_staleness`, `ready_policy` + options, `peer_runs` (other runs whose experiences count as peers), `kinds`; token hash |
+| experience | `(run_id, exp_id)`; `exp_id` = forwarder session (`<trial>` in training, `<trial>.<tag>` in lab mode) | `task`, `kind` (`experiment`/`selector`/`episode`), `t` (record size at start), `record_ids`, `agent` |
+| step | `(exp_id, seq)` | one model call, exactly as in the ATIF agent step: `call_id`, `ts`, `prompt_token_ids`, `completion_token_ids`, `logprobs`, `aligned`, `weight_version` (+ source, floor, lora), `finish_reason`, `usage_id` |
+| outcome | `exp_id` | `status` (§3.4), `reason`, `failure_kind`, `finished_at`, `facts` (the lab dict from the root trajectory's `extra.lab`, the verifier's `grade.json`), `selection` for selector trials |
+| lease / consumed | `(consumer, exp_id)` | `taken_at`, `policy_version` at take, `status` (`taken`/`trained`/`dropped_stale`/`failed`), `step` |
+| lessons | `lessons_id` (content hash) | text, scope (task or `*`), source experiences, author, `created_at` |
+| credit log | `(consumer, exp_id)` | estimator, advantage(s), case, peers, `lessons_id`: an audit record, written by estimators |
+
+The service stores **raw facts**, never derived rewards. R, peers and A are the estimator's business. Two estimators
+(or two parity runs) can then read the same store.
+
+### 3.3 API (v1, JSON; tokens as int arrays)
+
+| Call | Who | Semantics |
+|---|---|---|
+| `POST /v1/runs` (admin token) | launcher | creates a run and returns its token (written 0600 to `<store>/runs/<run>/token`, never logged) |
+| `GET /v1/runs/{run}` | all | run config + `policy_version` (the handshake, §3.6) |
+| `PUT /v1/runs/{run}/policy_version` | ExperienceWorkflow | `{version}`, from platoon's `publish_model_binding` |
+| `POST /v1/runs/{run}/experiences` | agent | opens an experience `{exp_id, task, kind, t, record_ids, agent}`; idempotent |
+| `POST /v1/runs/{run}/experiences/{exp}/steps` | agent | appends steps `[{seq, ...}]`; idempotent by `seq` and `call_id` (retries are safe); refuses a gap in `seq` |
+| `POST /v1/runs/{run}/experiences/{exp}/end` | agent | `{n_steps, ended_by}`; a count mismatch marks it `capture_gap` (untrainable, as today) |
+| `POST /v1/runs/{run}/experiences/{exp}/outcome` | Harbor plugin | `{status, reason, failure_kind, facts, selection}`; the first write wins, and a later different one is refused with 409 |
+| `POST /v1/runs/{run}/take` | ExperienceWorkflow | `{consumer, policy_version, n, kinds, wait_s}` → up to n ready experiences with their steps, oldest first by first-call `ts`. Long-polls up to `wait_s`. Marks each one `taken` |
+| `POST /v1/runs/{run}/consumed` | ExperienceWorkflow | `[{exp_id, status, step}]`: annotations (trained, dropped_stale, failed) |
+| `GET /v1/runs/{run}/experiences?task=&kind=&status=&finished_before=` | estimators, analysis | metadata + outcome facts, no tokens |
+| `GET /v1/runs/{run}/experiences/{exp}` (`?tokens=1`) | analysis, OPCD builder | one experience, tokens optional |
+| `GET /v1/runs/{run}/peers/{exp}?as_of=take` | LabCredit | the experience's facts and those of every experience of the same task in this run and in `peer_runs`, finished at `as_of` (default: the time this consumer took it) |
+| `GET /v1/runs/{run}/records/{task}` | LabCredit (selector) | each record id → its trial's grade entry (the `private_from_trials` join, done once at outcome time) |
+| `POST/GET /v1/lessons` | OPCD builder / ContextDistill | stores and reads lessons by id or by task |
+| `POST /v1/runs/{run}/credit_log` | estimators | audit records (idempotent by `(consumer, exp_id)`) |
+
+**Auth.**
+- Every call carries `Authorization: Bearer <token>`. The run token covers that run.
+- Reads across runs need the run's config to list them in `peer_runs`, or the admin token.
+- External users get their own `run_id` and token. Nothing in their run is visible to another run unless that run's owner lists it.
+- The service binds to the node's cluster address. It is HTTP inside the ABCI network; TLS is an open question (§8).
+
+### 3.4 Outcome taxonomy (platoon's `Outcome.status`)
+
+| Case today (`lab_credit.engine`) | status | Peer? | Trains? |
+|---|---|---|---|
+| graded, submitted, valid | `scored` | yes | yes |
+| no submission, unverified signature, invalid on test, a copy | `scored`, with `reason`. R = `noval_r` is a **policy** outcome, computed by the estimator | yes | yes |
+| `infra_failure.json` (sandbox lost) | `error`, `failure_kind=sandbox_lost` | no | no |
+| no `trajectory.json` / no grades (crashed, stopped) | `error`, `failure_kind=agent_crash` or `verifier_missing` | no | no |
+| grade without verifier rewards (old task tree) | `invalid`, `reason=no_verifier_reward` | no | no |
+| task without a metric direction, excluded task | `invalid`, `reason=no_metric_direction` / `excluded` | no | no |
+| Harbor `CANCEL`, agent timeout without a record | `cancelled` / `timeout` | no | no |
+| capture gap (step count mismatch) | experience flag `capture_gap`; the outcome stays as graded | yes (it is a real attempt) | no |
+
+The plugin decides the status with **one shared function**, `lab_credit.status.experiment_status(trial_dir, ...)`. It
+is factored out of `LabCredit.experiments()`'s skip rules, so the service's peer set equals today's `experiments()` set.
+
+### 3.5 Ready policy (per run, pluggable)
+- `immediate`: ready once the outcome is in and trainable (single-agent episodes, OPCD).
+- `lab_peers` (the **peer wait moves here**): an experiment is ready when its outcome is `scored`, it is not
+  `capture_gap`, and **either** it has at least `min_peers` peers (other finished, peer-eligible experiments of the task with
+  `|t' - t| ≤ window`, from this run and `peer_runs`) **or** `peer_timeout` has passed since it finished. The
+  estimator's peer rule is the same code (`lab_credit.credit.accum_advantages`), and readiness calls it with the same
+  `now`, so "ready" means "`assign` will find a decided case". `assign` never waits.
+- Selectors are ready once their selection is stored and every candidate's record has a grade (today's
+  `selector_eligible` skips become `invalid` outcomes).
+- Stale pre-filter: experiments whose **newest** call is already stale for `policy_version` would leave no row, so they
+  are not handed out (they stay readable, and count as peers).
+
+### 3.6 Version handshake
+- The run config fixes `version_shift` (the engine label to "steps trained" map, today's `SPOOL_VERSION_SHIFT`: −1 under
+  the Trainer) and `max_staleness`.
+- `ExperienceWorkflow` reads them at start and **refuses to start** when they differ from its own
+  `train.max_staleness` and `version_shift`. With `stale_filter: datum`, each datum carries
+  `eff_version(min weight_version)` as its own version, the rule `segment_version` uses today.
+- `publish_model_binding(client, version)` → `PUT policy_version`. `take` sends its version too, so readiness and
+  platoon's stale filter judge the same number.
+
+### 3.7 Storage and durability
+
+```
+<store>/                                  /groups/gai51740/aci18914wh/msl/experience/<deployment>/
+  events.jsonl                            the append-only log of every state change (run, open, end, outcome, take, consumed,
+                                          lessons, credit_log), fsync'd per write batch; replayed at start
+  runs/<run>/token, config.json
+  steps/<run>/<exp>.jsonl                 one line per step (the token payload), append + fsync; readers seek by offset
+  lessons/<id>.md
+  snapshot.json                           periodic compaction of the event log (offset + materialised indices)
+```
+
+- A write is acknowledged only after it is fsync'd, so a client's retry after a crash is idempotent (by `seq`,
+  `call_id` or `exp_id`).
+- On restart, the service loads `snapshot.json` and replays the log tail. A torn last line is dropped, and the client
+  re-sends it.
+- Size is about today's spool bytes (§14.8 of the agent doc), with the same retention policy.
+
+### 3.8 Platoon side: `ExperienceWorkflow`
+- It subclasses `GroupRolloutWorkflow` and overrides only `arun_episode_single`, which `members.py` names "the override point of
+  a workflow that runs its rollouts its own way". So `applies_credit`, `takes_stale_filter` and the verdicts stay as
+  they are. `group_size: 1`: **one group = one experience**, one member.
+- `arun_episode(data)`:
+  1. take one experience (long poll);
+  2. set the row's `task_id` to the `exp_id` (`label` = its task, through `label_by`);
+  3. run the parent `arun_episode`.
+- `arun_episode_single` builds the member from the taken steps:
+  1. the trajectory `{"steps": [{"misc": {"action_misc": {"completion_id": call_id}}}...]}`;
+  2. `interactions[call_id] = TinkerLLMInteraction(obs, action, version=eff_version(v))`;
+  3. `get_train_data_for_trajectory_collection(...)`, the converter a worker runs. It applies TITO prefix-merging, so rows = segments;
+  4. drop the rows that today's `seg_ok` drops (unaligned, over `max_tokens`), keeping `own_versions` / `datum_calls` in step;
+  5. stamp `norm_group`.
+
+  The reward is the outcome's raw verifier reward, or 0 when none; it does not matter under `lab`, which sets every row.
+- After the step, there is no hook that says "trained". The workflow marks `taken` at take, as today's claim does, and
+  reports `dropped_stale` from the step's stale counts when known. A crash loses the taken but untrained groups, as
+  today. Leases with expiry are a later option (§8).
+
+## 4. LabCredit as a platoon estimator
+
+`credit: lab` (registered by `@credit_estimator("lab", ...)` in `src/credit/lab.py`, which the entry's `package` imports),
+or `credit: src.credit.lab:LabCredit`.
+
+### 4.1 Options (`credit_options`) ↔ today's env
+
+| Option | Today | Default |
+|---|---|---|
+| `service_url`, `run_id`, `token_file` | — | required |
+| `alpha` | `SPOOL_LAB_ALPHA` | 0 |
+| `frontier_ref`, `frontier_k` | `SPOOL_LAB_FRONTIER_REF/K` | best, 5 |
+| `normalize` | `SPOOL_LAB_NORMALIZE` | `alpha > 0` |
+| `window` | `SPOOL_LAB_WINDOW` (default `max_staleness`) | `max_staleness` |
+| `min_peers`, `peer_timeout`, `fallback_n` | `SPOOL_LAB_MIN_PEERS/PEER_TIMEOUT/FALLBACK_N` | 2, 10800, 8 |
+| `reward_split` | `SPOOL_LAB_REWARD_SPLIT` | test |
+| `validate` | `LAB_VALIDATE` | true |
+| `noval_r` | `SPOOL_LAB_NOVAL_R` | −0.1 |
+| `auto_submit_factor` | `SPOOL_LAB_AUTO_SUBMIT_R_FACTOR` | 1.0 |
+| `frontier_bonus` | `SPOOL_LAB_FRONTIER_BONUS` | 0 |
+| `selector`, `sel_weight`, `sel_nonom` | `SPOOL_LAB_SELECTOR`, `SPOOL_SEL_WEIGHT`, `SPOOL_SEL_NONOM_A` | off, 1, −0.1 |
+| `copy_guard` | implicit (`validate` on: sha or val+test equal; off: sha or test equal) | `auto` (today's); `sha` / `off` |
+| `score_keys_dir`, `directions_file` | `SCORE_KEYS_DIR`, `METRIC_DIRECTIONS` | required with `validate` |
+| `request_timeout_s` | — | 30 (`assign_timeout_seconds` = 4 × it) |
+
+`check(options, ctx)`:
+- validates ranges (today's `LabConfig.check`);
+- requires `group_size == 1`, `stale_filter: datum`, and `window` / `max_staleness` consistent with the run config;
+- requires `reward_split: val` to have `validate`.
+
+### 4.2 Semantics
+- **Group = one experience.** Rows = its segments. Each row gets `set_advantage(A(e))`. A selector trial is its own
+  group, with `A_sel` from `sel_advantage` over its candidates' record rewards (`GET records/{task}`).
+- `assign`:
+  1. `GET peers/{exp}?as_of=take` returns the facts of the experience and its peers (stale, unclaimed and `peer_runs` experiences included: they are rows of the service, not of the estimator).
+  2. Compute R with `accum_raw` → `experiment_reward`, the same functions on the same facts.
+  3. Compute the frontier term and `accum_advantages` with `now = as_of`.
+  4. Combine them. If the experience is already in the frozen state, reuse that A (a resume).
+  5. Write a credit log record.
+- **State** (`settle`/`state`/`load_state`): `{exp_id: [A, case]}` of the filed groups only. Nothing else: peers are never
+  cached across groups.
+- Stats are kept under `credit/lab/*`: the case counts and the R / F / A means. The batch monitor (`batch/accum_*`, `batch/sel_*`)
+  becomes per-group stats that the step aggregates.
+- **Per-experiment normalization** is unchanged: `norm_group` = the experience, and the patch computes `1/(G·N_e)` over the
+  trained batch.
+
+### 4.3 Semantic differences from today
+
+| Today | New | Effect |
+|---|---|---|
+| Group = one segment. Segments of one experiment can land in different steps. A is frozen on the first claim. | Group = one experiment. All its segments are in one step. | A is the same (frozen at the first claim = computed at take). Segments that today went to a later step and were stale there now train, or the reverse. |
+| `batch_size` 128 = 128 segments | `batch_size` counts experiments (≈ 2.6 segments each) | Set `batch_size ≈ 49` to keep about 128 rows, or keep 128 experiments (≈ 330 rows). **Open decision.** |
+| The peer set is computed at the poll that claims | The peer set is as of take time | The same when take = today's first claim. It differs when a ready experiment is taken at another time than today's first claim (today a full batch made it wait while peers arrived). |
+| `trainer_consumed.json`, `accum_fixed.json` on the run dir | the service's take log, the estimator's checkpointed state | A restart without a checkpoint loses the frozen As of taken but untrained groups. They are lost groups anyway (marked `taken`). |
+
+### 4.4 Parity plan (E1)
+- Replay accum1 on CPU: `scripts/port/parity_spool.py` at the same 96 polls as C1 (`~/wbq/lab/platoon/parity/`).
+  1. Ingest accum1 into a scratch service: steps from the spool, outcomes from the trial dirs through the plugin's
+     status function.
+  2. At each poll, take the experiences whose first segment C1's new path claimed at that poll. Credit them with the
+     estimator, `as_of` = the poll time.
+  3. Compare A per experiment with `accum_fixed.json` from `new_accum1.json`.
+- Expected: **equal for every experiment** (C1 itself is equal to the old trainer except on saturated tasks).
+- Second pass, `as_of` = **first readiness** (the time the new ready policy first says ready): count the experiments
+  whose A changes, broken down by case (peers ↔ fallback, peer count) and by how long the batch backlog held them.
+  This is the size of the claim-time vs settle-time difference. It is reported, not gated.
+- Gate: pass 1 has 0 differences; pass 2 is reported. labsel (alpha 0.5, topk 5, normalize, selector) is replayed the same way
+  on `labsel-smoke1`, so the selector branch is covered.
+
+## 5. OPCD as a platoon estimator (`ContextDistill`)
+
+- Credit `opcd` (`src/credit/opcd.py`), ported from MHO `harnessforge/train/credit_opcd.py`. It uses `insert_point`,
+  `splice`, `unsplice` and `distill_advantages`. The advantage is `reverse_kl`'s, with the teacher seeing `c` spliced at the end of
+  the first system message (before the first `<|im_end|>`).
+- **Student:** single-agent external OpenHands (`src.agents.openhands_agent:OpenHandsAgent`), on `tbs-harder-1`:
+  500 native Harbor tasks, `/groups/gai51740/aci18914wh/msl/data/science-rl/tasks/tbs-harder-1`. Experiences are
+  `kind=episode` with the `immediate` ready policy. Group = one trial (`reward_coef 0`), or `group_size` trials of one
+  task when `reward_coef > 0` (then the workflow takes per task).
+- **Teacher:** frozen base. Two transports:
+
+| | `teacher: policy:<id>` (PolicyView) | `teacher: sglang` (direct) |
+|---|---|---|
+| Path | `policies.<id>` `trainable: false`, `tinker_base_url` = a Tinker-compatible service; `compute_logprobs_async` | POST `/generate` `{input_ids, max_new_tokens 0, return_logprob, logprob_start_len}` to frozen base engines (a router) |
+| Exact tokens | yes (ids in, one logprob per position) | yes (ids in) |
+| Numerics vs the sampler | depends on what serves `compute_logprobs` (the Trainer's FFT service serves only the latest weights, so it cannot be the frozen teacher; a second Tinker service for a frozen model does not exist here) | the **same engine kind as the student's sampler** (SGLang), so at `c = ∅` the teacher reproduces the sampler's logprobs on base weights: a built-in zero test |
+| Context | the service's limit | the engine's `context_length`, which must be ≥ the student's longest call + \|c\| |
+| Verdict | later, if a frozen Tinker service exists | **recommended**: frozen base engines, not lent, outside the lend lifecycle (`on_restart: base`) |
+
+- **Lessons `c`:**
+  - read from the service (`GET /v1/lessons?task=`), versioned by content-hash id;
+  - one per task, or a shared `*` playbook;
+  - built offline by the lesson builder from service experiences, with the in-context gate (O1) deciding which ids are live;
+  - each group's credit log records its `lessons_id`, so every trained row is traceable to the exact text.
+
+  A task without lessons trains nothing: its rows are set to 0 and counted under `credit/opcd/no_context`, as MHO does.
+- **Options:**
+  - `teacher`, `teacher_url`, `kl_coef` 1, `reward_coef` 0, `adv_clip` (null), `separator`;
+  - `concurrency` 16, `timeout_s` 600;
+  - `lessons_scope` (`task`|`shared`), `min_lessons_version`;
+  - guard thresholds.
+- **Guards:**
+  - The inkling report's collapse came from a **top-k** reverse-KL loss (mass moved off the scored set). The
+    sampled-token estimator here is unbiased for the full-vocabulary reverse KL, so that loophole does not apply. Its
+    variance does, so we keep the report's other guards:
+    - a minimum number of action tokens per step (`min_batch_tokens`: the workflow holds the step until reached);
+    - grad clipping (`train.optimizer.grad_clip_norm` → `AdamParams.grad_clip_norm`, which platoon passes);
+    - `adv_clip`.
+  - A guard on a quantity **not** trained:
+    - the student's mean sampled-token logprob per version, which drops when generations degrade;
+    - the share of calls hitting the length cap;
+    - optionally, forward KL and top-k mass. These need the teacher's top-k from SGLang and the sampler's top-k from
+      the forwarder (`top_logprobs`): an O2 option.
+
+    A trip stops publishing (rollback is the Trainer's checkpoint).
+
+## 6. Staged plan
+
+| Stage | What | Gate |
+|---|---|---|
+| **E0** (CPU) | Service (store, API, auth, ready policies, handshake), Harbor plugin, the `experiment_status` refactor, `ExperienceWorkflow`, an ingest tool for existing runs (spool or trial dirs). Unit tests: concurrent ingest (N writers, idempotent retries), restart durability (kill -9 mid-write, then replay), taxonomy, readiness. | Replay of **accum1** (spool) and **c3plat1** (trial dirs): every datum `ExperienceWorkflow` builds is **byte-equal** to `TrialWorkflow`'s (`segment_datum`) under the same advantages (a fixed-A estimator) |
+| **E1** (CPU) | `LabCredit` estimator; parity replay §4.4 | pass 1: 0 differences; pass 2: counted and explained; labsel replay covers the selector |
+| **E2** (GPU, ≤ 4 rt_HF) | labsel smoke, 3 steps: external LabAgent → service → ExperienceWorkflow + `lab` → Trainer on a lent node | versions/staleness as C3; KL; per-experiment norm weights; selector groups **trained** within the 3 steps; exports; unlend |
+| **E3** | C4 A/B, 20 steps: arm A = today's path (spool + `SpoolWorkflow`), arm B = service + `lab` | prepared, not launched without the user: segments/experiment, tokens/row, mismatch metrics, `own_reward`, evals at fixed steps within noise |
+| **O1** | OPCD in-context gate: base ± lessons on tbs-harder-1 held-out, ≤ 2 GPUs | ≥ +3 points pass@1 with a non-overlapping CI, else stop or change lessons |
+| **O2** | OPCD pilot (ContextDistill, frozen SGLang teacher, guards) | recovers ≥ 70% of the in-context gain without `c`; guards never trip |
+
+## 7. Risks
+1. **Service as a single point of failure.** Rollouts block on ingest if it is down. Mitigations: the agent buffers steps and
+   retries, and the trial dir still has the ATIF (re-ingest tool); readiness is rebuilt on restart.
+2. **Batch semantics shift** (groups of experiments, not segments). This changes G in the norm and the step size; E3 must fix
+   `batch_size` first.
+3. **Peers across runs** (`peer_runs`) change baselines silently if misconfigured. They are listed in the run config, logged in
+   every credit record, and refused by `check` unless explicit.
+4. **Throughput**: ~2-6 MB of token JSON per call. Ingest is append-only, and reads stream from offsets. Measure in E2 at 16+
+   concurrent experiments.
+5. **The status function diverging** between plugin and estimator. There is one function, and the parity replay goes through it.
+6. **OPCD**:
+   - the teacher's context must fit the student's longest call + |c|;
+   - the splice is exact only if the system message is first (the OpenHands harness: yes);
+   - the error-token filter runs after credit and may zero distill tokens (logged).
+
+## 8. Open decisions (for the user)
+1. `batch_size` under group = experiment: about 49 (≈ 128 rows, closest to MSL) or 128 experiments?
+2. Mark consumed at take (today's claim semantics, the E0 default) or add leases that expire and re-offer unconsumed groups after a crash?
+3. Service deployment: its own long-walltime rt_HC job (recommended) or inside the rollout-client job?
+4. Auth for external users: bearer tokens over plain HTTP inside ABCI enough, or TLS?
+5. Cross-run peers (`peer_runs`): allowed for training runs, or eval/analysis only?
+6. OPCD teacher: SGLang direct (recommended) or wait for a frozen Tinker-compatible service?
+7. Retire `SpoolWorkflow` after E3, or keep it for replays of old runs?

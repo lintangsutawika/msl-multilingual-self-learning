@@ -24,20 +24,28 @@ from pathlib import Path
 from . import credit as C
 from .config import LabConfig
 from .rewards import BackfillRewards, VerifierRewards, has_rewards
-from .spool import SpoolScan, read_calls, segments, aligned, seq_len, min_version
+from .spool import SpoolScan, segments, aligned, seq_len, min_version
 from src.rollout.accum_verifier.grade_experiments import to_score
 
 _EXCLUDE_DEFAULT = ("probe-", "test-")
 
 
 class LabCredit:
-    def __init__(self, cfg: LabConfig, log=None, stats: dict | None = None, episode_of: dict | None = None):
+    def __init__(self, cfg: LabConfig, log=None, stats: dict | None = None, episode_of: dict | None = None,
+                 source: str | None = None):
         self.cfg = cfg
         self.log = log or (lambda msg: print(f"[spool_rollout] {msg}", flush=True))
         self.directions = self._load_directions()
         self.rewards = (BackfillRewards(cfg.tasks_dir, self.directions, cfg.noval_r) if cfg.backfill
                         else VerifierRewards())
-        self.scan = SpoolScan(cfg.spool_dir, cfg.seg_index, self.seg_ok, log=self.log)
+        # SPOOL_SOURCE / source: "spool" (the forwarder's spool) or "trials" (the external lab agent's trajectories in
+        # the trial dirs, src/lab_credit/trials.py: same facts and segments; records' rewards joined from grade.json)
+        self.source = source or cfg.source
+        if self.source == "trials":
+            from .trials import TrialScan
+            self.scan = TrialScan(cfg.trials_dir, cfg.seg_index, self.seg_ok, log=self.log)
+        else:
+            self.scan = SpoolScan(cfg.spool_dir, cfg.seg_index, self.seg_ok, log=self.log)
         # Per-episode stats for the batch metrics (episode = experiment / selector: its first call id), shared with
         # the adapter's own (legacy) modes when it passes its dicts.
         self.stats: dict[str, dict] = {} if stats is None else stats
@@ -85,6 +93,18 @@ class LabCredit:
             except Exception:
                 return None  # being written
         return None
+
+    def private(self, comp: str, required: bool = False) -> dict | None:
+        """Archived records' test scores and verifier rewards: records/<task>/private.json (the dispatcher's merge), or
+        with source "trials" the join record.trial -> that trial's verifier/grade.json (no private.json; §6 of
+        docs/agents/EXTERNAL_LAB_AGENT.md). required: None instead of {} when there is none."""
+        if self.source == "trials":
+            from .trials import private_from_trials
+            return private_from_trials(self.cfg.trials_dir, self.cfg.records_dir / comp)
+        try:
+            return json.loads((self.cfg.records_dir / comp / "private.json").read_text())
+        except Exception:
+            return None if required else {}
 
     def infra_failed(self, trial: str) -> bool:
         """The trial's sandbox was lost (src/sandbox/hpc_sandbox_env.py writes infra_failure.json): never trained."""
@@ -161,6 +181,8 @@ class LabCredit:
                             traj = json.loads(tf.read_text())
                         except Exception:
                             pass
+                    if isinstance(traj, dict) and "schema_version" in traj:  # the external agent's root ATIF
+                        traj = (traj.get("extra") or {}).get("lab")
                     grade = self.grade(trial)
                     if traj is None or grade is None or "experiments" not in grade:
                         reason = "no trajectory or no test grades (stopped or crashed)"
@@ -168,10 +190,7 @@ class LabCredit:
                         reason = ("grade.json has no verifier rewards (old task tree; replays: "
                                   "SPOOL_REWARD_BACKFILL=verifier)")
                 if reason is None:
-                    try:
-                        private = json.loads((cfg.records_dir / comp / "private.json").read_text())
-                    except Exception:
-                        private = {}
+                    private = self.private(comp)
                     raw = self.accum_raw(comp, traj, grade, private)
                     if raw["missing"]:
                         reason = f"missing verifier reward: {raw['missing']}"
@@ -289,9 +308,8 @@ class LabCredit:
                     reason = "fewer than 2 candidates"
                 private = {}
                 if reason is None:
-                    try:
-                        private = json.loads((cfg.records_dir / comp / "private.json").read_text())
-                    except Exception:
+                    private = self.private(comp, required=True)
+                    if private is None:
                         reason = "no private.json"
                 if reason is None:
                     missing = [c["id"] for c in sel["candidates"] if c.get("id") not in private]
@@ -325,13 +343,9 @@ class LabCredit:
             a = self.fixed.get(trial, (a_live, case, []))[0]
             nom = raw["nominee"] if raw["nominee"] in ids else None
             gain = (r_test[nom] - r_test[ids[0]]) if nom else None
-            sf = cfg.spool_dir / f"{trial}.jsonl"
-            if not sf.is_file():
+            calls = self.scan.calls(trial)
+            if calls is None:
                 continue
-            recs = read_calls(sf)
-            if not recs or any(r.get("capture_gap") for r in recs):
-                continue
-            calls = sorted(recs, key=lambda r: r.get("ts", 0))
             self.stats[calls[0]["id"]] = {"reward": a, "calls": len(calls), "partial": False, "case": f"sel-{case}",
                                           "sel": True, "sel_A": a, "sel_nominated": nom is not None,
                                           "sel_agree": nom is not None and nom == ids[0], "sel_gain": gain}

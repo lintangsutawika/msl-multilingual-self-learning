@@ -144,6 +144,17 @@ LAB_SCHED = LAB and os.environ.get("DISPATCH_LAB_SCHED", "1") == "1"
 # LAB_SEL_TOP_M submitted experiments; merge_selection stores the result host-side in runs/<run>/selections/<trial>.json
 # (not an experiment record). Skipped when the record holds fewer than 2 submitted, scored experiments.
 LAB_SEL = LAB_RECORD and LAB_SCHED and os.environ.get("LAB_SELECTOR") == "1"
+# DISPATCH_AGENT_KIND=external (opt-in; docs/agents/EXTERNAL_LAB_AGENT.md): lab trials run the EXTERNAL lab agent
+# (src.agents.lab_openhands_agent:LabAgent: the loop on this node, the sandbox driven through Harbor's environment)
+# with the harbor of MSL_EXT_VENV (default ~/msl-ext-venv: harbor 0.22.0 + openhands-sdk/tools 1.62.0 + litellm 1.104+).
+# The LAB_* configuration goes as --ak (lower case, no prefix), the model key as MSL_LLM_API_KEY in harbor's
+# environment, the forwarder's host URL (endpoint.env RELAY_URL) as --ak base_url. With the record (training) the
+# agent keeps it itself (--ak record_store=runs/<run>/records: no snapshot, no mount, no merge here); lab_index /
+# sel_index get the record index t from the trial's trajectory when it ends. DISPATCH_EXT_TOKENS=on|off overrides
+# the agent's default (on for experiment / selector, off for the continuous lab).
+EXTERNAL = LAB and os.environ.get("DISPATCH_AGENT_KIND", "installed") == "external"
+EXT_VENV = Path(os.environ.get("MSL_EXT_VENV") or Path.home() / "msl-ext-venv")
+EXT_AGENT = "src.agents.lab_openhands_agent:LabAgent"
 SEL_MARK = "sel"
 
 
@@ -346,7 +357,7 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path, selector: bool = Fals
             up, upl = host_grader(task, trial, tdir, meta, a.run_dir, a.sock_dir)
             env["HPCSB_UPSTREAMS"] = ";".join(x for x in (env.get("HPCSB_UPSTREAMS"), up) if x)
             env["HPCSB_UPLOAD_REWRITTEN"] = ";".join(x for x in (env.get("HPCSB_UPLOAD_REWRITTEN"), upl) if x)
-    if LAB_RECORD:
+    if LAB_RECORD and not EXTERNAL:
         from src.rollout.lab_record import snapshot
         snap = a.run_dir / "record_snapshots" / trial
         n = snapshot(a.run_dir / "records" / task, snap)
@@ -357,6 +368,8 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path, selector: bool = Fals
                                                        "snapshot": sorted(p.name for p in snap.iterdir())}))
         log(f"{trial}: record snapshot t={n}" + (" (selector)" if selector else ""))
     mounts = ["--mounts", json.dumps(mlist)] if mlist else []
+    if EXTERNAL:
+        return launch_external(task, trial, ep, a, logs, selector, tdir, penv, env, mounts, base)
     cmd = [
         HARBOR, "run",
         "-p", str(tdir),
@@ -393,6 +406,71 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path, selector: bool = Fals
     log(f"start {trial} (task {task}{', pool ' + pool if pools and pools.gpu_tasks else ''}) -> {base}")
     return subprocess.Popen(["timeout", str(a.trial_timeout), *cmd], cwd=REPO, env=env,
                             stdout=out, stderr=subprocess.STDOUT)
+
+
+def external_cmd(task: str, trial: str, ep: dict, a, selector: bool, tdir: Path, penv: dict, mounts: list) -> list[str]:
+    """The `harbor run` of one external-agent lab trial (DISPATCH_AGENT_KIND=external). Pure (tests)."""
+    cont = penv.get("LAB_CONTINUOUS") == "1"
+    mode = "selector" if selector else ("lab" if cont else "experiment")
+    ak = [x for k in LAB_AE if penv.get(k) and k not in ("LAB_CONTINUOUS",)
+          for x in ("--ak", f"{k[4:].lower()}={penv[k]}")]
+    tok = os.environ.get("DISPATCH_EXT_TOKENS")
+    return [
+        str(EXT_VENV / "bin" / "harbor"), "run", "-p", str(tdir), "-a", EXT_AGENT, "-m", f"litellm_proxy/{a.model}",
+        *ak,
+        "--ak", f"mode={mode}", "--ak", f"session={trial}", "--ak", f"task={task}",
+        "--ak", f"base_url={ep['RELAY_URL'].rstrip('/')}",
+        "--ak", f"lower_is_better={int(lab_lower(task))}",
+        *(["--ak", f"tokens={tok}"] if tok else []),
+        *(["--ak", f"record_store={a.run_dir / 'records'}"] if LAB_RECORD else []),
+        *(["--ak", f"condenser_max_events={a.condenser_max_events}"] if a.condenser_max_events else []),
+        *(["--ak", f"terminal_max_timeout={a.terminal_max_timeout}"] if a.terminal_max_timeout else []),
+        *(["--ak", f"llm_timeout={a.llm_timeout}"] if a.llm_timeout else []),
+        "--override-memory-mb", str(int(penv.get("LAB_MEMORY_MB", "16384"))),
+        *(["--override-cpus", penv["LAB_CPUS"]] if penv.get("LAB_CPUS") else []),
+        "-e", HPCSB_ENV if HPCSB else "sail.harbor:SailboxEnvironment",
+        "-n", "1",
+        *(["--agent-timeout-multiplier", str(a.agent_timeout_multiplier)] if a.agent_timeout_multiplier else []),
+        *(["--environment-build-timeout-multiplier", os.environ["DISPATCH_ENV_BUILD_MULT"]]
+          if os.environ.get("DISPATCH_ENV_BUILD_MULT") else []),
+        *mounts,
+        "--job-name", trial,
+        "-o", str(a.jobs_dir), "-y",
+    ]
+
+
+def launch_external(task, trial, ep, a, logs, selector, tdir, penv, env, mounts, base) -> subprocess.Popen:
+    cmd = external_cmd(task, trial, ep, a, selector, tdir, penv, mounts)
+    env = dict(env)
+    env["MSL_LLM_API_KEY"] = ep["RELAY_SECRET"]  # never on the command line
+    env["VIRTUAL_ENV"] = str(EXT_VENV)
+    env["PATH"] = f"{EXT_VENV / 'bin'}:{env.get('PATH', '')}"
+    out = open(logs / f"{trial}.log", "w")
+    log(f"start {trial} (task {task}, external agent, {'selector' if selector else 'lab'}) -> "
+        f"{ep['RELAY_URL'].rstrip('/')}/sessions/{trial}...")
+    return subprocess.Popen(["timeout", str(a.trial_timeout), *cmd], cwd=REPO, env=env,
+                            stdout=out, stderr=subprocess.STDOUT)
+
+
+def index_external(trial: str, a, selector: bool = False) -> None:
+    """External agent + record: lab_index / sel_index of a finished trial, from its root trajectory (extra.lab: t and
+    the snapshot it saw), for the trainer (src/lab_credit). The selection, if any, as merge_selection stores it."""
+    task = trial.split("__")[0]
+    lab = None
+    for f in sorted(a.jobs_dir.glob(f"{trial}/*/agent/trajectory.json")):
+        try:
+            lab = (json.loads(f.read_text()).get("extra") or {}).get("lab")
+        except Exception as e:
+            log(f"{trial}: unreadable {f}: {e}")
+    if not lab:
+        log(f"{trial}: no trajectory came back (external agent); no index")
+        return
+    idx = a.run_dir / ("sel_index" if selector else "lab_index")
+    idx.mkdir(exist_ok=True)
+    (idx / f"{trial}.json").write_text(json.dumps({"task": task, "t": lab.get("t"), "external": True,
+                                                   "snapshot": lab.get("snapshot") or []}))
+    if selector:
+        merge_selection(trial, a)
 
 
 def merge_record(trial: str, a):
@@ -454,7 +532,8 @@ def merge_selection(trial: str, a) -> dict | None:
     except Exception:
         idx = {}
     sel = None
-    for f in sorted(a.jobs_dir.glob(f"{trial}/*/agent/selection.json")):
+    for f in sorted([*a.jobs_dir.glob(f"{trial}/*/agent/selection.json"),
+                     *a.jobs_dir.glob(f"{trial}/*/agent/lab/selection.json")]):  # installed / external agent
         try:
             sel = json.loads(f.read_text())
         except Exception as e:
@@ -749,7 +828,10 @@ def main() -> int:
             left = [t for t, p in running.items() if p.poll() is None]
             for t in left:
                 running[t].kill()
-            if LAB_RECORD:  # stopped experiments: merge what came back (or a stub), drop their snapshots
+            if LAB_RECORD and EXTERNAL:
+                for t in list(running):
+                    index_external(t, a, is_selector(t))
+            elif LAB_RECORD:  # stopped experiments: merge what came back (or a stub), drop their snapshots
                 for t in running:
                     merge_selection(t, a) if is_selector(t) else merge_record(t, a)
             for t in list(HELPERS):
@@ -855,7 +937,9 @@ def main() -> int:
                                                                             if infra else ""))
                 del running[trial]
                 pool_of.pop(trial, None)
-                if LAB_RECORD and is_selector(trial):
+                if LAB_RECORD and EXTERNAL:
+                    index_external(trial, a, is_selector(trial))
+                elif LAB_RECORD and is_selector(trial):
                     merge_selection(trial, a)
                 elif LAB_RECORD:
                     merge_record(trial, a)
