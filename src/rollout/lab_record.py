@@ -3,7 +3,8 @@
     runs/<rollout run>/records/<task>/
         <id>/record.json + code/ + keep/ + <submission>   one folder per experiment (never modified once written)
         seq                                               last assigned seq
-        private.json                                      {id: {t, test_score, test_valid, trial, ...}}: never shown to agents
+        private.json                                      {id: {t, test_score, test_valid, trial, reward: {val, test},
+                                                          ...}}: never shown to agents
         .lock                                             flock for snapshot / merge
 
 Asynchronous lab: one experiment per trial. snapshot(): before a trial starts, hard-link copy (cp -al: no data copied) of the record folders into
@@ -12,8 +13,8 @@ Record files are never rewritten in place (merge writes new folders and renames)
 while other rounds of the task merge.
 The snapshot's record count is the experiment's index t(e) (the dispatcher keeps it in runs/<run>/lab_index/<trial>.json).
 merge(): as soon as the trial ends, its record (synced back in <trial dir>/*/agent/records/<id>/) is copied in, numbered
-(seq assigned at merge) and its t and test-split score from the verifier (grade.json "experiments") stored in
-private.json. A trial that made model calls but left no record (crashed, or stopped by SIGTERM before its logs came
+(seq assigned at merge) and its t, test-split score and the verifier's reward per split (grade.json "experiments")
+stored in private.json. A trial that made model calls but left no record (crashed, or stopped by SIGTERM before its logs came
 back) gets a stub `no-submission` record. Concurrent merges of one task are serialised by the lock.
 """
 from __future__ import annotations
@@ -122,6 +123,9 @@ def merge(archive: Path, trial_dir: Path, trial: str, log=print, t: int | None =
             private[rid] = {"trial": rec["trial"], "t": t, "seq": seq, "status": rec.get("status"),
                             "test_score": (g or {}).get("score"), "test_valid": bool((g or {}).get("valid")),
                             "val_score": rec.get("score"), "sha256": rec.get("sha256")}
+            if g is not None and "reward" in g:  # the task's verifier's rewards per split (grade_experiments.py)
+                private[rid].update(reward=g["reward"], verifier_val_score=g.get("val_score"),
+                                    verifier_val_valid=bool(g.get("val_valid")))
             merged += 1
         (archive / "seq").write_text(str(seq))
         _write_json(archive / "private.json", private)

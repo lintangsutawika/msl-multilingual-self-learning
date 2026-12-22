@@ -14,8 +14,9 @@ of the source tree is modified:
                           does (~141/share GB GPU memory, n_jobs=cpus); lab_runner.lab_prompt still rewrites its
                           "N CPUs" / "N GB RAM" / "N hours in total" from LAB_CPUS / LAB_MEMORY_MB / the time limit.
   task.toml               [environment] cpus / memory_mb = --cpus / --memory-gb (the dispatcher overrides them anyway).
-Score keys, data, verifier and metadata are the same inodes as the accum tree, so the trainer's SPOOL_TASKS_DIR /
-SCORE_KEYS_DIR can stay the CPU tree.
+Score keys, data, verifier (tests/: rewards per split) and metadata are the same inodes as the accum tree, so the
+trainer's SPOOL_TASKS_DIR / SCORE_KEYS_DIR can stay the CPU tree. Defaults: the reward variant trees
+(make_accum_tasks.py's default --dst -> ...-accum-reward-gpu).
 """
 import argparse, json, re, subprocess, sys
 from pathlib import Path
@@ -58,8 +59,8 @@ def render_dockerfile(text: str) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--src", default=f"{G}/data/mle-dojo-harbor-tasks-v2-nokaggle-accum/tasks")
-    ap.add_argument("--dst", default=f"{G}/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-gpu/tasks")
+    ap.add_argument("--src", default=f"{G}/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward/tasks")
+    ap.add_argument("--dst", default=f"{G}/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward-gpu/tasks")
     ap.add_argument("--gpu-tasks", default=f"{G}/base/gpu_tasks_dojo.json")
     ap.add_argument("--share", type=int, default=4, help="experiments per GPU (LAB_GPU_SHARE)")
     ap.add_argument("--cpus", type=int, default=5, help="CPUs per GPU sandbox (LAB_GPU_CPUS)")

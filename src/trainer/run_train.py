@@ -214,6 +214,9 @@ def execute(args: ScriptArgs):
             wandb_args += "--wandb-key %s " % key
     # SEED (env): Megatron/MILES --seed; unset keeps MILES' default (1234)
     seed_args = ("--seed %s " % os.environ["SEED"]) if os.environ.get("SEED") else ""
+    # DUMP_DETAILS=<dir>: MILES --dump-details (rollout batch, train data, per-call policy-loss tensors), for the
+    # one-batch parity check against the platoon/miles-tinker backend (docs/port/platoon-c3.md)
+    seed_args += ("--dump-details %s " % os.environ["DUMP_DETAILS"]) if os.environ.get("DUMP_DETAILS") else ""
     # BF16_GRADS=1: bf16 gradient buffers (--grad-reduce-in-bf16 --main-grads-dtype bf16) instead of fp32
     # accumulation; halves the DDP grad buffer. Needed for 27B on one 8xH200 node: the fp32 buffer
     # (39.4 GiB/GPU) plus the colocated critic (62.9 GiB) ran out of memory at init (2026-11-17).

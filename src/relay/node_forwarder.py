@@ -45,6 +45,23 @@ Inference pool (docs/port/inference-pool.md). Default: one local SGLang at VLLM_
                     returns it in the response's metadata); default 1 with POOL_SPEC / UPSTREAM_URL,
                     else 0 (the version file only, unchanged single-node behaviour). A call whose
                     response has no integer version falls back to the version file.
+    FWD_INCLUDE_LENT_TO  (optional, POOL_SPEC + POOL_ROUTING=engine) a run id: also route to the engines of pool
+                    nodes lent to that run (pool.json "lent": {node: {"to": <run id>, "forward": true}}, set by
+                    `scripts/port/pool.sh lend`; docs/port/platoon-lend.md), i.e. the engines a miles-tinker
+                    backend trains and pushes weights to (TRAINER_BACKEND=platoon). Nodes lent to other runs, or
+                    to this run but not yet checked and drained ("forward" unset), are never used. The router
+                    does not list lent engines, so this needs engine routing; with no such engine ready the call
+                    fails (502) and /health reports the upstream down, instead of falling back to the router.
+    FWD_INCLUDE_UNLENT  (optional) 1/0: also route to the pool's unlent engines. Default 1, but 0 when
+                    FWD_INCLUDE_LENT_TO is set: with the weight watcher off, unlent engines serve the pool's
+                    policy (the base) forever, and every call they serve would be a stale sample.
+    Weight versions on lent engines: the backend's disk-delta sync calls /update_weights_from_disk with
+    weight_version=str(k), k = 1, 2, ... (the miles updater's sync counter; the first sync only records the baseline
+    and leaves "0"), so SGLang reports k in each response's metadata and the record carries it
+    (weight_version_source "engine"). A lent engine that restarted serves the base as "0" until the backend replays
+    its deltas. The version-file fallback (floor) stays at the pool's version (0): conservative.
+    Admin routes (SGLang's ADMIN_OPTIONAL endpoints: weight updates, pause, flush, ...) are never forwarded (403),
+    whatever the key setup: with a single-key pool ("msl": {"single_key": true}) the injected key would unlock them.
 
 Run (deps resolved by uv):
     uv run --with websockets --with httpx python harbor/relay/bridge.py
@@ -131,6 +148,35 @@ def _pool_adapter() -> dict | None:
 _REFRESH_SECS = 10.0
 _NODE_MAX_AGE = 90.0      # a node file older than this is a dead node (harnessforge PoolDir.engine_urls)
 _STICKY_IDLE = 1800.0     # a trial idle this long no longer counts towards its engine's load
+FWD_INCLUDE_LENT_TO = os.environ.get("FWD_INCLUDE_LENT_TO", "").strip()
+FWD_INCLUDE_UNLENT = os.environ.get("FWD_INCLUDE_UNLENT", "0" if FWD_INCLUDE_LENT_TO else "1") == "1"
+if FWD_INCLUDE_LENT_TO and POOL_ROUTING != "engine":
+    raise SystemExit("FWD_INCLUDE_LENT_TO needs POOL_ROUTING=engine: the pool's router never lists lent engines")
+# SGLang's admin (ADMIN_OPTIONAL) routes: never forwarded from agents (see FWD_INCLUDE_LENT_TO above).
+_ADMIN_ROUTES = ("/update_weights_from_disk", "/update_weights_from_tensor", "/update_weights_from_distributed",
+                 "/update_weights_from_ipc", "/init_weights_update_group", "/destroy_weights_update_group",
+                 "/pull_weights", "/begin_weight_update", "/end_weight_update", "/update_weight_version",
+                 "/get_weights_by_name", "/weights_checker", "/release_memory_occupation",
+                 "/resume_memory_occupation", "/flush_cache", "/abort_request", "/pause_generation",
+                 "/continue_generation", "/set_internal_state", "/load_lora_adapter", "/unload_lora_adapter",
+                 "/register_lora_adapter", "/start_profile", "/stop_profile", "/freeze_gc", "/slow_down",
+                 "/configure_logging", "/parallelism_config", "/send_weights_to_remote_instance",
+                 "/init_weights_send_group_for_remote_instance", "/get_remote_instance_transfer_engine_info",
+                 "/remote_instance_transfer_engine_info", "/start_expert_distribution_record",
+                 "/stop_expert_distribution_record", "/dump_expert_distribution_record", "/add_external_corpus",
+                 "/remove_external_corpus", "/list_external_corpora", "/clear_hicache_storage_backend",
+                 "/hicache/")
+
+
+def _is_admin_route(path: str) -> bool:
+    """Normalized (dot segments, repeated slashes, a /sessions/<trial> prefix) path is one of SGLang's admin routes."""
+    import posixpath
+    p = posixpath.normpath("/" + path.split("?", 1)[0])
+    p = "/" + p.lstrip("/")
+    p = re.sub(r"^/sessions/[^/]+", "", p) or "/"
+    return any(p == r or p.startswith(r if r.endswith("/") else r + "/") for r in _ADMIN_ROUTES)
+
+
 _up = {"url": "", "key": "", "t": 0.0, "engines": []}
 _sticky: dict[str, list] = {}       # trial -> [engine url, last use (monotonic)]
 _inflight: dict[str, int] = {}      # engine url -> calls in flight through this forwarder
@@ -138,18 +184,26 @@ _bad: dict[str, float] = {}         # engine url -> monotonic time until which i
 
 
 def _pool_engines() -> list[str]:
-    """Ready engines of fresh, ready, not-lent nodes (same rule as harnessforge PoolDir.engine_urls)."""
+    """Ready engines of fresh, ready nodes (same rule as harnessforge PoolDir.engine_urls): the unlent ones
+    (FWD_INCLUDE_UNLENT) plus those lent to FWD_INCLUDE_LENT_TO with "forward" set."""
     try:
-        lent = set((json.loads((_POOL_DIR / "pool.json").read_text()).get("lent") or {}).keys())
+        lent = {str(k): v for k, v in (json.loads((_POOL_DIR / "pool.json").read_text()).get("lent") or {}).items()}
     except Exception:
-        lent = set()
+        lent = None   # unreadable mid-write: treat every node as lent to someone else this round
     urls, now = [], time.time()
     for f in sorted((_POOL_DIR / "nodes").glob("*.json")):
         try:
             n = json.loads(f.read_text())
         except Exception:
             continue
-        if f.stem in lent or n.get("status") != "ready" or now - n.get("updated_at", now) > _NODE_MAX_AGE:
+        if lent is None:
+            continue
+        ln = lent.get(f.stem)
+        if ln is None:
+            use = FWD_INCLUDE_UNLENT
+        else:
+            use = bool(FWD_INCLUDE_LENT_TO) and ln.get("to") == FWD_INCLUDE_LENT_TO and ln.get("forward") is True
+        if not use or n.get("status") != "ready" or now - n.get("updated_at", now) > _NODE_MAX_AGE:
             continue
         urls += [e["url"].rstrip("/") for e in n.get("engines", []) if e.get("ready")]
     return urls
@@ -209,8 +263,22 @@ def _upstream_base(trial: str = "_untagged") -> str:
             e = _pick_engine(trial)
             if e:
                 return e
+            if FWD_INCLUDE_LENT_TO and not FWD_INCLUDE_UNLENT:
+                # the router serves only unlent engines (the base): never a silent fallback there
+                raise RuntimeError(f"no ready engine lent to {FWD_INCLUDE_LENT_TO} (pool {_POOL_DIR})")
         return _up["url"] or VLLM_LOCAL_URL
     return UPSTREAM_URL or VLLM_LOCAL_URL
+
+
+def _upstream_desc() -> str:
+    """_upstream_base() for log lines (never raises)."""
+    try:
+        base = _upstream_base()
+    except RuntimeError as e:
+        base = f"(none yet: {e})"
+    if FWD_INCLUDE_LENT_TO:
+        base += f" [engines lent to {FWD_INCLUDE_LENT_TO}{' + unlent' if FWD_INCLUDE_UNLENT else ' only'}]"
+    return base
 
 
 def _backend_key() -> str:
@@ -609,6 +677,15 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
         if m:
             trial, path = m.group(1), m.group(2)
         _is_episode = path.startswith("/episodes/")
+        if not _is_episode and _is_admin_route(path):
+            log(f"refused admin route {path.split('?', 1)[0]!r} (trial={trial})")
+            resp = {"id": frame["id"], "status": 403, "content_type": "application/json",
+                    "body": json.dumps({"error": {"message": "admin routes are not forwarded"}})}
+            if ws is None:
+                return resp
+            async with send_lock:
+                await ws.send(json.dumps(resp))
+            return None
         _base = EPISODE_RECEIVER_URL if _is_episode else _upstream_base(trial)
         url = _base + path
         if frame.get("query"):
@@ -648,8 +725,9 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
             _bad[_base] = time.monotonic() + 30.0
             _sticky.pop(trial, None)
             _refresh_upstream(force=True)
+            new_base = _upstream_base(trial)   # may raise (lent-only mode, nothing ready): finally then decrements _base
             _inflight[_base] -= 1
-            old_base, _base = _base, _upstream_base(trial)
+            old_base, _base = _base, new_base
             _inflight[_base] = _inflight.get(_base, 0) + 1
             log(f"upstream {old_base} failed; retrying trial={trial} on {_base}")
             url = _base + url[len(old_base):]
@@ -727,14 +805,17 @@ async def _upstream_ok(client: httpx.AsyncClient) -> bool:
     if not UPSTREAM_HEALTH_PATH:
         return True
     if time.monotonic() - _up_health["t"] > 5:
+        base = "(no upstream)"
         try:
-            r = await client.get(_upstream_base() + UPSTREAM_HEALTH_PATH, timeout=10,
+            # (lent-only mode with no lent engine ready: _upstream_base raises -> down, so new trials wait)
+            base = _upstream_base()
+            r = await client.get(base + UPSTREAM_HEALTH_PATH, timeout=10,
                                  headers={"authorization": f"Bearer {BACKEND_API_KEY}"} if BACKEND_API_KEY else {})
             ok = r.status_code == 200
         except Exception:
             ok = False
         if ok != _up_health["ok"]:
-            log(f"upstream {_upstream_base()}{UPSTREAM_HEALTH_PATH} {'back up' if ok else 'DOWN'}")
+            log(f"upstream {base}{UPSTREAM_HEALTH_PATH} {'back up' if ok else 'DOWN'}")
         _up_health.update(t=time.monotonic(), ok=ok)
     return _up_health["ok"]
 
@@ -786,7 +867,7 @@ async def serve_local(client: httpx.AsyncClient) -> None:
     if port:
         await web.TCPSite(runner, "127.0.0.1", int(port)).start()
         log(f"local mode: listening on http://127.0.0.1:{port}")
-    log(f"local mode: forwarding to {_upstream_base()}" + (f" (pool {POOL_SPEC})" if POOL_SPEC else ""))
+    log(f"local mode: forwarding to {_upstream_desc()}" + (f" (pool {POOL_SPEC})" if POOL_SPEC else ""))
     await asyncio.Event().wait()
 
 
@@ -819,7 +900,7 @@ async def main() -> None:
                     ping_interval=30,
                     ping_timeout=90,
                 ) as ws:
-                    log(f"connected to relay; forwarding to {_upstream_base()}")
+                    log(f"connected to relay; forwarding to {_upstream_desc()}")
                     send_lock = asyncio.Lock()  # one per connection
                     async for msg in ws:
                         # Parse the (large) request frame off the loop so keepalives

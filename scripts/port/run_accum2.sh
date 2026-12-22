@@ -12,8 +12,12 @@
 cd "$(dirname "$0")/../.." || exit 1
 export NAME=${NAME:-accum2} POOL_SPEC=${POOL_SPEC:-$PWD/configs/pool/msl-pool-accum1.json} HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-$PWD/configs/sandboxhost/msl-fleet-accum1.json}
 # Task copies whose verifier also grades the experiment's submission on the test split (scripts/port/make_accum_tasks.py).
-export TASKS=${TASKS:-/groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum/tasks}
+# The verifier also writes each experiment's REWARD per split (task-owned rewards; the trainer skips grades without them).
+export TASKS=${TASKS:-/groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward/tasks}
 export SATURATED=${SATURATED:-/groups/gai51740/aci18914wh/msl/base/saturated_tasks_dojo_accum.json}
+# Saturated tasks (agents beat the leaderboard's #1: the percentile reward pins at 1, no advantage) are not trained on:
+# the dispatcher never schedules them (src/rollout/dispatch.py saturated_tasks).
+export DISPATCH_EXCLUDE_SATURATED=${DISPATCH_EXCLUDE_SATURATED:-1}
 export LAB_INFLIGHT=${LAB_INFLIGHT:-160} LAB_PER_TASK=${LAB_PER_TASK:-4} LAB_TASK_QUOTA=${LAB_TASK_QUOTA:-8}
 export ROUNDS_IN_FLIGHT=$LAB_INFLIGHT DISPATCH_LAUNCH_BATCH=${DISPATCH_LAUNCH_BATCH:-16}
 export LAB_CPUS=${LAB_CPUS:-2} LAB_MEMORY_MB=${LAB_MEMORY_MB:-16384}

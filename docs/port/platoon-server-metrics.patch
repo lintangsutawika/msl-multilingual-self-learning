@@ -1,0 +1,29 @@
+--- a/platoon/train/objectives/policy_gradient.py	2026-12-19 04:13:09.664317530 +0900
++++ b/platoon/train/objectives/policy_gradient.py	2026-12-19 04:13:09.686317560 +0900
+@@ -94,10 +94,26 @@
+ 
+     if loss_fn == "dppo":
+         metrics.update(dppo_metrics(getattr(forward_backward_result, "metrics", None) or {}))
++    metrics.update(kl_ref_metrics(getattr(forward_backward_result, "metrics", None) or {}))
+ 
+     return metrics
+ 
+ 
++def kl_ref_metrics(result_metrics: dict[str, float]) -> dict[str, float]:
++    """miles-tinker --tinker-kl-coef (MSL platoon port): the backend's KL penalty to the starting weights and its loss,
++    per request. kl_ref_weighted = sum_t w_t KL_t (with MSL's prenormalized weights: miles' kl_loss of this
++    microbatch), kl_ref_token_mean = the plain per-token mean; nothing if the server sent no KL stats."""
++    tokens = result_metrics.get("kl_tokens:sum")
++    if not tokens:
++        return {}
++    return {
++        "optim/kl_ref_weighted": float(result_metrics.get("kl:sum", 0.0)),
++        "optim/kl_ref_token_mean": float(result_metrics.get("kl_token_sum:sum", 0.0)) / tokens,
++        "optim/kl_ref_tokens": float(tokens),
++        "optim/server_loss": float(result_metrics.get("loss:sum", 0.0)),
++    }
++
++
+ def dppo_metrics(result_metrics: dict[str, float]) -> dict[str, float]:
+     """miles-tinker's dppo loss reports per-request sums over the tokens it trains (advantage != 0): tokens, masked
+     tokens (outside the divergence trust region and moving away), tokens whose ratio hit the cap, and the summed
