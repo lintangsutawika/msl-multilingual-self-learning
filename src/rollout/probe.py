@@ -108,12 +108,19 @@ def relay_checks(a, out: dict, model: str, base: str) -> int:
         out["relay_tool_history_error"] = str(e)[:300]
         rresp = chat(base, a.relay_secret, model, [history[0], history[1]])
     rch = rresp["choices"][0]
-    if os.environ.get("FWD_PASS_IDS") == "1":  # the external lab agent's forwarder: ids pass through, version stamped
-        out["checks"]["relay_passes_ids"] = bool(rch.get("prompt_token_ids")) and bool(rch.get("logprobs"))
-        out["checks"]["relay_stamps_version"] = "msl" in (rresp.get("metadata") or {})
-    else:
-        out["checks"]["relay_strips_ids"] = not any(k in rch for k in ("prompt_token_ids", "response_token_ids", "token_ids"))
-        out["checks"]["relay_strips_logprobs"] = "logprobs" not in rch or rch["logprobs"] is None
+    # a plain client: no ids, no logprobs (it asked for neither)
+    out["checks"]["relay_strips_ids"] = not any(k in rch for k in ("prompt_token_ids", "response_token_ids", "token_ids"))
+    out["checks"]["relay_strips_logprobs"] = "logprobs" not in rch or rch["logprobs"] is None
+    # a requesting client (the external agent's token capture): ids, logprobs and the forwarder's version
+    try:
+        iresp = chat(base, a.relay_secret, model, [history[0], history[1]],
+                     extra={"return_prompt_token_ids": True, "logprobs": True})
+        ich = iresp["choices"][0]
+        out["checks"]["relay_passes_ids_on_request"] = bool(ich.get("prompt_token_ids")) and bool(ich.get("logprobs"))
+        out["checks"]["relay_stamps_version_on_request"] = "msl" in (iresp.get("metadata") or {})
+    except Exception as e:
+        out["checks"]["relay_passes_ids_on_request"] = False
+        out["relay_ids_error"] = str(e)[:300]
 
     time.sleep(2)
     if not a.spool:  # serving-only endpoint (CAPTURE=0): nothing is recorded
