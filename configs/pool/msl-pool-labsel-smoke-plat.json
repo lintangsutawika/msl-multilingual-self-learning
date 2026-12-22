@@ -36,7 +36,13 @@
  },
  "msl": {
   "router_api_key": false,
-  "single_key": true
+  "single_key": true,
+  "request_defaults": {
+   "temperature": 1.0,
+   "top_p": 0.95,
+   "top_k": 20,
+   "min_p": 0.0
+  }
  },
  "_comment": "labsel smoke with TRAINER_BACKEND=platoon (run_labsel_smoke.sh): 1 rt_HF node x 8 TP1 engines, lent to the miles-tinker backend; single key (api == admin) for miles' one --sglang-api-key."
 }

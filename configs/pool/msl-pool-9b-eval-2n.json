@@ -35,7 +35,13 @@
     }
   },
   "msl": {
-    "router_api_key": false
+    "router_api_key": false,
+    "request_defaults": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0
+    }
   },
   "_comment": "Qwen3.5-9B base, 1 node x 8 TP1 engines, for lab-format evals (no request_defaults: the 9B keeps its own sampling). | 2 nodes: lab-format evals run up to 4 experiments per run (~240 agents)"
 }
