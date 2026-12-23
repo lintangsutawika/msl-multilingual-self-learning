@@ -74,6 +74,9 @@ file or env, not argv: `--sglang-api-key <key>` would put it in `ps` and the job
 
 ## Lend / unlend
 
+LoRA pools (the 35B) are lent too: the backend pushes adapters with miles-tinker's disk-lora sync, see
+`lora-lending.md` (extra lend checks, the run's adapter record, unlend unloads the adapters without a base reload).
+
 ```bash
 POOL_SPEC=configs/pool/msl-pool-labsel-smoke-plat.json scripts/port/pool.sh lend --to msl-backend-<name> --node 0 \
     --run-dir /groups/.../runs/trainer-<name> [--on-restart latest|down] [--hf-checkpoint <path>]
@@ -83,7 +86,7 @@ scripts/port/pool.sh unlend --to msl-backend-<name> --run-dir /groups/.../runs/t
 
 `lend` (`msl_lend.lend`):
 
-1. Refuses: LoRA pools (no adapter push to attached engines in miles yet); a pool policy path that is not the
+1. Refuses: a pool policy path that is not the
    trainer's checkpoint (`--hf-checkpoint`, default the pool policy); a non-integer policy id; nodes lent to
    another run; fewer than `gpus_per_node / tp` healthy engines per node.
 2. Writes `<run-dir>/engine_restart_policy.json` = the pool's **base** policy with its integer id (`"0"`).

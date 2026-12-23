@@ -12,13 +12,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ADMIN = ("/update_weights_from_disk", "/pull_weights", "/pause_generation", "/continue_generation", "/flush_cache",
-         "/update_weight_version")
+         "/update_weight_version", "/load_lora_adapter", "/unload_lora_adapter")
 
 
 class Engine:
-    def __init__(self, *, api_key: str, admin_key: str, model_path: str, weight_version: str = "0", name: str = "e"):
+    """lora=None: a plain engine. lora={...}: started with --enable-lora; the dict is merged into /server_info
+    (max_lora_rank, max_loaded_loras, experts_shared_outer_loras, enable_lora). SGLang's LoRA API: /load_lora_adapter
+    (400 "already loaded" for a registered name), /unload_lora_adapter, /v1/models lists adapters with a parent, a chat
+    naming an adapter the engine lacks gets 400 "...has never been loaded..."; the reply's content names the adapter."""
+
+    def __init__(self, *, api_key: str, admin_key: str, model_path: str, weight_version: str = "0", name: str = "e",
+                 lora: dict | None = None):
         self.api_key, self.admin_key, self.model_path = api_key, admin_key, model_path
         self.weight_version, self.name = weight_version, name
+        self.lora = lora
+        self.adapters: dict[str, str] = {}
         self.hits: list[dict] = []
         self.denied: list[str] = []
         eng = self
@@ -56,7 +64,12 @@ class Engine:
                 elif path == "/metrics":
                     self._send(200, "sglang:num_running_reqs 0\nsglang:num_queue_reqs 0\n", "text/plain")
                 elif path == "/server_info":
-                    self._send(200, {"model_path": eng.model_path, "tp_size": 1, "weight_version": eng.weight_version})
+                    info = {"model_path": eng.model_path, "tp_size": 1, "weight_version": eng.weight_version,
+                            "enable_lora": eng.lora is not None}
+                    self._send(200, {**info, **(eng.lora or {})})
+                elif path == "/v1/models":
+                    self._send(200, {"data": [{"id": "q", "parent": None}] + [
+                        {"id": n, "parent": "q", "root": p} for n, p in sorted(eng.adapters.items())]})
                 elif path in ("/model_info", "/get_model_info"):
                     self._send(200, {"model_path": eng.model_path, "weight_version": eng.weight_version})
                 else:
@@ -74,10 +87,28 @@ class Engine:
                     if body.get("weight_version") is not None:
                         eng.weight_version = str(body["weight_version"])
                     self._send(200, {"success": True, "message": "ok"})
+                elif path == "/load_lora_adapter":
+                    if eng.lora is None:
+                        self._send(400, {"success": False, "error_message": "LoRA is not enabled on this server"})
+                    elif body["lora_name"] in eng.adapters:
+                        self._send(400, {"success": False,
+                                         "error_message": f"LoRA adapter {body['lora_name']} is already loaded"})
+                    else:
+                        eng.adapters[body["lora_name"]] = body["lora_path"]
+                        self._send(200, {"success": True, "error_message": ""})
+                elif path == "/unload_lora_adapter":
+                    if eng.adapters.pop(body.get("lora_name"), None) is None:
+                        self._send(400, {"success": False, "error_message": "not loaded"})
+                    else:
+                        self._send(200, {"success": True})
+                elif path == "/v1/chat/completions" and body.get("lora_path") and body["lora_path"] not in eng.adapters:
+                    self._send(400, {"object": "error", "message": "Got LoRA adapter that has never been loaded: "
+                                     f"{body['lora_path']}", "code": 400})
                 elif path == "/v1/chat/completions":
+                    content = eng.name + (f"+{body['lora_path']}" if body.get("lora_path") else "")
                     self._send(200, {"id": "c", "model": "q", "metadata": {"weight_version": eng.weight_version},
                                      "choices": [{"index": 0, "finish_reason": "stop",
-                                                  "message": {"role": "assistant", "content": eng.name},
+                                                  "message": {"role": "assistant", "content": content},
                                                   "prompt_token_ids": [1, 2], "response_token_ids": [3],
                                                   "logprobs": {"content": [{"logprob": -0.1}]}}],
                                      "usage": {"prompt_tokens": 2, "completion_tokens": 1}})
@@ -92,8 +123,9 @@ class Engine:
         self.server.shutdown()
 
 
-def make_pool(tmp: Path, *, nodes: int = 2, single_key: bool = True, features=("lend",)):
-    """An MSL pool spec + pool dir with `nodes` nodes of one fake engine each. Returns (cfg, spec_path, engines)."""
+def make_pool(tmp: Path, *, nodes: int = 2, single_key: bool = True, features=("lend",), lora: dict | None = None):
+    """An MSL pool spec + pool dir with `nodes` nodes of one fake engine each. Returns (cfg, spec_path, engines).
+    lora: a LoRA pool ("msl": {"lora": true}) whose engines report these LoRA server args."""
     import msl_pool as mp
     from harnessforge.pool import from_config
 
@@ -103,7 +135,7 @@ def make_pool(tmp: Path, *, nodes: int = 2, single_key: bool = True, features=("
            "policy": {"id": "0", "path": str(base), "base_model": str(base)},
            "spec": {"nodes": nodes, "gpus_per_node": 1, "tp": 1, "served_name": "q",
                     "launcher": {"kind": "local"}},
-           "msl": {"router_api_key": False, "single_key": single_key}}
+           "msl": {"router_api_key": False, "single_key": single_key, **({"lora": True} if lora is not None else {})}}
     spec_path = tmp / "pool.json"
     spec_path.write_text(json.dumps(cfg))
     Path(cfg["state_root"]).mkdir(parents=True, exist_ok=True)
@@ -115,7 +147,8 @@ def make_pool(tmp: Path, *, nodes: int = 2, single_key: bool = True, features=("
     pc["jobs"] = {str(i): f"job{i}" for i in range(nodes)}
     pc["status"] = "ready"
     p.dir.write_pool(pc)
-    engines = [Engine(api_key=api, admin_key=admin, model_path=str(base), name=f"node{i}") for i in range(nodes)]
+    engines = [Engine(api_key=api, admin_key=admin, model_path=str(base), name=f"node{i}", lora=lora)
+               for i in range(nodes)]
     refresh_nodes(cfg, engines, features=features)
     return cfg, spec_path, engines
 

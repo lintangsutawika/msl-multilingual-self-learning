@@ -13,6 +13,14 @@ The backend (serve_tinker in the miles SIF, 1 rt_HF node, TP4 x DP2 for the 9B) 
 rising across restarts (--weight-version-offset auto), adds the KL penalty to the starting weights (--tinker-kl-coef,
 low_var_kl) and pushes disk-delta weights into the engines' host-local dir from rollout.json.
 
+LoRA pools (rollout.json "lora": true, the 35B; docs/port/lora-lending.md): the backend trains one adapter slot
+(--tinker-train-mode lora, rank from the frontend's LORA_RANK, alpha LORA_ALPHA, the old miles recipe's targets) at
+TP2 x EP8 (no CP: the gateway refuses it) and syncs with --update-weight-transfer-mode disk-lora: each sampler version
+is written under <trainer run>/adapters/<name>/ and loaded by every lent engine; <trainer run>/adapters/current.json
+names the newest one all of them hold (the forwarder's per-call adapter). harnessforge's gateway accepts only
+broadcast for LoRA, so the run says weight_sync "broadcast" and extra_args (appended last, argparse keeps the last
+value) switch the transfer mode. No KL under LoRA (KL_COEF must be 0, as in the old 35B recipe).
+
 Host python, stdlib only (and harnessforge on PYTHONPATH for exporter-argv). Never reads or prints a key: only the key
 FILE's path goes on the backend's command line.
 """
@@ -34,6 +42,22 @@ DEFAULTS = {
     "ref_load": "/groups/gai51740/aci18914wh/msl/base/qwen3.5-9B_torch_dist",
     "megatron_model_type": "qwen3.5-9B",
 }
+# The 35B LoRA backend (rollout.json "lora": true). Targets = the old miles recipe (src/trainer/run_train.py
+# LORA_TARGET_MODULES): attention qkv/proj, GDN in/out proj, routed + shared experts of the decoder layers (not MTP,
+# not the vision tower); per-expert layout (miles' multi-LoRA has no shared-outer expert LoRAs).
+_LORA_LAYERS = "language_model.decoder.layers.*"
+LORA_DEFAULTS = {
+    "model_name": "Qwen/Qwen3.6-35B-A3B",
+    # miles-tinker branch msl-lora (disk-lora sync, TP/EP LoRA grad window, no MTP head under LoRA) = msl-kl + LoRA
+    "miles_src": str(HOME / "hf-dev/train/miles-tinker-msl-lora"),
+    "megatron_model_type": "qwen3.6-35B-A3B_multilora",
+    "targets": [f"{_LORA_LAYERS}.{m}" for m in (
+        "self_attention.linear_qkv", "self_attention.linear_proj",
+        "mlp.experts.linear_fc1", "mlp.experts.linear_fc2",
+        "mlp.shared_experts.linear_fc1", "mlp.shared_experts.linear_fc2",
+        "self_attention.in_proj", "self_attention.out_proj")],
+    "tp": "2", "ep": "8", "lr": "1e-5", "rank": "16", "alpha": "32", "slots": "2", "keep": "3",
+}
 
 
 def env(name: str, default: str) -> str:
@@ -51,13 +75,33 @@ def backend_run(rollout: dict, trainer_dir: Path, run_id: str) -> dict:
     hf = rollout.get("hf_checkpoint") or rollout.get("policy_path")
     if not hf:
         raise SystemExit("rollout.json lacks hf_checkpoint")
-    tp = int(env("BACKEND_TP", "4"))
+    lora = bool(rollout.get("lora"))
+    L = LORA_DEFAULTS if lora else {}
+    tp = int(env("BACKEND_TP", L.get("tp", "4")))
     max_tok = int(env("BACKEND_MAX_TOKENS", "131072"))
-    kl = env("KL_COEF", "0.01")
+    kl = env("KL_COEF", "0" if lora else "0.01")
     extra = ["--engine-api-key-file", rollout["api_key_file"],
              "--weight-version-offset", env("BACKEND_WEIGHT_VERSION_OFFSET", "auto")]
     if float(kl) != 0.0:
+        if lora:
+            raise SystemExit("LoRA backend: KL_COEF must be 0 (miles-tinker's KL reference is the full-FT start "
+                             "weights; the old 35B LoRA recipe ran without KL too)")
         extra += ["--tinker-kl-coef", kl, "--tinker-kl-type", env("KL_TYPE", "low_var_kl")]
+    gateway_lora = {}
+    if lora:
+        if not rollout.get("adapter_dir"):
+            raise SystemExit("rollout.json of a LoRA pool lacks adapter_dir (lend it with this repo's pool.sh lend)")
+        rank = int(env("LORA_RANK", str(rollout.get("lora_rank") or L["rank"])))
+        if rollout.get("lora_rank") and rank > int(rollout["lora_rank"]):
+            raise SystemExit(f"LORA_RANK {rank} > the rank the lent engines were checked for ({rollout['lora_rank']})")
+        keep = int(env("LORA_KEEP", str(rollout.get("lora_keep") or L["keep"])))
+        ep = env("BACKEND_EP", L["ep"])
+        gateway_lora = {"train_mode": "lora", "weight_sync": "broadcast",
+                        "lora": {"slots": int(env("LORA_SLOTS", L["slots"])), "rank": rank,
+                                 "alpha": int(env("LORA_ALPHA", L["alpha"])), "targets": L["targets"]}}
+        extra += ["--update-weight-transfer-mode", "disk-lora", "--update-weight-disk-dir", rollout["adapter_dir"],
+                  "--tinker-sampler-versions-to-keep", str(keep),
+                  "--expert-model-parallel-size", ep, "--expert-tensor-parallel-size", "1"]
     msl_repo = str(Path(__file__).resolve().parents[2])
     return {
         "_comment": "MSL TRAINER_BACKEND=platoon backend (src/platoon_spool/backend.py); written from rollout.json",
@@ -66,14 +110,16 @@ def backend_run(rollout: dict, trainer_dir: Path, run_id: str) -> dict:
         "python": sys.executable,
         "harnessforge_src": env("HF_SRC", DEFAULTS["harnessforge_src"]),
         "launcher": base.get("launcher", {}),
-        "model": {"name": env("BACKEND_MODEL_NAME", DEFAULTS["model_name"]), "hf_checkpoint": hf,
+        "model": {"name": env("BACKEND_MODEL_NAME", L.get("model_name", DEFAULTS["model_name"])), "hf_checkpoint": hf,
                   "ref_load": env("REF_LOAD", DEFAULTS["ref_load"]),
-                  "megatron_model_type": env("MEGATRON_MODEL_TYPE", DEFAULTS["megatron_model_type"])},
+                  "megatron_model_type": env("MEGATRON_MODEL_TYPE",
+                                             L.get("megatron_model_type", DEFAULTS["megatron_model_type"]))},
         "gateway": {
             "sif": env("BACKEND_SIF", DEFAULTS["sif"]),
-            "miles_src": env("MILES_TINKER_SRC", DEFAULTS["miles_src"]),
+            "miles_src": env("MILES_TINKER_SRC", L.get("miles_src", DEFAULTS["miles_src"])),
             "extra_site": base["gateway"]["extra_site"],
             "trainer_gpus": 8, "rollout_nodes": 0, "tp": tp, "weight_sync": "disk-delta",
+            **gateway_lora,
             "walltime": env("WALLTIME", "06:00:00"),
             "max_tokens_per_gpu": max_tok, "max_tokens_per_datum": max_tok,
             "log_probs_chunk_size": int(env("LOG_PROBS_CHUNK_SIZE", "1024")),
@@ -85,7 +131,8 @@ def backend_run(rollout: dict, trainer_dir: Path, run_id: str) -> dict:
         },
         "rollout": {"mode": "external", "engine_local_dir": rollout["engine_local_dir"],
                     "lend_nodes": rollout.get("nodes", []), "msl_rollout_json": str(trainer_dir / "rollout.json")},
-        "train": {"context_window_length": max_tok, "optimizer": {"learning_rate": float(env("LR", "2e-6"))}},
+        "train": {"context_window_length": max_tok,
+                  "optimizer": {"learning_rate": float(env("LR", L.get("lr", "2e-6")))}},
         "export": {"every": int(env("EXPORT_EVERY", "1")), "version_offset": 2},
         "data": {"dataset": "msl-spool"},
         "harness": {"id": "msl-spool"},
@@ -105,14 +152,22 @@ def cmd_config(a) -> int:
     # teardown (harnessforge unlend_for_run) then leaves the nodes to MSL's keyed unlend (pool.sh unlend).
     (d / "rollout.json").write_text(json.dumps({
         "status": "attached-by-msl", "engines": rollout["engines"], "engine_local_dir": rollout["engine_local_dir"],
-        "nodes": rollout.get("nodes", []), "pool_id": rollout.get("pool_id"), "policy": rollout.get("policy")},
+        "nodes": rollout.get("nodes", []), "pool_id": rollout.get("pool_id"), "policy": rollout.get("policy"),
+        **({"lora": True, "adapter_dir": rollout.get("adapter_dir")} if rollout.get("lora") else {})},
         indent=1) + "\n")
     print(d)
     return 0
 
 
 def cmd_exporter_argv(a) -> int:
-    """singularity argv of the MSL-named exporter (src/platoon_spool/export.py) in the backend's SIF."""
+    """singularity argv of the MSL-named exporter (src/platoon_spool/export.py) in the backend's SIF; for a LoRA
+    backend a host argv (hard-links each adapter version into hf/step_N: stdlib only)."""
+    repo = str(Path(__file__).resolve().parents[2])
+    run_json = json.loads((Path(a.run_dir) / "run.json").read_text())
+    if (run_json.get("gateway") or {}).get("train_mode") == "lora":
+        print(json.dumps(["env", f"PYTHONPATH={repo}", sys.executable, "-m", "src.platoon_spool.export",
+                          "--run-dir", str(a.run_dir), "--out", a.out, "--follow"]))
+        return 0
     from harnessforge.train.config import TrainRun
     from harnessforge.train.gateway import container_argv, node_local_dir
     run = TrainRun.load(Path(a.run_dir) / "run.json")
