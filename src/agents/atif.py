@@ -76,7 +76,7 @@ def agent_step(i: int, c: dict, results: dict, model: str | None, tokens: bool) 
     extra = {k: c.get(k) for k in ("weight_version", "weight_version_source", "weight_version_floor",
                                     "weight_version_end", "upstream", "lora_path", "finish_reason", "sampling",
                                     "ts", "t0", "latency_s", "usage_id", "n_prompt_ids", "n_response_ids",
-                                    "capture_error") if c.get(k) is not None}
+                                    "capture_error", "tito") if c.get(k) is not None}
     extra["call_id"] = c.get("id")
     extra["aligned"] = bool(c.get("ids_logprobs_aligned"))
     metrics = {"prompt_tokens": u.get("prompt_tokens"), "completion_tokens": u.get("completion_tokens"),

@@ -41,11 +41,12 @@ class LabCredit:
         # SPOOL_SOURCE / source: "spool" (the forwarder's spool) or "trials" (the external lab agent's trajectories in
         # the trial dirs, src/lab_credit/trials.py: same facts and segments; records' rewards joined from grade.json)
         self.source = source or cfg.source
+        self.seg_cap = cfg.max_tokens if cfg.seg_cap_split else None  # SPOOL_SEG_CAP_SPLIT (spool.segments)
         if self.source == "trials":
             from .trials import TrialScan
-            self.scan = TrialScan(cfg.trials_dir, cfg.seg_index, self.seg_ok, log=self.log)
+            self.scan = TrialScan(cfg.trials_dir, cfg.seg_index, self.seg_ok, log=self.log, cap=self.seg_cap)
         else:
-            self.scan = SpoolScan(cfg.spool_dir, cfg.seg_index, self.seg_ok, log=self.log)
+            self.scan = SpoolScan(cfg.spool_dir, cfg.seg_index, self.seg_ok, log=self.log, cap=self.seg_cap)
         # Per-episode stats for the batch metrics (episode = experiment / selector: its first call id), shared with
         # the adapter's own (legacy) modes when it passes its dicts.
         self.stats: dict[str, dict] = {} if stats is None else stats
@@ -339,7 +340,7 @@ class LabCredit:
                                           "sel": True, "sel_A": a, "sel_nominated": nom is not None,
                                           "sel_agree": nom is not None and nom == ids[0], "sel_gain": gain}
             n = 0
-            for seg in segments(calls):
+            for seg in segments(calls, self.seg_cap):
                 if seg[0]["id"] in consumed or not aligned(seg) or seq_len(seg) > cfg.max_tokens:
                     continue
                 if self.stale(seg, step):

@@ -30,11 +30,18 @@ def extends(prev: dict, nxt: dict) -> bool:
     return nxt["prompt_token_ids"][: len(head)] == head
 
 
-def segments(calls: list[dict]) -> list[list[dict]]:
-    """Split calls (sorted by ts) into runs whose token streams extend each other."""
+def segments(calls: list[dict], cap: int | None = None) -> list[list[dict]]:
+    """Split calls (sorted by ts) into runs whose token streams extend each other.
+
+    cap (SPOOL_SEG_CAP_SPLIT=1: SPOOL_MAX_TOKENS): a call that extends its segment but would take the segment's
+    sequence past cap starts a new segment instead. A segment's sequence is its LAST call's prompt + response, so
+    without this a long TITO stream (one segment per experiment) loses ALL its calls to the SPOOL_MAX_TOKENS filter
+    once it crosses the cap; with it the calls up to the cap stay one trainable segment and only the calls whose own
+    context is over the cap (untrainable without context parallelism) are left over."""
     segs: list[list[dict]] = []
     for c in calls:
-        if segs and extends(segs[-1][-1], c):
+        if segs and extends(segs[-1][-1], c) and (cap is None or len(c["prompt_token_ids"]) +
+                                                 len(c["response_token_ids"] or []) <= cap):
             segs[-1].append(c)
         else:
             segs.append([c])
@@ -66,10 +73,10 @@ def read_calls(f: Path) -> list[dict]:
     return recs
 
 
-def spool_facts(calls: list[dict]) -> tuple[dict, list[list[dict]]]:
+def spool_facts(calls: list[dict], cap: int | None = None) -> tuple[dict, list[list[dict]]]:
     """(facts, segments) of a trial's calls (sorted by ts). Facts: first call id, call count and per segment
     [first call id, aligned, sequence length (None unless aligned), lowest weight_version (None if none)]. Pure."""
-    segs = segments(calls)
+    segs = segments(calls, cap)
     rows = []
     for s in segs:
         ok = aligned(s)
@@ -80,9 +87,9 @@ def spool_facts(calls: list[dict]) -> tuple[dict, list[list[dict]]]:
 class SpoolScan:
     """Cached per-trial segment facts and, while one of a trial's segments is eligible, its parsed segments."""
 
-    def __init__(self, spool_dir: Path, index: Path | None, seg_ok, log=print):
-        """seg_ok(row, consumed, step) -> bool: the segment filter on a facts row."""
-        self.spool_dir, self.index, self.seg_ok, self.log = spool_dir, index, seg_ok, log
+    def __init__(self, spool_dir: Path, index: Path | None, seg_ok, log=print, cap: int | None = None):
+        """seg_ok(row, consumed, step) -> bool: the segment filter on a facts row. cap: see segments()."""
+        self.spool_dir, self.index, self.seg_ok, self.log, self.cap = spool_dir, index, seg_ok, log, cap
         self.meta: dict[str, tuple] = {}   # trial -> ((size, mtime_ns), facts or None = skip: empty / capture_gap)
         self.recs: dict[str, tuple] = {}   # trial -> ((size, mtime_ns), [segments]) while a segment is eligible
         if index is not None:
@@ -129,7 +136,7 @@ class SpoolScan:
         recs = self.load(f)
         meta = segs = None
         if recs and not any(r.get("capture_gap") for r in recs):
-            meta, segs = spool_facts(sorted(recs, key=lambda r: r.get("ts", 0)))
+            meta, segs = spool_facts(sorted(recs, key=lambda r: r.get("ts", 0)), self.cap)
         if self.meta.get(trial) != (key, meta):
             self.meta[trial] = (key, meta)
             if self.index is not None:

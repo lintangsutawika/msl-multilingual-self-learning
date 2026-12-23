@@ -422,3 +422,42 @@ The successor of the spool and the credit path are designed in [`EXPERIENCE_AND_
 durable experience service that the LabAgent streams steps to and a Harbor job plugin posts outcomes to; an
 `ExperienceWorkflow` that returns trajectories so platoon converts and credits them; `LabCredit` and OPCD
 (`ContextDistill`) as platoon credit estimators; stages E0-E3 and O1-O2.
+
+## 17. TITO (token-in-token-out), opt-in (`port/tito`)
+
+`--ak tito=on --ak tito_tokenizer=<served model's HF dir>` (dispatcher: `LAB_TITO=1`, tokenizer default the
+POOL_SPEC policy's path). `src/agents/tito.py`; boundary rules as platoon's `gateway/tito.py`. A call whose messages
+are the previous call's + the echoed reply + new messages is sent with SGLang `input_ids` = previous prompt ids +
+sampled ids [+ `<|im_end|>` if the completion was cut] + the template's suffix after the last assistant turn's end
+marker (tool responses / user turn + `<|im_start|>assistant\n<think>\n`); messages and tools still go along for
+SGLang's tool-call and reasoning parsers. Everything else falls back to SGLang's own rendering with a reason
+(condenser: `history_changed`; a real user turn on Qwen3.5/3.6 without preserve_thinking: `rerender_differs`; reply
+changed, tools changed, other stop token). The call record keeps `tito.{reason, n_input_ids, n_prefix}`.
+TITO stitches on the previous call's prompt / response ids, so a TITO conversation always asks for them per request
+(`CAPTURE_REQUEST`: `return_prompt_token_ids` + `logprobs` in `litellm_extra_body`), also with `tokens=off`; the call
+records then drop the ids as usual (`tokens=off`), but the forwarder sees an id-asking request (shadow spool, if on).
+Stitch modes (`--ak tito_stitch=suffix|extend`, `LAB_TITO_STITCH`; default `suffix`):
+- `suffix` (default): the suffix is the template's rendering of the NEW messages taken in context -- the text after
+  the echoed assistant turn's end marker in a render of the whole conversation, so consecutive tool messages are
+  grouped into one user turn of `<tool_response>` blocks and closed by what follows, as the template does -- appended
+  to the raw stream. The full re-render is NOT required to extend the previous history render, so a real user turn
+  (a nudge) stitches. Difference from the native template, intended (on-policy): after a nudge the stitched prompt
+  keeps the earlier turns' raw reasoning, which Qwen3.5/3.6's template would drop once the nudge is the last user
+  query; the model is conditioned on exactly what it produced. preserve_thinking is then unnecessary for TITO.
+- `extend` (conservative, platoon's rule): also requires `full.startswith(history)`; a nudge falls back
+  (`rerender_differs`) and starts a new stream.
+`--ak preserve_thinking=on` (`LAB_PRESERVE_THINKING=1`) sends `chat_template_kwargs.preserve_thinking` in text mode
+and TITO alike (Qwen3.6's template reads it; Qwen3.5-9B's does not).
+
+Text-mode prefix breaks, extagent-s1b (9B, 189 consecutive call pairs; `tests/extagent/prefix_breaks.py`): 178
+extend; 11 break: 7 same text re-tokenized differently, 2 tool calls re-serialised by the template (a JSON `true`
+rendered `True`; a parser-repaired function name), 2 condenser. No real user turn came between calls (time notes are
+inside tool output; nudges were not used): (a) and (d) are 0 there. TITO removes the 9 non-condenser breaks.
+
+Segments over `SPOOL_MAX_TOKENS`: a segment's sequence is its LAST call's prompt + response, so splitting at call
+boundaries cannot shorten a call; a TITO stream that crosses the cap today loses ALL its calls (the segment fails the
+cap filter). `SPOOL_SEG_CAP_SPLIT=1` cuts the segment before the first call that would cross the cap: the calls up to
+the cap stay one exact datum, and each later call is over the cap on its own (its own context is longer), so it needs
+context parallelism to be trained at all. Training later calls on a truncated context ("unmasked prefix" windows)
+is not on-policy (the model sampled them with the full context) and is not recommended; the choice is CP (or a
+larger cap) vs dropping the calls past the cap.
