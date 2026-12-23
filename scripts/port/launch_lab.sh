@@ -14,7 +14,7 @@
 # Only qsub, file writes and HTTP status calls: fine from the login node.
 #
 # Defaults (docs/port/README.md "Defaults and opt-outs"): the new stack. With no switch set a run is
-#   TRAINER_BACKEND=platoon      platoon frontend + miles-tinker Trainer on lent pool nodes
+#   TRAINER_BACKEND=platoon      the Trainer (platoon algorithm + miles-tinker engine) on lent pool nodes
 #   DISPATCH_AGENT_KIND=external the external Harbor LabAgent (src/agents/lab_openhands_agent.py, MSL_EXT_VENV)
 #   EXPERIENCE=1 + RUN_CONFIG    the experience service; credit, loss norm (experiment), version shift (-1), batch,
 #                                steps, lr, KL come from the run config (configs/runs/<name>.yaml; required)
@@ -25,14 +25,14 @@
 # miles-tinker cannot push LoRA adapters to lent engines, so TRAINER_BACKEND=platoon is refused; set
 # TRAINER_BACKEND=miles (never switched silently).
 #
-# Trainer backend: TRAINER_BACKEND=miles (opt-out: scripts/trainer.sh, MILES; the client's weight watcher swaps each
+# Trainer: TRAINER_KIND (alias TRAINER_BACKEND)=miles (opt-out: scripts/trainer.sh, MILES; the client's weight watcher swaps each
 # LATEST into the pool) or platoon (default; docs/port/platoon-lend.md: the pool's LEND_NODES (default: all) are lent to the run
-# id BACKEND_RUN_ID (default msl-backend-$NAME) with `pool.sh lend`; a miles-tinker backend in external mode trains and
+# id BACKEND_RUN_ID (default msl-backend-$NAME) with `pool.sh lend`; a trainer engine (miles-tinker) in external mode trains and
 # pushes disk-delta weights into those engines; the client runs NO weight watcher and its forwarder routes to the lent
 # engines only (FWD_INCLUDE_LENT_TO). The pool spec needs "msl": {"single_key": true}. The trainer job is
-# BACKEND_SCRIPT (default scripts/port/backend.pbs: backend + platoon frontend + HF exporter, docs/port/platoon-c3.md;
+# BACKEND_SCRIPT (default scripts/port/backend.pbs: the Trainer: miles-tinker engine + platoon algorithm + HF exporter, docs/port/platoon-c3.md;
 # "none": lend and client only). `stop` returns the lent nodes (unlend: base policy reloaded and verified). A trainer run dir is
-# tied to one backend (<trainer run>/BACKEND): switching backends on one run is refused.
+# tied to one trainer (<trainer run>/BACKEND): switching trainers on one run is refused.
 #
 # Required:  POOL_SPEC=<pool.json> (port/pool)   Optional: HPCSB_FLEET_SPEC=<fleet.json> (port/sandbox; unset = the
 # client node's own pods, i.e. at most ~ its 32 cores of sandboxes)
@@ -72,10 +72,16 @@ log() { echo "[launch_lab $(date +%H:%M:%S)] $*"; }
 # --- defaults and opt-outs (see the header) -------------------------------------------------------------------------
 # *_FROM records where each value came from ("default" or "set") for dry-run and the refusals.
 from_of() { if [ -n "${!1:-}" ]; then echo set; else echo default; fi; }
+# TRAINER_KIND (platoon | miles) selects the Trainer; TRAINER_BACKEND is its accepted alias (older scripts, launch states).
+# Internally (and in the launch state) the value is kept as TRAINER_BACKEND.
+if [ -n "${TRAINER_KIND:-}" ] && [ -n "${TRAINER_BACKEND:-}" ] && [ "$TRAINER_KIND" != "$TRAINER_BACKEND" ]; then
+  log "TRAINER_KIND=$TRAINER_KIND and its alias TRAINER_BACKEND=$TRAINER_BACKEND disagree: set one"; exit 2
+fi
+TRAINER_BACKEND="${TRAINER_KIND:-${TRAINER_BACKEND:-}}"
 TRAINER_BACKEND_FROM=$(from_of TRAINER_BACKEND); DISPATCH_AGENT_KIND_FROM=$(from_of DISPATCH_AGENT_KIND)
 EXPERIENCE_FROM=$(from_of EXPERIENCE); CAPTURE_FROM=$(from_of CAPTURE)
 TRAINER_BACKEND="${TRAINER_BACKEND:-platoon}"
-case "$TRAINER_BACKEND" in miles|platoon) ;; *) log "TRAINER_BACKEND must be miles or platoon (got $TRAINER_BACKEND)"; exit 2 ;; esac
+case "$TRAINER_BACKEND" in miles|platoon) ;; *) log "TRAINER_KIND (alias TRAINER_BACKEND) must be miles or platoon (got $TRAINER_BACKEND)"; exit 2 ;; esac
 if [ "$TRAINER_BACKEND" = platoon ]; then
   DISPATCH_AGENT_KIND="${DISPATCH_AGENT_KIND:-external}"; EXPERIENCE="${EXPERIENCE:-1}"
 else
@@ -86,9 +92,10 @@ case "$EXPERIENCE" in 0|1) ;; *) log "EXPERIENCE must be 0 or 1 (got $EXPERIENCE
 # The forwarder's spool: the old path trains from it (CAPTURE=1); the experience path never reads it, so it is off there
 # unless asked for (CAPTURE=1: the shadow spool, deprecated).
 if [ "$EXPERIENCE" = 1 ]; then CAPTURE="${CAPTURE:-0}"; else CAPTURE="${CAPTURE:-1}"; fi
-export TRAINER_BACKEND DISPATCH_AGENT_KIND EXPERIENCE CAPTURE
+TRAINER_KIND="$TRAINER_BACKEND"
+export TRAINER_KIND TRAINER_BACKEND DISPATCH_AGENT_KIND EXPERIENCE CAPTURE
 BACKEND_RUN_ID="${BACKEND_RUN_ID:-msl-backend-${NAME}}"
-# Longest trainable segment, the same on both backends (C4 A/B): the platoon backend trains at context parallel 1, so
+# Longest trainable segment, the same on both trainers (C4 A/B): the trainer engine trains at context parallel 1, so
 # 131072 tokens per GPU is its longest datum; the MILES trainer (CP2) could take 160000 (scripts/trainer.sh's own
 # default), but launch_lab caps it to the same 131072 so neither run sees segments the other drops.
 SPOOL_MAX_TOKENS_DEFAULT=131072
@@ -149,7 +156,7 @@ unlend_nodes() {
   log "unlend: nodes lent to ${BACKEND_RUN_ID} back to the pool (base policy reloaded + verified)"
   pool_ctl unlend --to "$BACKEND_RUN_ID" --run-dir "${S}/${TRAINER_RUN}" >/dev/null
 }
-# The miles-tinker backend + platoon frontend job (scripts/port/backend.pbs, docs/port/platoon-c3.md). It gets the
+# The Trainer job (miles-tinker engine + platoon algorithm; scripts/port/backend.pbs, docs/port/platoon-c3.md). It gets the
 # trainer's spool / credit settings exactly as submit_trainer passes them to the MILES trainer. BACKEND_SCRIPT=none:
 # no trainer job (lend + client only; the lent engines serve the base).
 start_backend() {
@@ -160,7 +167,7 @@ start_backend() {
     return 0
   fi
   [ -f "$script" ] || { log "BACKEND_SCRIPT $script not found"; return 1; }
-  # the experience path's settings are in its run config: no SPOOL_LAB_* reaches its frontend (it refuses them)
+  # the experience path's settings are in its run config: no SPOOL_LAB_* reaches its trainer algorithm (it refuses them)
   local unset_lab=()
   if [ "${EXPERIENCE:-0}" = 1 ]; then for v in $(compgen -e | grep '^SPOOL_LAB_' || true); do unset_lab+=(-u "$v"); done; fi
   TRAINER_JOB=$(env "${unset_lab[@]}" ROLLOUT_JSON="${S}/${TRAINER_RUN}/rollout.json" BACKEND_RUN_ID="$BACKEND_RUN_ID" RUN_NAME="$TRAINER_RUN" \
@@ -173,12 +180,12 @@ start_backend() {
     SPOOL_LOSS_NORM="${SPOOL_LOSS_NORM:-experiment}" SPOOL_VERSION_SHIFT="${SPOOL_VERSION_SHIFT:--1}" \
     ${SEED:+SEED="$SEED"} \
     qsub -N "$TRAINER_RUN" -j oe -o logs/ -P "$PROJECT" -q "$QUEUE" -V -v RTYPE=rt_HF -l select=1 -l walltime="$WALLTIME" "$script")
-  log "trainer (miles-tinker backend + platoon frontend) ${TRAINER_JOB}"
+  log "Trainer (miles-tinker engine + platoon algorithm) ${TRAINER_JOB}"
 }
 # --- EXPERIENCE=1 (default; docs/agents/EXPERIENCE_AND_CREDIT.md): the experience service replaces the spool ---------
 # The service (its own always-on rt_HC job over EXPERIENCE_STORE; started if not up) gets the run rollout-$NAME; the
 # external agent (DISPATCH_AGENT_KIND=external) streams its calls there and the Harbor plugin posts outcomes; the
-# backend job runs src.experience.frontend (ExperienceWorkflow + the run config's credit estimator, `credit: lab` =
+# Trainer job runs src.experience.frontend (ExperienceWorkflow + the run config's credit estimator, `credit: lab` =
 # LabCreditEstimator) as FRONTEND_CMD.
 EXP_PY="${EXPERIENCE_PY:-/home/aci18914wh/hf-dev/train/platoon-msl-venv/bin/python}"
 EXP_STORE="${EXPERIENCE_STORE:-/groups/gai51740/aci18914wh/msl/experience/${NAME}}"
@@ -208,8 +215,8 @@ require_full_ft_for_lent_pool() {
   local why
   why=$(lora_reason)
   [ -n "$why" ] || return 0
-  log "REFUSED: this is a LoRA run ($why) and TRAINER_BACKEND=platoon ($TRAINER_BACKEND_FROM): the miles-tinker" \
-      "Trainer cannot push LoRA adapters to lent engines (yet: LoRA lending is in progress). Set TRAINER_BACKEND=miles" \
+  log "REFUSED: this is a LoRA run ($why) and TRAINER_KIND=platoon ($TRAINER_BACKEND_FROM): the miles-tinker" \
+      "Trainer cannot push LoRA adapters to lent engines (yet: LoRA lending is in progress). Set TRAINER_KIND=miles (or its alias TRAINER_BACKEND=miles)" \
       "(the MILES trainer + weight watcher, installed agent, spool) for LoRA runs; the launcher does not switch it for you."
   return 1
 }
@@ -221,12 +228,12 @@ check_stack() {
   require_full_ft_for_lent_pool || return 1
   if [ "$TRAINER_BACKEND" = platoon ]; then
     python3 -c 'import json,sys; sys.exit(0 if (json.load(open(sys.argv[1])).get("msl") or {}).get("single_key") else 1)' "$POOL_SPEC" \
-      || { log "TRAINER_BACKEND=platoon ($TRAINER_BACKEND_FROM) needs a pool spec with \"msl\": {\"single_key\": true} (miles sends one key); POOL_SPEC=$POOL_SPEC has none (or opt out: TRAINER_BACKEND=miles)"; return 1; }
+      || { log "TRAINER_KIND=platoon ($TRAINER_BACKEND_FROM) needs a pool spec with \"msl\": {\"single_key\": true} (miles sends one key); POOL_SPEC=$POOL_SPEC has none (or opt out: TRAINER_KIND=miles (alias TRAINER_BACKEND))"; return 1; }
   fi
   if [ "$EXPERIENCE" = 1 ]; then
-    [ "$TRAINER_BACKEND" = platoon ] || { log "EXPERIENCE=1 needs TRAINER_BACKEND=platoon (TRAINER_BACKEND=miles: set EXPERIENCE=0 too)"; return 1; }
+    [ "$TRAINER_BACKEND" = platoon ] || { log "EXPERIENCE=1 needs TRAINER_KIND=platoon (alias TRAINER_BACKEND; with miles set EXPERIENCE=0 too)"; return 1; }
     [ "$DISPATCH_AGENT_KIND" = external ] || { log "EXPERIENCE=1 needs DISPATCH_AGENT_KIND=external (the installed agent: EXPERIENCE=0)"; return 1; }
-    [ -f "${RUN_CONFIG:-}" ] || { log "the default path (EXPERIENCE=1) needs RUN_CONFIG=configs/runs/<name>.yaml, e.g. configs/runs/labsel1.yaml (docs/agents/EXPERIENCE_AND_CREDIT.md §3.10; got '${RUN_CONFIG:-}'); or opt out: TRAINER_BACKEND=miles"; return 1; }
+    [ -f "${RUN_CONFIG:-}" ] || { log "the default path (EXPERIENCE=1) needs RUN_CONFIG=configs/runs/<name>.yaml, e.g. configs/runs/labsel1.yaml (docs/agents/EXPERIENCE_AND_CREDIT.md §3.10; got '${RUN_CONFIG:-}'); or opt out: TRAINER_KIND=miles (alias TRAINER_BACKEND)"; return 1; }
   fi
   if [ "$DISPATCH_AGENT_KIND" = external ]; then
     local ev="${MSL_EXT_VENV:-$HOME/msl-ext-venv}"
@@ -234,12 +241,12 @@ check_stack() {
   fi
 }
 
-# experience_trainer_env <resolved config>: the backend job's settings from the run config (start and restart-trainer).
+# experience_trainer_env <resolved config>: the Trainer job's settings from the run config (start and restart-trainer).
 experience_trainer_env() {
   local rc
   rc=$(PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.runconfig shell --config "$1") || { log "run config $1 invalid"; return 1; }
   eval "$rc"
-  # the backend job reads KL_COEF; the steps / batch go to its logs and the trainer's NUM_ROLLOUT, from the config
+  # the Trainer job reads KL_COEF; the steps / batch go to its logs and the trainer's NUM_ROLLOUT, from the config
   export KL_COEF NUM_ROLLOUT="$RC_STEPS" GLOBAL_BATCH_SIZE="$RC_BATCH" ROLLOUT_BATCH_SIZE="$RC_BATCH"
   export FRONTEND_CMD="${EXP_PY} -m src.experience.frontend --run-dir \$TRAINER_DIR/backend --config $1"
 }
@@ -263,7 +270,7 @@ start_experience() {
     "$RC_VERSION_SHIFT" "$RC_MAX_STALENESS" "$RC_CRITIC_ONLY" "$RC_READY" "$RC_KINDS")
   tok=$(PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.admin create --store "$EXP_STORE" --run "$ROLLOUT_RUN" --config "$cfg") \
     || { log "experience run $ROLLOUT_RUN not created"; return 1; }
-  # the resolved run config, recorded in the run dirs: what the frontend reads
+  # the resolved run config, recorded in the run dirs: what the trainer algorithm reads
   mkdir -p "${S}/${ROLLOUT_RUN}" "${S}/${TRAINER_RUN}"
   RESOLVED_CONFIG="${S}/${TRAINER_RUN}/run-config.yaml"
   PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.runconfig resolve --config "$RUN_CONFIG" --out "$RESOLVED_CONFIG" \
@@ -280,7 +287,7 @@ start_experience() {
 check_backend_marker() {
   local m="${S}/${TRAINER_RUN}/BACKEND"
   if [ -s "$m" ] && [ "$(cat "$m")" != "$TRAINER_BACKEND" ]; then
-    log "${S}/${TRAINER_RUN} belongs to TRAINER_BACKEND=$(cat "$m"), not $TRAINER_BACKEND: one run never has two trainers (use another NAME)"
+    log "${S}/${TRAINER_RUN} belongs to TRAINER_KIND=$(cat "$m"), not $TRAINER_BACKEND: one run never has two trainers (use another NAME)"
     return 1
   fi
 }
@@ -290,7 +297,7 @@ check_backend_marker() {
 dry_run() {
   local ok=0
   echo "launch_lab dry-run: NAME=$NAME (runs $ROLLOUT_RUN, $TRAINER_RUN)"
-  echo "  TRAINER_BACKEND=$TRAINER_BACKEND ($TRAINER_BACKEND_FROM)"
+  echo "  TRAINER_KIND=$TRAINER_BACKEND ($TRAINER_BACKEND_FROM; alias TRAINER_BACKEND)"
   echo "  DISPATCH_AGENT_KIND=$DISPATCH_AGENT_KIND ($DISPATCH_AGENT_KIND_FROM)"
   echo "  EXPERIENCE=$EXPERIENCE ($EXPERIENCE_FROM)"
   echo "  CAPTURE=$CAPTURE ($CAPTURE_FROM)"
@@ -298,13 +305,13 @@ dry_run() {
   echo "  HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-}${HPCSB_FLEET_SPEC_GPU:+ HPCSB_FLEET_SPEC_GPU=$HPCSB_FLEET_SPEC_GPU}"
   echo "  LORA=$(lora_reason)"
   if [ "$TRAINER_BACKEND" = platoon ]; then
-    echo "  trainer job: ${BACKEND_SCRIPT:-scripts/port/backend.pbs} (miles-tinker backend + platoon frontend) on lent nodes ${LEND_NODES:-all} -> $BACKEND_RUN_ID; no weight watcher"
+    echo "  trainer job: ${BACKEND_SCRIPT:-scripts/port/backend.pbs} (Trainer: miles-tinker engine + platoon algorithm) on lent nodes ${LEND_NODES:-all} -> $BACKEND_RUN_ID; no weight watcher"
   else
     echo "  trainer job: scripts/trainer.sh (MILES); weight watcher LATEST -> pool"
   fi
   if [ "$EXPERIENCE" = 1 ]; then
     echo "  RUN_CONFIG=${RUN_CONFIG:-}"
-    echo "  frontend: src.experience.frontend (ExperienceWorkflow) on the experience service (store $EXP_STORE)"
+    echo "  trainer algorithm: src.experience.frontend (ExperienceWorkflow) on the experience service (store $EXP_STORE)"
     if [ -f "${RUN_CONFIG:-}" ] && [ -x "$EXP_PY" ]; then
       PYTHONPATH="$REPO" "$EXP_PY" - "$RUN_CONFIG" <<'PY' || ok=1
 import sys
@@ -325,7 +332,7 @@ PY
       echo "  (run config not parsed: EXPERIENCE_PY $EXP_PY missing)"
     fi
   elif [ "$TRAINER_BACKEND" = platoon ]; then
-    echo "  frontend: src.platoon_spool.frontend (SpoolWorkflow, deprecated) on the spool; SPOOL_LOSS_NORM=${SPOOL_LOSS_NORM:-experiment} SPOOL_VERSION_SHIFT=${SPOOL_VERSION_SHIFT:--1}"
+    echo "  trainer algorithm: src.platoon_spool.frontend (SpoolWorkflow, deprecated) on the spool; SPOOL_LOSS_NORM=${SPOOL_LOSS_NORM:-experiment} SPOOL_VERSION_SHIFT=${SPOOL_VERSION_SHIFT:--1}"
   fi
   check_stack || ok=1
   check_backend_marker || ok=1
@@ -366,7 +373,7 @@ start() {
     FLEET_SPEC="$HPCSB_FLEET_SPEC_GPU" fleet_ctl start --no-wait
   fi
   # A resumed run must serve the trainer's latest weights, not the base as v0 (pool.sh start --from-latest).
-  # (platoon: the engines start on the base; the backend replays its own deltas)
+  # (platoon: the engines start on the base; the trainer engine replays its own deltas)
   local from=()
   [ "$TRAINER_BACKEND" = miles ] && [ -s "$S/trainer-$NAME/LATEST" ] && from=(--from-latest "$S/trainer-$NAME/LATEST")
   log "pool: start ${POOL_SPEC} ${from[*]}"
@@ -385,7 +392,7 @@ start() {
   mkdir -p "${S}/${ROLLOUT_RUN}" "${S}/${TRAINER_RUN}" logs
   echo "$TRAINER_BACKEND" > "${S}/${TRAINER_RUN}/BACKEND"
   # 2. Trainer. miles: unchanged scripts/trainer.sh (reads the client's spool, publishes LATEST). platoon: lend the
-  #    pool nodes first (out of the router, drained, checked), then the backend attaches to them.
+  #    pool nodes first (out of the router, drained, checked), then the trainer engine attaches to them.
   local watch_env=(LATEST_FILE="${S}/${TRAINER_RUN}/LATEST")
   start_experience || exit 1
   if [ "$TRAINER_BACKEND" = platoon ]; then
@@ -487,7 +494,7 @@ stop() {
     qdel "$TRAINER_JOB" 2>/dev/null && log "qdel trainer ${TRAINER_JOB}" || log "trainer ${TRAINER_JOB} not running"
   fi
   if [ "${TRAINER_BACKEND:-miles}" = platoon ]; then
-    # return the lent nodes (the backend's teardown may have done it already: then this is a no-op)
+    # return the lent nodes (the trainer engine's teardown may have done it already: then this is a no-op)
     if [ -n "${TRAINER_JOB:-}" ]; then
       local w=0; while qstat "$TRAINER_JOB" >/dev/null 2>&1 && [ "$w" -lt 600 ]; do sleep 10; w=$((w + 10)); done
     fi
@@ -518,7 +525,7 @@ case "${1:-}" in
              qstat "$TRAINER_JOB" >/dev/null 2>&1 && qstat -x -f "$TRAINER_JOB" | grep -q "job_state = [RQH]" && { log "trainer $TRAINER_JOB still running"; exit 1; }
              mkdir -p "${S}/${TRAINER_RUN}" logs
              if [ "$EXPERIENCE" = 1 ]; then
-               # the experience path's backend: the frontend on the run's resolved config, as `start` submitted it
+               # the experience path's Trainer job: the trainer algorithm on the run's resolved config, as `start` submitted it
                RESOLVED_CONFIG="${RESOLVED_CONFIG:-${S}/${TRAINER_RUN}/run-config.yaml}"
                [ -f "$RESOLVED_CONFIG" ] || { log "no resolved run config at $RESOLVED_CONFIG"; exit 1; }
                experience_trainer_env "$RESOLVED_CONFIG" || exit 1
@@ -542,5 +549,5 @@ case "${1:-}" in
                sleep 300
              done
              log "trainer $TRAINER_JOB ended: stopping client, pool and fleet"; stop --services ;;
-  *) echo "usage: $0 start [--dry-run]|dry-run|status|stop [--drain] [--services]|restart-trainer   (env: NAME, POOL_SPEC, HPCSB_FLEET_SPEC, RUN_CONFIG, ROUNDS_IN_FLIGHT, TRAINER_BACKEND, DISPATCH_AGENT_KIND, EXPERIENCE, CAPTURE, ...)"; exit 2 ;;
+  *) echo "usage: $0 start [--dry-run]|dry-run|status|stop [--drain] [--services]|restart-trainer   (env: NAME, POOL_SPEC, HPCSB_FLEET_SPEC, RUN_CONFIG, ROUNDS_IN_FLIGHT, TRAINER_KIND (alias TRAINER_BACKEND), DISPATCH_AGENT_KIND, EXPERIENCE, CAPTURE, ...)"; exit 2 ;;
 esac

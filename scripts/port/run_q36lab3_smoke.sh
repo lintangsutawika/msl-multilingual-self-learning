@@ -3,7 +3,7 @@
 # 10 rounds in flight, K=M=2, 15-min experiments, update batch 16, 2 steps, every step saved and published.
 #   scripts/port/run_q36lab3_smoke.sh start | status | stop [--drain] [--services] | restart-trainer
 # LoRA: the default stack (miles-tinker Trainer) cannot push LoRA adapters to lent engines; launch_lab.sh refuses it.
-# Run with TRAINER_BACKEND=miles, e.g. TRAINER_BACKEND=miles scripts/port/run_q36lab3_smoke.sh start
+# Run with TRAINER_KIND=miles (alias TRAINER_BACKEND=miles), e.g. TRAINER_KIND=miles scripts/port/run_q36lab3_smoke.sh start
 cd "$(dirname "$0")/../.." || exit 1
 export NAME=${NAME:-q36-lab3-smoke} POOL_SPEC=${POOL_SPEC:-$PWD/configs/pool/msl-pool-q36-lab3-smoke.json} HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-$PWD/configs/sandboxhost/msl-fleet-q36-lab3-smoke.json}
 export ROUNDS_IN_FLIGHT=${ROUNDS_IN_FLIGHT:-10} LAB_K=${LAB_K:-2} LAB_M=${LAB_M:-2} LAB_EXP_MAX_SECONDS=${LAB_EXP_MAX_SECONDS:-900}

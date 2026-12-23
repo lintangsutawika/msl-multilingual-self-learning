@@ -1,13 +1,13 @@
 #!/bin/bash
 #PBS -j oe
 # MSL trainer job for TRAINER_BACKEND=platoon (BACKEND_SCRIPT of scripts/port/launch_lab.sh; docs/port/platoon-c3.md):
-# the miles-tinker BACKEND (harnessforge's backend job, serve_tinker in the miles SIF on this rt_HF node, attached to
-# the pool engines lent in <trainer run>/rollout.json) + the platoon FRONTEND (src/platoon_spool/frontend.py:
-# SpoolWorkflow on the spool) + the HF exporter (hf/step_N, MSL naming). When the frontend ends (NUM_ROLLOUT steps),
+# the trainer ENGINE (miles-tinker) (harnessforge's gateway job, serve_tinker in the miles SIF on this rt_HF node, attached to
+# the pool engines lent in <trainer run>/rollout.json) + the trainer ALGORITHM (platoon) (src/platoon_spool/frontend.py:
+# SpoolWorkflow on the spool) + the HF exporter (hf/step_N, MSL naming). When the trainer algorithm ends (NUM_ROLLOUT steps),
 # or on SIGTERM (qdel / launch_lab.sh stop), everything stops and the lent nodes are returned (pool.sh unlend).
 #
 # Env (launch_lab.sh start_backend): ROLLOUT_JSON TRAINER_DIR BACKEND_RUN_ID SPOOL_DIR POOL_SPEC + the trainer's
-# SPOOL_* / NUM_ROLLOUT / GLOBAL_BATCH_SIZE / LR / KL_COEF. FRONTEND_CMD overrides the frontend (e.g. the parity
+# SPOOL_* / NUM_ROLLOUT / GLOBAL_BATCH_SIZE / LR / KL_COEF. FRONTEND_CMD overrides the trainer algorithm (e.g. the parity
 # harness); NO_UNLEND=1 keeps the nodes lent at the end.
 set -uo pipefail
 REPO="${MSL_REPO:-${PBS_O_WORKDIR:-$(cd "$(dirname "$0")/../.." && pwd)}}"
@@ -18,7 +18,7 @@ PLATOON_PY="${PLATOON_PY:-/home/aci18914wh/hf-dev/train/platoon-msl-venv/bin/pyt
 export HF_SRC="${HF_SRC:-/home/aci18914wh/hf-dev/train/harnessforge-main/src}"
 export SPOOL_VERSION_SHIFT="${SPOOL_VERSION_SHIFT:--1}" SPOOL_LOSS_NORM="${SPOOL_LOSS_NORM:-experiment}"
 BK="$TRAINER_DIR/backend"
-log() { echo "[backend $(date +%H:%M:%S)] $*" | tee -a "$TRAINER_DIR/backend.log"; }
+log() { echo "[trainer $(date +%H:%M:%S)] $*" | tee -a "$TRAINER_DIR/backend.log"; }
 mkdir -p "$TRAINER_DIR"
 log "job ${PBS_JOBID:-local} on $(hostname); repo $REPO; run $BACKEND_RUN_ID"
 PYTHONPATH="$REPO" "$HOSTPY" -m src.platoon_spool.backend config --rollout-json "$ROLLOUT_JSON" --trainer-dir "$TRAINER_DIR" \
@@ -38,7 +38,7 @@ for i in $(seq 720); do
 done
 rc=1
 if [ "$(status)" = ready ]; then
-  log "backend ready: $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$BK/gateway.json")"
+  log "trainer engine ready: $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$BK/gateway.json")"
   if [ "${EXPORT:-1}" = 1 ]; then
     ARGV=$(PYTHONPATH="$REPO:$HF_SRC" "$HOSTPY" -m src.platoon_spool.backend exporter-argv --run-dir "$BK" --out "$TRAINER_DIR/hf")
     python3 -c 'import json,os,sys; a=json.loads(sys.argv[1]); os.execvp(a[0], a)' "$ARGV" >> "$TRAINER_DIR/export.log" 2>&1 &
@@ -50,11 +50,11 @@ if [ "$(status)" = ready ]; then
     "$PLATOON_PY" -m src.platoon_spool.frontend --run-dir "$BK" >> "$TRAINER_DIR/frontend.log" 2>&1 &
   fi
   FRONT=$!
-  # wait returns early on a trapped signal: wait again until the frontend is really gone
+  # wait returns early on a trapped signal: wait again until the trainer algorithm is really gone
   while kill -0 "$FRONT" 2>/dev/null; do wait "$FRONT"; rc=$?; done
-  log "frontend exited rc=$rc"
+  log "trainer algorithm exited rc=$rc"
 else
-  log "backend never became ready (status $(status)); see $BK/logs/gateway*.log"
+  log "trainer engine never became ready (status $(status)); see $BK/logs/gateway*.log"
 fi
 FRONT=""
 if [ -n "$EXPORTER" ]; then
@@ -66,7 +66,7 @@ fi
 touch "$BK/STOP"
 for i in $(seq 90); do kill -0 "$GW" 2>/dev/null || break; sleep 10; done
 kill -TERM "$GW" 2>/dev/null
-log "backend job stopped"
+log "Trainer job stopped"
 if [ "${NO_UNLEND:-0}" != 1 ] && [ -n "${POOL_SPEC:-}" ]; then
   POOL_SPEC="$POOL_SPEC" bash scripts/port/pool.sh unlend --to "$BACKEND_RUN_ID" --run-dir "$TRAINER_DIR" >/dev/null 2>>"$TRAINER_DIR/backend.log" \
     && log "unlent: nodes returned to the pool" || log "unlend FAILED: retry POOL_SPEC=$POOL_SPEC scripts/port/pool.sh unlend --to $BACKEND_RUN_ID --run-dir $TRAINER_DIR"

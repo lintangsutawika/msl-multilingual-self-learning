@@ -33,9 +33,16 @@ forwarder, the weight watcher, the dispatcher and every hpc-sandbox pod. That ca
 
 ## Defaults and opt-outs
 
+Naming: the **Trainer** is one component of two parts, the **trainer algorithm** (platoon: ExperienceWorkflow,
+credit estimators such as LabCredit and ContextDistill, TrainStep / stale filter, run config) and the **trainer
+engine** (miles-tinker: Tinker API, Megatron, exporter). Older code, file names and logs call them **frontend** and
+**backend** (`src/experience/frontend.py`, `scripts/port/backend.pbs`, `BACKEND_RUN_ID`, `<trainer run>/backend/`,
+`frontend.log`); `TRAINER_KIND` is the launcher switch, `TRAINER_BACKEND` its accepted alias.
+
+
 The new stack is the **default** (validated as C4 arm B, `scripts/experience/c4_arm.sh B`, `configs/runs/c4-B.yaml`).
 With no switch set, the training launchers (`scripts/port/launch_lab.sh`, `run_labsel.sh`, `run_labsel_smoke.sh`,
-`run_labsel_mixed_smoke.sh`) run the platoon frontend + miles-tinker Trainer on lent pool nodes, the external Harbor
+`run_labsel_mixed_smoke.sh`) run the Trainer (platoon algorithm + miles-tinker engine) on lent pool nodes, the external Harbor
 LabAgent, the experience service with `credit: lab` (`LabCreditEstimator`) and the per-experiment loss norm, all from a
 run config. The lab evals (`eval_lite_lab.sh`, `eval_full.sh`) run the external LabAgent with token capture off and no
 forwarder spool. Check what a launch resolves to without submitting anything:
@@ -47,44 +54,44 @@ DRY_RUN=1 scripts/port/eval_lite_lab.sh <eval name> base 0
 
 | Switch | Old default | New default | Opt-out |
 |---|---|---|---|
-| `TRAINER_BACKEND` | `miles` (MILES `scripts/trainer.sh` + weight watcher) | `platoon` (`scripts/port/backend.pbs`: miles-tinker Trainer + platoon frontend on lent nodes; pool spec needs `"msl": {"single_key": true}`) | `TRAINER_BACKEND=miles` |
-| `DISPATCH_AGENT_KIND` (training) | `installed` (in-sandbox lab runner) | `external` (`src/agents/lab_openhands_agent.py:LabAgent`, `MSL_EXT_VENV`) | `installed`; defaults to it under `TRAINER_BACKEND=miles` |
-| `EXPERIENCE` | `0` (forwarder spool -> `SpoolWorkflow` / MILES spool reader) | `1` (experience service -> `ExperienceWorkflow`) | `0`; defaults to it under `TRAINER_BACKEND=miles` |
+| `TRAINER_KIND` | `miles` (MILES `scripts/trainer.sh` + weight watcher) | `platoon` (`scripts/port/backend.pbs`: the Trainer: miles-tinker engine + platoon algorithm on lent nodes; pool spec needs `"msl": {"single_key": true}`) | `TRAINER_KIND=miles` |
+| `DISPATCH_AGENT_KIND` (training) | `installed` (in-sandbox lab runner) | `external` (`src/agents/lab_openhands_agent.py:LabAgent`, `MSL_EXT_VENV`) | `installed`; defaults to it under `TRAINER_KIND=miles` |
+| `EXPERIENCE` | `0` (forwarder spool -> `SpoolWorkflow` / MILES spool reader) | `1` (experience service -> `ExperienceWorkflow`) | `0`; defaults to it under `TRAINER_KIND=miles` |
 | `RUN_CONFIG` | - (settings in `SPOOL_*` / trainer env) | **required** on the default path; `run_labsel.sh`: `configs/runs/labsel1.yaml`, smokes: `configs/runs/labsel-smoke.yaml` | - (the old path reads the env) |
 | credit | `SPOOL_REWARD=lab_accum` + `SPOOL_LAB_*` (engine in the trainer) | run config `credit: lab` (`LabCreditEstimator`); `engine` / `fixed` selectable in the config | `credit.estimator: engine` in the config, or the old path |
-| loss norm | `SPOOL_LOSS_NORM` (platoon spool path: `experiment`) | run config `trainer.loss_norm: experiment` (the frontend sets `PLATOON_EXPERIMENT_NORM=1`) | `loss_norm: platoon` in the config |
+| loss norm | `SPOOL_LOSS_NORM` (platoon spool path: `experiment`) | run config `trainer.loss_norm: experiment` (the trainer algorithm sets `PLATOON_EXPERIMENT_NORM=1`) | `loss_norm: platoon` in the config |
 | version shift | `SPOOL_VERSION_SHIFT` (must be -1 under miles-tinker) | run config `trainer.version_shift: -1` | - |
 | `CAPTURE` (forwarder spool) | `1` | `0` on the experience path (it never reads the spool) | `CAPTURE=1` (shadow spool); stays `1` on the old path |
 | lab evals `DISPATCH_AGENT_KIND` | `installed` | `external`, `DISPATCH_EXT_TOKENS=off`, `CAPTURE=0` | `DISPATCH_AGENT_KIND=installed` (then `CAPTURE` defaults to 1, as before); `DISPATCH_EXT_TOKENS=on` / `CAPTURE=1` when asked for |
 
-`TRAINER_BACKEND=miles` alone gives the whole old path (installed agent, spool, MILES trainer, the `SPOOL_*`
-environment). Any switch can still be set on its own: e.g. C4 arm A is `TRAINER_BACKEND=platoon
+`TRAINER_KIND=miles` alone gives the whole old path (installed agent, spool, MILES trainer, the `SPOOL_*`
+environment). Any switch can still be set on its own: e.g. C4 arm A is `TRAINER_KIND=platoon
 DISPATCH_AGENT_KIND=installed EXPERIENCE=0` (spool -> `SpoolWorkflow`). Unchanged: single-agent (non-lab) OpenHands
 evals (`eval_lite.sh`, ...) and the Claude Code evals (`eval_lite_cc.sh`); the dispatcher's own fallback for a bare
 invocation stays `installed` (the launchers always pass the kind).
 
 **LoRA exception.** miles-tinker cannot push LoRA adapters to lent engines. A LoRA run (`LORA_RANK`, a `*_lora`
 `MEGATRON_MODEL_TYPE`, or a pool spec with `"msl": {"lora": true}` / `engine_args` `enable-lora`: the 35B configs,
-`run_q36*.sh`) is **refused** on the default path with a message to set `TRAINER_BACKEND=miles`; the launcher never
-switches it silently. Run them as `TRAINER_BACKEND=miles scripts/port/run_q36lab3.sh start`.
+`run_q36*.sh`) is **refused** on the default path with a message to set `TRAINER_KIND=miles`; the launcher never
+switches it silently. Run them as `TRAINER_KIND=miles scripts/port/run_q36lab3.sh start`.
 This guard is temporary and lives in one function, `require_full_ft_for_lent_pool()` in `launch_lab.sh`
 (TODO: LoRA lending): LoRA adapter push from miles-tinker into lent SGLang engines is being built separately, and the
 default switch is meant to merge together with it, after which the guard is removed or relaxed.
 
 Other launchers on `launch_lab.sh` (`run_lab1-3.sh`, `run_accum*.sh`) have no single-key pool or run config: on the
-default path they are refused with that message; run them with `TRAINER_BACKEND=miles`.
+default path they are refused with that message; run them with `TRAINER_KIND=miles`.
 
 **Open decision:** `configs/runs/labsel1.yaml` `trainer.batch_experiences` is 49 (= labsel's 128 segments / ~2.6
 segments per experiment, C4 arm B's equivalence); 35 is the alternative. Marked in the file.
 
 **Deprecated (kept working, to be removed in a later PR once the default path has a full labsel run behind it):**
-- `SpoolWorkflow` / `TrialWorkflow` (`src/platoon_spool/workflow.py`) and the env-driven platoon frontend
+- `SpoolWorkflow` / `TrialWorkflow` (`src/platoon_spool/workflow.py`) and the env-driven trainer algorithm
   (`src/platoon_spool/frontend.py`): the `EXPERIENCE=0` platoon path;
 - the forwarder spool (`CAPTURE=1` / `CAPTURE_DIR`), including the shadow spool next to the experience service;
 - the `SPOOL_LAB_*` environment (and `SPOOL_SOURCE`, `SPOOL_VERSION_SHIFT`, `SPOOL_LOSS_NORM` outside a run config):
   replaced by the run config; `runconfig.from_env` stays as the converter for replays of old runs.
 Removal order: (1) the shadow spool and `SPOOL_SOURCE=spool` once nothing compares against it; (2) `SpoolWorkflow` and
-the env frontend; (3) `SPOOL_LAB_*` with the MILES path itself, once LoRA has a path on the new stack.
+the env trainer algorithm; (3) `SPOOL_LAB_*` with the MILES path itself, once LoRA has a path on the new stack.
 
 ## Order of operations
 
@@ -202,25 +209,25 @@ ran the command, so a phase-2 experiment validating a phase-1 directory's file c
 ## KL to the reference on the platoon port (C2)
 
 MSL's miles trainer adds `--use-kl-loss --kl-loss-coef 0.01 --kl-loss-type low_var_kl` (9B, `KL_COEF` in
-`scripts/trainer.sh`). On the platoon port the **backend** (miles-tinker: Tinker API server + Megatron trainer +
-weight push) provides it in full fine-tuning mode, and the **frontend** (platoon) supplies the per-token weights:
+`scripts/trainer.sh`). On the platoon port the **trainer engine** (miles-tinker: Tinker API server + Megatron trainer +
+weight push) provides it in full fine-tuning mode, and the **trainer algorithm** (platoon) supplies the per-token weights:
 
-- Backend: `~/hf-dev/train/miles-tinker-msl`, branch `msl-kl` (the deployed `miles-tinker-dppo` tree + KL).
+- Trainer engine: `~/hf-dev/train/miles-tinker-msl`, branch `msl-kl` (the deployed `miles-tinker-dppo` tree + KL).
   Flags `--tinker-kl-coef 0.01 --tinker-kl-type low_var_kl` (through MHO's harnessforge, `gateway.extra_args`;
-  "gateway" is MHO's name for the backend job). The starting weights stay in pinned CPU memory and are swapped in for
+  "gateway" is MHO's name for the Trainer job). The starting weights stay in pinned CPU memory and are swapped in for
   one forward-only pass per `forward_backward`; each loss but `cross_entropy` adds
   `coef * sum_t w_t * low_var_kl_t`, with `w_t` = the datum's `loss_fn_inputs["weights"]`. Metrics: `kl:sum`,
   `kl_token_sum:sum`, `kl_tokens:sum` per request, `kl_ref/{passes,time_s,swap_time_s}` per optim step.
-- Frontend: platoon does not send `weights` with policy-gradient losses, and the backend refuses a KL request
+- Trainer algorithm: platoon does not send `weights` with policy-gradient losses, and the trainer engine refuses a KL request
   without them. `platoon-kl-weights.patch` (superseded by `platoon-loss-weights.patch`, see below) sends
   `weights = action mask * advantage scale` when `PLATOON_SEND_LOSS_WEIGHTS=1`, so the penalty is normalized like the
   policy-gradient term, as miles reduces both with the same `sum_of_sample_mean`. Depth-weighting transforms are not
   reflected in the weights.
 - Checked 2026-12-18: on the Qwen3.5-4B smoke, KL was 0 at step 0 and > 0 after updates. The ref pass added about 30-45 %
-  to the backend's fwd/bwd time on the 9B. Qwen3.5-9B with KL on fits 128k tokens at TP4, CP1 (4 GPUs, DP1, peak
+  to the trainer engine's fwd/bwd time on the 9B. Qwen3.5-9B with KL on fits 128k tokens at TP4, CP1 (4 GPUs, DP1, peak
   about 131 GB per GPU). TP2 fits 64k but not 128k.
 
-## Loss normalization parity (frontend, `SPOOL_LOSS_NORM`)
+## Loss normalization parity (trainer algorithm, `SPOOL_LOSS_NORM`)
 
 MSL's miles trainer reduces the loss per experiment: each segment's token sum is divided by its experiment's
 trained tokens in the batch (`rollout_id` = experiment, miles' `rollout_mask_sums`) and the batch by the global
@@ -231,8 +238,8 @@ action tokens instead.
   and `advantages = A * weights`. G = `SPOOL_NORM_BATCH` (default 128, MSL's `GLOBAL_BATCH_SIZE`); a step's
   batch is the first G claims of its ready list, i.e. MSL's batch when platoon trains `batch_size: G` datums per
   step.
-- The frontend must send the datums as they are: apply `platoon-loss-weights.patch` and set
-  `PLATOON_PRENORMALIZED_DATUMS=1` (the workflow refuses to start otherwise). The backend's KL term
+- The trainer algorithm must send the datums as they are: apply `platoon-loss-weights.patch` and set
+  `PLATOON_PRENORMALIZED_DATUMS=1` (the workflow refuses to start otherwise). The trainer engine's KL term
   (`--tinker-kl-coef`) reads the same weights. The patch also keeps `PLATOON_SEND_LOSS_WEIGHTS=1` (platoon's own
   normalization, sent as weights for the KL term) and supersedes `platoon-kl-weights.patch`.
 - Parity: `tests/accum/test_platoon_norm.py` (weights against the MILES adapter's batch and rollout ids) and, in

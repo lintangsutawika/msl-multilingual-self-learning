@@ -1,15 +1,15 @@
-# Lending MSL pool nodes to a miles-tinker backend (port step C1b)
+# Lending MSL pool nodes to a trainer engine (miles-tinker) (port step C1b)
 
 Context: the platoon port (design study: `platoon_port_design.md`, section 3 and C3 of section 6). With
 `TRAINER_BACKEND=platoon` the MILES trainer (`scripts/trainer.sh`) and the client's weight watcher are replaced by a
-miles-tinker backend in **external mode**: it attaches to engines of MSL's own SGLang pool
+trainer engine (miles-tinker) in **external mode**: it attaches to engines of MSL's own SGLang pool
 (`--rollout-external --rollout-external-engine-addrs`) and pushes disk-delta weights into them. MSL's rollout side is
 unchanged: the forwarder keeps routing the lab agents' calls, now to the engines lent to its own run, and records the
 version each engine reports.
 
-Names: **miles-tinker** (Tinker API server + Megatron trainer + weight push to the lent engines) is the **backend**;
-**platoon** (the trainer client) is the **frontend**; MSL's dispatcher, forwarder and spool are the rollout side. Nodes
-are lent "to the run's backend". (MHO/harnessforge call the backend job the "gateway", e.g. `harnessforge.train.gateway`.)
+Names: **miles-tinker** (Tinker API server + Megatron trainer + weight push to the lent engines) is the **trainer engine**;
+**platoon** (the trainer client) is the **trainer algorithm**; MSL's dispatcher, forwarder and spool are the rollout side. Nodes
+are lent "to the run's trainer engine". (MHO/harnessforge call the Trainer job the "gateway", e.g. `harnessforge.train.gateway`.)
 
 This is the same mechanism harnessforge/MHO uses (`harnessforge/docs/train.md`, "External mode" and "Lending pool
 nodes to a trainer"); this page covers MSL's parts.
@@ -38,7 +38,7 @@ repo can be lent; no separate pool-tooling copy is needed.
 Both SIFs carry the same SGLang, byte for byte (all 3,618 `.py` files under `/sgl-workspace/sglang/python/sglang`
 hash-equal; 0.5.20.dev56+g3283911, sglang-router 0.3.2, `/pull_weights` present). `miles.sif` is built *from*
 `miles_latest.sif` (its label: `deffile.from: .../miles_latest.sif`), so the engines run the same server code either
-way. MSL keeps `miles.sif` so its evals and runs stay on one image. The disk-delta endpoints the backend calls
+way. MSL keeps `miles.sif` so its evals and runs stay on one image. The disk-delta endpoints the trainer engine calls
 (`/pull_weights`, `/pause_generation`, `/flush_cache`, `/update_weights_from_disk`, `/continue_generation`) are all in it.
 
 ## Keys
@@ -68,7 +68,7 @@ So:
 sends the key only in its health probes (`external_engines.py:120`, `server_cell.py:177`). `SGLangApiClient` (server_info,
 pull_weights, pause/continue, flush_cache, update_weights_from_disk, update_weight_version) and the rollout
 `/generate` client send no `Authorization` header, so every one of those calls gets 401 from a keyed engine. The
-backend needs a small miles patch: send `Bearer <sglang_api_key>` on every engine request (the
+trainer engine needs a small miles patch: send `Bearer <sglang_api_key>` on every engine request (the
 `GeneralHttpClientProvider` client's default headers and the rollout HTTP client). It should also read the key from a
 file or env, not argv: `--sglang-api-key <key>` would put it in `ps` and the job log.
 
@@ -88,7 +88,7 @@ scripts/port/pool.sh unlend --to msl-backend-<name> --run-dir /groups/.../runs/t
    another run; fewer than `gpus_per_node / tp` healthy engines per node.
 2. Writes `<run-dir>/engine_restart_policy.json` = the pool's **base** policy with its integer id (`"0"`).
    A lent engine that dies is restarted by its node agent on this file (`on_restart=latest`), never on a later
-   export (the backend replays every delta from the base onto a new engine generation; deltas applied to an
+   export (the trainer engine replays every delta from the base onto a new engine generation; deltas applied to an
    export would be applied twice). Until the replay it reports `"0"`, so the forwarder records its calls as base
    samples (honest; the stale filter drops them).
 3. `SGLangPool.lend`: the lent nodes go into `pool.json` `lent`; node 0's agent drops their engines from the router;
@@ -119,42 +119,42 @@ start: the router never lists lent engines):
 - With no such engine ready, a call fails (502) and `/health` reports the upstream down (the dispatcher holds new
   trials); it never falls back to the router.
 
-**What the engines report, and what the spool records.** The backend's disk-delta sync
+**What the engines report, and what the spool records.** The trainer engine's disk-delta sync
 (`protocols/delta.py:_reload_engines`) calls `/update_weights_from_disk` with `weight_version=str(k)`, `k` the miles
 updater's counter: the first sync only captures the baseline and leaves the engine's `"0"` (`_update_weight_version_if_unset`
 keeps a set version), later syncs set 1, 2, 3, .... SGLang puts it in every response's `metadata.weight_version`; the
 forwarder records it per call (`weight_version_source: "engine"`, `upstream: <engine url>`), exactly as for MSL's own
 pool. SGLang serves a request under one version (the update takes the model writer lock), so the per-call version is
 exact. The fallback (`weight_version_source: "floor"`, response without a version) is the run's `weight_version` file,
-which stays at 0 with no watcher: conservative. Caveat: `k` restarts at 0 when a backend restarts without restoring the
-updater's counter, so versions would go backwards across a backend restart; C3 must carry the counter over (or offset
+which stays at 0 with no watcher: conservative. Caveat: `k` restarts at 0 when a trainer engine restarts without restoring the
+updater's counter, so versions would go backwards across a trainer engine restart; C3 must carry the counter over (or offset
 it) before the stale filter can rely on it.
 
 ## Launcher (`TRAINER_BACKEND=platoon`, the default)
 
-Since `defaults/new-stack` this is the default backend (docs/port/README.md "Defaults and opt-outs"); with it the
+Since `defaults/new-stack` this is the default Trainer (docs/port/README.md "Defaults and opt-outs"); with it the
 launcher also defaults to the external agent and the experience service (`EXPERIENCE=1`, run config required). LoRA
 runs are refused here (miles-tinker cannot push adapters to lent engines): `TRAINER_BACKEND=miles`.
 
 `scripts/port/launch_lab.sh start` (and `run_labsel.sh` / `run_labsel_smoke.sh`, which pass it through):
 
-- refuses a pool spec without `single_key`, and a trainer run dir that belongs to the other backend
+- refuses a pool spec without `single_key`, and a trainer run dir that belongs to the other trainer
   (`<trainer run>/BACKEND`: one run never has two trainers);
-- starts the pool on its spec policy (no `--from-latest`: the backend replays its own deltas);
+- starts the pool on its spec policy (no `--from-latest`: the trainer engine replays its own deltas);
 - `lend`s `LEND_NODES` (default: every node) to `BACKEND_RUN_ID` (default `msl-backend-<NAME>`), `rollout.json` in the
   trainer run dir;
-- the trainer is the backend job: `BACKEND_SCRIPT=<pbs script>` is qsub'd with `ROLLOUT_JSON`, `BACKEND_RUN_ID`,
+- the trainer is the Trainer job: `BACKEND_SCRIPT=<pbs script>` is qsub'd with `ROLLOUT_JSON`, `BACKEND_RUN_ID`,
   `TRAINER_DIR`, `SPOOL_DIR`, `POOL_SPEC`. **Stub until C2/C3**: without it no trainer job is submitted (and no
   auto-stop), the lent engines serve the base;
 - the client gets `FWD_INCLUDE_LENT_TO` and no `LATEST_FILE` (no weight watcher);
-- `stop` waits for the backend job to end (up to 10 min) and unlends; `status` shows `rollout.json` and the lent engines'
+- `stop` waits for the Trainer job to end (up to 10 min) and unlends; `status` shows `rollout.json` and the lent engines'
   versions. `TRAINER_BACKEND=miles` (the opt-out, and the only path for LoRA) is unchanged.
 
 ## Real 1-node test (2026-12-18, passed)
 
 `scripts/port/lend_test.py` in an rt_HC job (3238209) against `configs/pool/msl-pool-9b-lendtest.json` (1 rt_HF node,
 8 TP1 Qwen3.5-9B engines on `miles.sif`, single key), the forwarder in local mode with `FWD_INCLUDE_LENT_TO`. No
-backend job: the version push is simulated with `/update_weight_version`. Log: `/groups/gai51740/aci18914wh/msl/c1b/real.log`.
+Trainer job: the version push is simulated with `/update_weight_version`. Log: `/groups/gai51740/aci18914wh/msl/c1b/real.log`.
 
 | step | result |
 |---|---|

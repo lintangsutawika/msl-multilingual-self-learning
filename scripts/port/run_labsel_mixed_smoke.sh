@@ -8,8 +8,8 @@
 # one makes save_model's multiprocessing socket path exceed AF_UNIX's 108 bytes (labsel-mixed-smoke1 failed so).
 cd "$(dirname "$0")/../.." || exit 1
 # Default stack: the single-key copy of the pool (lent to the miles-tinker Trainer) and the smoke run config
-# (configs/runs/labsel-smoke.yaml); TRAINER_BACKEND=miles: the old path (msl-pool-labsel-mixed-smoke.json, env below).
-export NAME=${NAME:-lsmix-smoke1} POOL_SPEC=${POOL_SPEC:-$PWD/configs/pool/msl-pool-labsel-mixed-smoke$([ "${TRAINER_BACKEND:-platoon}" = platoon ] && echo -plat).json}
+# (configs/runs/labsel-smoke.yaml); TRAINER_KIND=miles (alias TRAINER_BACKEND): the old path (msl-pool-labsel-mixed-smoke.json, env below).
+export NAME=${NAME:-lsmix-smoke1} POOL_SPEC=${POOL_SPEC:-$PWD/configs/pool/msl-pool-labsel-mixed-smoke$([ "${TRAINER_KIND:-${TRAINER_BACKEND:-platoon}}" = platoon ] && echo -plat).json}
 export RUN_CONFIG=${RUN_CONFIG:-$PWD/configs/runs/labsel-smoke.yaml}
 export LAB_MIXED=1 HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-$PWD/configs/sandboxhost/msl-fleet-labsel-mixed-smoke-cpu.json}
 export HPCSB_FLEET_SPEC_GPU=${HPCSB_FLEET_SPEC_GPU:-$PWD/configs/sandboxhost/msl-fleet-labsel-mixed-smoke-gpu.json}

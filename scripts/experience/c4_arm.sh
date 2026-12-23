@@ -1,6 +1,6 @@
 #!/bin/bash
 # E3 / C4 A/B (docs/agents/EXPERIENCE_AND_CREDIT.md §6): 20 Trainer steps of labsel on the same Trainer (miles-tinker,
-# platoon frontend), same tasks, seed and credit settings; arms differ only in the data path:
+# trainer algorithm (platoon)), same tasks, seed and credit settings; arms differ only in the data path:
 #   A  old:   installed lab agent -> forwarder spool -> SpoolWorkflow (+ src/lab_credit at claim time)
 #   B  new (the default stack since defaults/new-stack): external LabAgent -> experience service -> ExperienceWorkflow + credit estimator (EXPERIENCE_CREDIT,
 #             default lab = LabCreditEstimator over the service; engine = todays engine as an estimator)

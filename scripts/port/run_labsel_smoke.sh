@@ -8,9 +8,9 @@ cd "$(dirname "$0")/../.." || exit 1
 # Default stack (as run_labsel.sh): the single-key pool (msl-pool-labsel-smoke-plat.json), its node lent to the
 # miles-tinker Trainer (1 pool node + 1 Trainer node = 2 rt_HF), the external LabAgent, the experience service and the
 # run config configs/runs/labsel-smoke.yaml (3 steps x 8 experiences, as E2). One CPU sandbox fleet (LAB_MIXED=0: the
-# mixed-pool smoke is run_labsel_mixed_smoke.sh). Opt-out: TRAINER_BACKEND=miles (msl-pool-labsel-smoke.json, the
+# mixed-pool smoke is run_labsel_mixed_smoke.sh). Opt-out: TRAINER_KIND=miles (alias TRAINER_BACKEND=miles) (msl-pool-labsel-smoke.json, the
 # MILES trainer, 2 steps x batch 16 from the environment below).
-export NAME=${NAME:-labsel-smoke1} POOL_SPEC=${POOL_SPEC:-$PWD/configs/pool/msl-pool-labsel-smoke$([ "${TRAINER_BACKEND:-platoon}" = platoon ] && echo -plat).json}
+export NAME=${NAME:-labsel-smoke1} POOL_SPEC=${POOL_SPEC:-$PWD/configs/pool/msl-pool-labsel-smoke$([ "${TRAINER_KIND:-${TRAINER_BACKEND:-platoon}}" = platoon ] && echo -plat).json}
 export HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-$PWD/configs/sandboxhost/msl-fleet-labsel-smoke.json} LAB_MIXED=${LAB_MIXED:-0}
 export RUN_CONFIG=${RUN_CONFIG:-$PWD/configs/runs/labsel-smoke.yaml}
 export DISPATCH_TASKS=${DISPATCH_TASKS:-playground-series-s3e12,titanic} LAB_INFLIGHT=${LAB_INFLIGHT:-8} LAB_PER_TASK=${LAB_PER_TASK:-4}

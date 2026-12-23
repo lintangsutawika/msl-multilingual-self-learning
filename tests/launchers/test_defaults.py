@@ -10,7 +10,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 # switches a test must not inherit from the shell that runs pytest
-SCRUB = ("TRAINER_BACKEND", "DISPATCH_AGENT_KIND", "EXPERIENCE", "CAPTURE", "RUN_CONFIG", "POOL_SPEC", "LORA_RANK",
+SCRUB = ("TRAINER_KIND", "TRAINER_BACKEND", "DISPATCH_AGENT_KIND", "EXPERIENCE", "CAPTURE", "RUN_CONFIG", "POOL_SPEC", "LORA_RANK",
          "MEGATRON_MODEL_TYPE", "HPCSB_FLEET_SPEC", "HPCSB_FLEET_SPEC_GPU", "NAME", "DISPATCH_EXT_TOKENS", "DRY_RUN",
          "LAB_MIXED", "LAB_PRESET", "MSL_EXT_VENV", "EXPERIENCE_STORE", "BACKEND_SCRIPT", "LEND_NODES", "MSL_STORE")
 
@@ -35,7 +35,7 @@ def run(cmd, env, **extra):
 
 
 def setting(out, key):
-    m = re.search(rf"^\s*{key}=(\S*)(?: \((\w+)\))?", out, re.M)
+    m = re.search(rf"^\s*{key}=(\S*)(?: \((\w+)[;)])?", out, re.M)
     assert m, f"{key} not in:\n{out}"
     return m.group(1), m.group(2)
 
@@ -44,13 +44,13 @@ def setting(out, key):
 def test_labsel_defaults_to_the_new_stack(env):
     rc, out = run(["scripts/port/run_labsel.sh", "dry-run"], env)
     assert rc == 0, out
-    assert setting(out, "TRAINER_BACKEND") == ("platoon", "default")
+    assert setting(out, "TRAINER_KIND") == ("platoon", "default")
     assert setting(out, "DISPATCH_AGENT_KIND") == ("external", "default")
     assert setting(out, "EXPERIENCE") == ("1", "default")
     assert setting(out, "CAPTURE") == ("0", "default")
     assert setting(out, "POOL_SPEC")[0].endswith("configs/pool/msl-pool-labsel1-plat.json")
     assert setting(out, "RUN_CONFIG")[0].endswith("configs/runs/labsel1.yaml")
-    assert "miles-tinker backend + platoon frontend" in out and "src.experience.frontend" in out
+    assert "miles-tinker engine + platoon algorithm" in out and "src.experience.frontend" in out
     if "credit: lab" in out:  # the run config parsed (EXPERIENCE_PY present)
         assert "LabCreditEstimator" in out and "loss_norm experiment" in out and "version_shift -1" in out
         assert "batch_experiences 49" in out and "kl_coef 0.01" in out and "max_staleness 6" in out
@@ -60,12 +60,23 @@ def test_labsel_defaults_to_the_new_stack(env):
 def test_labsel_opt_out_is_the_old_path(env):
     rc, out = run(["scripts/port/run_labsel.sh", "dry-run"], env, TRAINER_BACKEND="miles")
     assert rc == 0, out
-    assert setting(out, "TRAINER_BACKEND") == ("miles", "set")
+    assert setting(out, "TRAINER_KIND") == ("miles", "set")
     assert setting(out, "DISPATCH_AGENT_KIND") == ("installed", "default")
     assert setting(out, "EXPERIENCE") == ("0", "default")
     assert setting(out, "CAPTURE") == ("1", "default")
     assert setting(out, "POOL_SPEC")[0].endswith("configs/pool/msl-pool-labsel1.json")
     assert "scripts/trainer.sh (MILES)" in out and "src.experience.frontend" not in out
+
+
+def test_trainer_kind_and_its_alias(env):
+    """TRAINER_KIND is the switch; TRAINER_BACKEND stays accepted; disagreeing values are refused."""
+    rc, out = run(["scripts/port/run_labsel.sh", "dry-run"], env, TRAINER_KIND="miles")
+    assert rc == 0 and setting(out, "TRAINER_KIND") == ("miles", "set"), out
+    assert setting(out, "POOL_SPEC")[0].endswith("configs/pool/msl-pool-labsel1.json")
+    rc, out = run(["scripts/port/run_labsel.sh", "dry-run"], env, TRAINER_BACKEND="miles")
+    assert rc == 0 and setting(out, "TRAINER_KIND") == ("miles", "set")
+    rc, out = run(["scripts/port/run_labsel.sh", "dry-run"], env, TRAINER_KIND="platoon", TRAINER_BACKEND="miles")
+    assert rc == 2 and "disagree" in out
 
 
 def test_smoke_defaults_fit_two_gpu_nodes(env):
@@ -117,13 +128,13 @@ def test_lora_pool_spec_alone_is_refused(env):
 def test_default_path_refusals(env):
     smoke = str(REPO / "configs/pool/msl-pool-labsel-smoke-plat.json")
     rc, out = run(["scripts/port/launch_lab.sh", "dry-run"], env, POOL_SPEC=smoke)          # no run config
-    assert rc != 0 and "RUN_CONFIG=configs/runs/<name>.yaml" in out and "TRAINER_BACKEND=miles" in out
+    assert rc != 0 and "RUN_CONFIG=configs/runs/<name>.yaml" in out and "TRAINER_KIND=miles" in out
     rc, out = run(["scripts/port/launch_lab.sh", "dry-run"], env, POOL_SPEC=str(REPO / "configs/pool/msl-pool-labsel-smoke.json"),
                   RUN_CONFIG=str(REPO / "configs/runs/labsel-smoke.yaml"))                 # no single key
     assert rc != 0 and "single_key" in out
     rc, out = run(["scripts/port/launch_lab.sh", "dry-run"], env, POOL_SPEC=smoke, TRAINER_BACKEND="miles", EXPERIENCE="1",
                   RUN_CONFIG=str(REPO / "configs/runs/labsel-smoke.yaml"))
-    assert rc != 0 and "EXPERIENCE=1 needs TRAINER_BACKEND=platoon" in out
+    assert rc != 0 and "EXPERIENCE=1 needs TRAINER_KIND=platoon" in out
     rc, out = run(["scripts/port/launch_lab.sh", "dry-run"], env, POOL_SPEC=smoke, MSL_EXT_VENV="/nonexistent",
                   RUN_CONFIG=str(REPO / "configs/runs/labsel-smoke.yaml"))
     assert rc != 0 and "external agent's venv" in out
