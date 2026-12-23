@@ -1,0 +1,59 @@
+#!/bin/bash
+#PBS -j oe
+#PBS -N c4-counts
+cd ~/msl-experience
+export PYTHONPATH=$PWD:$HOME/msl-experience-deps/py3.12
+O=~/wbq/lab/experience/c4/counts.txt
+~/hf-dev/train/platoon-msl-venv/bin/python - > $O 2>&1 <<'EOP'
+import json, glob, os, sqlite3, statistics as st
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+S = Path("/groups/gai51740/aci18914wh/msl/runs")
+from src.experience import runconfig as RC
+from src.lab_credit import LabConfig, LabCredit
+
+def ts(x):
+    try:
+        return datetime.fromisoformat(x.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+o = RC.load("configs/runs/c4-B.yaml")["credit"]["options"]
+for name in ("c4-A2", "c4-B"):
+    rd = S / f"rollout-{name}"
+    res = glob.glob(str(rd / "trials" / "*" / "*" / "result.json"))
+    trials = {Path(p).parent.parent.name for p in res}
+    sel = {t for t in trials if "sel" in t.split("__")[-1]}
+    durs, starts, ends = [], [], []
+    for p in res:
+        try:
+            r = json.load(open(p))
+        except Exception:
+            continue
+        a, b = ts(r.get("started_at") or ""), ts(r.get("finished_at") or "")
+        if a and b and "sel" not in Path(p).parent.parent.name.split("__")[-1]:
+            durs.append(b - a); starts.append(a); ends.append(b)
+    idx = list((rd / "lab_index").glob("*.json"))
+    env = {"SPOOL_DIR": str(rd / "spool"), "SPOOL_TRIALS_DIR": str(rd / "trials"), "SPOOL_RECORDS_DIR": str(rd / "records"),
+           "SPOOL_LAB_INDEX_DIR": str(rd / "lab_index"), "SPOOL_SEL_DIR": str(rd / "selections"),
+           "SPOOL_TASKS_DIR": o["tasks_dir"], "SCORE_KEYS_DIR": o["score_keys_dir"], "METRIC_DIRECTIONS": o["directions_file"],
+           "SPOOL_LAB_REWARD_SPLIT": "val", "LAB_VALIDATE": "on", "SPOOL_SEG_INDEX": "off", "SPOOL_STATE": "/dev/null",
+           "SPOOL_LAB_FIXED": "/nonexistent/f.json",
+           "SPOOL_SOURCE": "trials" if not any((rd / "spool").glob("*.jsonl")) else "spool"}
+    lab = LabCredit(LabConfig.from_env(env), log=lambda m: None)
+    exps = lab.experiments()
+    skips = Counter(v["skip"][:60] for v in lab.raw.values() if "skip" in v)
+    span_h = (max(ends) - min(starts)) / 3600 if ends else 0
+    print(f"== {name}: source {env['SPOOL_SOURCE']}")
+    print(f"  trial dirs with result.json: {len(trials)} ({len(sel)} selector trials, {len(trials) - len(sel)} experiment trials)")
+    print(f"  lab_index files: {len(idx)}; experiments() (facts ok): {len(exps)}; skipped: {sum(skips.values())} {dict(skips.most_common(6))}")
+    if durs:
+        print(f"  experiment trial duration: mean {st.mean(durs)/60:.1f} min, p50 {st.median(durs)/60:.1f} min; "
+              f"span {span_h:.2f} h -> {(len(trials) - len(sel)) / span_h:.0f} experiment trials/h, "
+              f"{(len(trials) - len(sel)) / span_h / 48:.2f} per slot-hour (48 slots)")
+db = "/groups/gai51740/aci18914wh/msl/experience/c4-B/experience.sqlite"
+con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+print("== c4-B service:", dict(con.execute("SELECT kind || ':' || coalesce(outcome_status,'none'), COUNT(*) FROM experiences WHERE run='rollout-c4-B' GROUP BY 1")))
+print("   claims", dict(con.execute("SELECT status, COUNT(*) FROM claims WHERE run='rollout-c4-B' GROUP BY status")))
+EOP

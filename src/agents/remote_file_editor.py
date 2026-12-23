@@ -29,13 +29,44 @@ MARK = "@@MSL_FE_OBS@@"
 
 class RemoteFileEditorExecutor(ToolExecutor):
     def __init__(self, bridge, workspace_root: str, history_dir: str, user: str | int | None = None,
-                 python: str = PY, helper: str = HELPER, timeout: float = 180.0, server: bool = True):
+                 python: str = PY, helper: str = HELPER, timeout: float = 1200.0, server: bool = True,
+                 hang_log: Path | None = None, slow_s: float = 60.0):
         self.bridge, self.workspace_root, self.history_dir, self.user = bridge, workspace_root, history_dir, user
+        # timeout: one action may take long in-process too (Stage 2: `view /workspace/public` of
+        # histopathologic-cancer-detection lists ~220k mounted files 2 levels deep: > 180 s, the old limit, 5 times);
+        # an action that times out is logged (hang_log: action, path, argument sizes; never contents), the server
+        # (still busy with it) is restarted, and the action is tried once more with the one-shot helper.
         self.python, self.helper, self.timeout = python, helper, timeout
+        self.hang_log, self.slow_s = hang_log, slow_s
         # server: a per-experiment helper process imports OpenHands once (~4 s) and serves every action over a unix
         # socket (a stdlib client per action, ~30 ms); started at the first action, restarted once if it died, and
         # the one-shot helper is the fallback.
         self.server, self.sock, self.server_up, self.server_failures = server, f"{history_dir}/fe.sock", False, 0
+
+    def _exec(self, cmd, **kw):
+        """bridge.exec, with the bridge's own timeout (the sandbox call never returned) read as hpc-sandbox's 124."""
+        try:
+            return self.bridge.exec(cmd, **kw)
+        except TimeoutError as e:
+            from types import SimpleNamespace
+            return SimpleNamespace(return_code=124, stdout="", stderr=str(e))
+
+    def log_hang(self, action: FileEditorAction, where: str, seconds: float, rc) -> None:
+        """One JSON line per slow / timed-out action: the command, path, view range and the SIZES of the other
+        arguments (no file contents)."""
+        if self.hang_log is None:
+            return
+        try:
+            a = action.model_dump(mode="json")
+            rec = {"ts": __import__("time").time(), "where": where, "seconds": round(seconds, 1), "rc": rc,
+                   "command": a.get("command"), "path": a.get("path"), "view_range": a.get("view_range"),
+                   "sizes": {k: len(str(v)) for k, v in a.items()
+                             if k in ("file_text", "old_str", "new_str") and v is not None}}
+            self.hang_log.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.hang_log, "a") as fh:
+                fh.write(json.dumps(rec) + "\n")
+        except Exception:
+            pass
 
     def start_server(self) -> bool:
         q = shlex.quote
@@ -82,27 +113,38 @@ class RemoteFileEditorExecutor(ToolExecutor):
                 Path(local).unlink(missing_ok=True)
             self.bridge.exec(f"chmod 644 {shlex.quote(remote_in)}", user="root", kind="fe")
             arg = ["--file", remote_in]
+        import time as _time
+        t0 = _time.monotonic()
         try:
             r = None
             if self.server and self.server_failures < 2 and (self.server_up or self.start_server()):
-                r = self.bridge.exec(shlex.join([self.python, self.helper, "--client", self.sock, *arg]), user=self.user,
+                r = self._exec(shlex.join([self.python, self.helper, "--client", self.sock, *arg]), user=self.user,
                                      timeout=self.timeout, kind="fe")
                 if r.return_code == 3:  # the server is gone (e.g. killed): once more after a restart, else one-shot
                     self.server_up = False
                     self.server_failures += 1
                     r = None
                     if self.server_failures < 2 and self.start_server():
-                        r = self.bridge.exec(shlex.join([self.python, self.helper, "--client", self.sock, *arg]),
+                        r = self._exec(shlex.join([self.python, self.helper, "--client", self.sock, *arg]),
                                              user=self.user, timeout=self.timeout, kind="fe")
+                if r is not None and r.return_code == 124:  # hpc-sandbox's timeout: the server is stuck on this action
+                    self.log_hang(action, "server", _time.monotonic() - t0, r.return_code)
+                    self.close()
+                    self.server_failures += 1
+                    r = None
             if r is None:
-                r = self.bridge.exec(shlex.join([self.python, self.helper, *arg]), user=self.user, timeout=self.timeout,
+                r = self._exec(shlex.join([self.python, self.helper, *arg]), user=self.user, timeout=self.timeout,
                                      kind="fe_oneshot")
+                if r.return_code == 124:
+                    self.log_hang(action, "oneshot", _time.monotonic() - t0, r.return_code)
         finally:
             if remote_in:
                 try:
                     self.bridge.exec(f"rm -f {shlex.quote(remote_in)}", user="root", kind="fe")
                 except Exception:
                     pass
+        if _time.monotonic() - t0 > self.slow_s:
+            self.log_hang(action, "slow", _time.monotonic() - t0, r.return_code)
         out = r.stdout or ""
         i = out.rfind(MARK)
         if i < 0:

@@ -35,7 +35,13 @@
     }
   },
   "msl": {
-    "router_api_key": false
+    "router_api_key": false,
+    "request_defaults": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0
+    }
   },
   "_comment": "9B labsel run 1 (scripts/port/run_labsel.sh): 3 rt_HF nodes x 8 TP1 engines (as accum1/accum2)."
 }

@@ -2,7 +2,7 @@
 pins) and OpenHands' LLM: choice prompt_token_ids / response_token_ids, logprobs.content, top-level
 metadata.weight_version (and weight_versions spans), the forwarder's metadata.msl stamp, tool calls, the condenser's
 model_copy sharing the sink; the request carries nothing special (no return_token_ids). Plus the forwarder's
-FWD_PASS_IDS response shaping."""
+per-request id pass-through."""
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -144,7 +144,7 @@ def test_forwarder_pass_ids_shaping(monkeypatch):
 
 
 def test_through_forwarder_equals_shadow_spool(server, tmp_path):
-    """The whole chain in miniature (Stage 1 gate i): CapturingLLM -> node_forwarder (local mode, FWD_PASS_IDS=1,
+    """The whole chain in miniature (Stage 1 gate i): CapturingLLM (asking per request) -> node_forwarder (local mode,
     CAPTURE_DIR = a shadow spool) -> SGLang stand-in. The forwarder asks for the ids, passes them through and stamps
     its version; the harness's call record equals the spool record call for call (id, ids, logprobs, version)."""
     import os
@@ -163,7 +163,7 @@ def test_through_forwarder_equals_shadow_spool(server, tmp_path):
     (tmp_path / "wv").write_text("11")
     fwd = Path(__file__).resolve().parents[2] / "src/relay/node_forwarder.py"
     env = {**os.environ, "RELAY_SECRET": "sec", "LOCAL_PORT": str(port), "CAPTURE_DIR": str(spool),
-           "FWD_PASS_IDS": "1", "VLLM_LOCAL_URL": server.url.split("/sessions")[0], "WEIGHT_VERSION_FILE": str(tmp_path / "wv")}
+           "VLLM_LOCAL_URL": server.url.split("/sessions")[0], "WEIGHT_VERSION_FILE": str(tmp_path / "wv")}
     for k in ("POOL_SPEC", "UPSTREAM_URL"):
         env.pop(k, None)
     p = subprocess.Popen([sys.executable, str(fwd)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -178,8 +178,9 @@ def test_through_forwarder_equals_shadow_spool(server, tmp_path):
                 time.sleep(0.1)
         from src.agents.capture import CapturingLLM
         sink = CallSink("exp01", require_ids=True)
+        from src.agents.capture import CAPTURE_REQUEST
         a = CapturingLLM(model="litellm_proxy/qwen", api_key="sec", base_url=f"http://127.0.0.1:{port}/sessions/trialX.exp01/v1",
-                         timeout=30, num_retries=0).attach(sink)
+                         timeout=30, num_retries=0, litellm_extra_body=dict(CAPTURE_REQUEST)).attach(sink)
         server.next = [sglang_response(rid="chatcmpl-f1"), sglang_response(rid="chatcmpl-f2", tool=True)]
         a.completion(msgs())
         a.completion(msgs())
@@ -196,6 +197,14 @@ def test_through_forwarder_equals_shadow_spool(server, tmp_path):
                       "weight_version", "finish_reason"):
                 assert r[k] == c[k], k
         assert sink.calls[0]["weight_version"] == 11            # the forwarder's version file (no pool): its stamp
+        # a plain client through the same forwarder (no flag anywhere): today's response, no ids, no version
+        plain = CapturingLLM(model="litellm_proxy/qwen", api_key="sec",
+                             base_url=f"http://127.0.0.1:{port}/sessions/trialY.exp01/v1", timeout=30,
+                             num_retries=0).attach(CallSink("plain"))
+        server.next = [sglang_response(rid="chatcmpl-p1")]
+        plain.completion(msgs())
+        pc = plain._sink.calls[0]
+        assert pc["prompt_token_ids"] is None and pc["response_token_ids"] is None and not pc["response_logprobs"]
     finally:
         p.terminate()
         p.wait(10)

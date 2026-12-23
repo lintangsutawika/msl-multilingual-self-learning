@@ -146,3 +146,31 @@ def test_same_observations_as_local_openhands(term, monkeypatch):
             assert (lo.text, lo.exit_code, lo.is_error) == (ro.text, ro.exit_code, ro.is_error), kw
     finally:
         local.close()
+
+
+def test_send_and_read_batched(term):
+    """send_keys = keys + Enter + capture in one exec; the read right after uses that capture."""
+    make, sbx, bridge = term
+    ex = make()
+    run(ex, "echo warm")
+    n0 = len(bridge.fake.calls)
+    o = run(ex, "echo batched-$((1+1))")
+    calls = bridge.fake.calls[n0:]
+    assert "batched-2" in o.text and o.exit_code == 0
+    sends = [c for c in calls if "send-keys" in c and "batched" in c]
+    assert len(sends) == 1 and "capture-pane" in sends[0]      # one exec: send-keys -l ; Enter ; capture-pane
+    clears = [c for c in calls if "clear" in c and "send-keys" in c]
+    assert all("Enter" in c for c in clears)                   # `clear` + Enter in one exec
+    def verb(c):
+        if "lab_sandbox" in c:
+            return "screen"
+        toks = [x for x in c.split()[1:] if not x.startswith("-S")]
+        toks = toks[1:] if toks and toks[0].startswith("/") else toks
+        return " ".join(toks[:3])[:60]
+    verbs = [verb(c) for c in calls]
+    assert len(calls) <= 6, verbs                              # was 8: read, send, Enter, read(s), is_running,
+                                                               # clear, Enter, clear-history
+    o = run(ex, "echo 'ends with a semicolon;'")
+    assert "ends with a semicolon;" in o.text
+    o = run(ex, "-n x", is_input=False)                       # a leading dash is text, not a send-keys flag
+    assert o is not None

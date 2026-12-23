@@ -1,0 +1,14 @@
+#!/bin/bash
+#PBS -j oe
+# The experience service (docs/agents/EXPERIENCE_AND_CREDIT.md §3) on a CPU node, always on: EXPERIENCE_STORE is its
+# durable store (/groups); a restarted job rebuilds everything from it. Platoon venv python + the zstandard deps.
+#   qsub -v RTYPE=rt_HC,EXPERIENCE_STORE=<dir> -l select=1 -l walltime=72:00:00 scripts/experience/service.pbs
+set -uo pipefail
+REPO="${MSL_REPO:-${PBS_O_WORKDIR:-$(cd "$(dirname "$0")/../.." && pwd)}}"
+cd "$REPO" || exit 1
+: "${EXPERIENCE_STORE:?}"
+PY="${EXPERIENCE_PY:-/home/aci18914wh/hf-dev/train/platoon-msl-venv/bin/python}"
+mkdir -p "$EXPERIENCE_STORE"
+echo "[experience $(date +%H:%M:%S)] job ${PBS_JOBID:-local} on $(hostname)" >> "$EXPERIENCE_STORE/service.log"
+PYTHONPATH="$REPO:$HOME/msl-experience-deps/py3.12" PYTHONUNBUFFERED=1 exec "$PY" -m src.experience.service \
+  --store "$EXPERIENCE_STORE" --port "${EXPERIENCE_PORT:-8740}" >> "$EXPERIENCE_STORE/service.log" 2>&1

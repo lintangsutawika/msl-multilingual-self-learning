@@ -336,6 +336,15 @@ def copy_chown(args: str) -> str | None:
     return None
 
 
+def logs_setup_command(root: str = "/logs") -> str:
+    """Shell command that prepares an unmounted /logs: its agent/verifier/artifacts subdirectories mode 1777 (harbor
+    writes the agent log as the task's unprivileged user), /logs itself 755 (a separate verifier may require its trusted
+    parents to be root-owned and not group/other-writable)."""
+    q = shlex.quote(root.rstrip("/") or "/")
+    subs = " ".join(f"{q}/{d}" for d in ("agent", "verifier", "artifacts"))
+    return f"mkdir -p {subs} && chmod 755 {q} && chmod 1777 {subs}"
+
+
 def copy_plan(args: str, context: Path, workdir: str | None) -> list[tuple[Path, str]]:
     """(host source, sandbox destination) pairs for a COPY/ADD line, with Docker's rules: a
     directory's contents go into dst; files go to dst, or into it when dst ends in / or there are
@@ -697,8 +706,7 @@ class HpcSandboxEnvironment(BaseEnvironment):
                 # for all users. /logs itself stays root-owned 755: a separate verifier may check that its parents are
                 # root-owned and not group/other-writable (science-rl submission_harness: "Trusted path must be
                 # root-owned and immutable: /logs").
-                await self._root_exec("mkdir -p /logs/agent /logs/verifier /logs/artifacts && chmod 755 /logs && "
-                                      "chmod 1777 /logs/agent /logs/verifier /logs/artifacts", timeout_s=60)
+                await self._root_exec(logs_setup_command(), timeout_s=60)
         except BaseException:
             await self.stop(delete=True)  # a half-set-up sandbox would otherwise outlive the trial
             raise

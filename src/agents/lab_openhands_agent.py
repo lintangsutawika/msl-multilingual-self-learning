@@ -59,6 +59,7 @@ from src.rollout import lab_runner as lr  # noqa: E402
 from . import atif  # noqa: E402
 from .bridge import Bridge, BridgeClosed  # noqa: E402
 from .capture import CallSink, CapturingLLM  # noqa: E402
+from .capture import CAPTURE_REQUEST  # noqa: E402
 from .record_store import RecordStore  # noqa: E402
 from .remote_file_editor import RemoteFileEditorExecutor  # noqa: E402
 from .remote_tmux import RemoteTerminalExecutor, SandboxTmux, terminal_tool  # noqa: E402
@@ -271,7 +272,8 @@ class LabTerminalTool(TerminalTool):
 class LabFileEditorExecutor(RemoteFileEditorExecutor):
     def __init__(self, ctx: ExpContext, workspace_root: str):
         self.ctx = ctx
-        super().__init__(ctx.bridge, workspace_root, f"{LAB}/fe/{Path(ctx.d).name}", user=ctx.user)
+        super().__init__(ctx.bridge, workspace_root, f"{LAB}/fe/{Path(ctx.d).name}", user=ctx.user,
+                         hang_log=ctx.run.host_dir / "fe_slow.jsonl")
         ctx.executors.append(self)
 
     def __call__(self, action, conversation=None):
@@ -298,10 +300,65 @@ class LabFileEditorTool(FileEditorTool):
         return [t.set_executor(LabFileEditorExecutor(ctx, conv_state.workspace.working_dir)) for t in tools]
 
 
+def task_from_trial_config(trial_dir: Path) -> str | None:
+    """The task's name from Harbor's <trial dir>/config.json (task.path's last part), or None."""
+    try:
+        path = json.loads((Path(trial_dir) / "config.json").read_text())["task"]["path"]
+        return Path(str(path).rstrip("/")).name or None
+    except Exception:
+        return None
+
+
 def install_tools() -> None:
     _patch_conversation_paths()
     register_tool("terminal", LabTerminalTool)
     register_tool("file_editor", LabFileEditorTool)
+
+
+# --- crash back-off ------------------------------------------------------------------------------------------------
+class CrashGuard:
+    """The continuous lab must not spin when experiments cannot run (Stage 2b: the model pool went down and 12,831
+    experiments "ended by crash" within seconds of starting, each one counted as one step against the budget). After
+    `limit` crashes in a row (LAB_CRASH_LIMIT, default 3) every new experiment first waits, `base` seconds doubled per
+    further crash up to `cap` (LAB_CRASH_BACKOFF_S 60, LAB_CRASH_BACKOFF_MAX_S 900); after `give_up` crashes in a row
+    (LAB_CRASH_GIVE_UP, default 12) the lab starts no more experiments. Any experiment that does not crash resets it.
+    Pure apart from `sleep` (tests)."""
+
+    def __init__(self, limit=3, base=60.0, cap=900.0, give_up=12, sleep=time.sleep, log=print):
+        self.limit, self.base, self.cap, self.give_up_n = int(limit), float(base), float(cap), int(give_up)
+        self.sleep, self.log = sleep, log
+        self.streak = 0
+        self.total = 0
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def crashed(result: dict | None) -> bool:
+        return bool(result) and (result.get("ended_by") == "crash" or str(result.get("status", "ok")).startswith("error"))
+
+    def record(self, result: dict | None) -> None:
+        with self.lock:
+            if self.crashed(result):
+                self.streak += 1
+                self.total += 1
+            else:
+                self.streak = 0
+
+    @property
+    def give_up(self) -> bool:
+        return self.give_up_n > 0 and self.streak >= self.give_up_n
+
+    def wait_s(self) -> float:
+        if self.streak < self.limit:
+            return 0.0
+        return min(self.cap, self.base * 2 ** (self.streak - self.limit))
+
+    def before_start(self, deadline: float | None = None) -> None:
+        w = self.wait_s()
+        if deadline is not None:
+            w = max(0.0, min(w, deadline - time.time()))
+        if w > 0:
+            self.log(f"[lab] {self.streak} experiment(s) in a row crashed: waiting {w:.0f}s before the next one")
+            self.sleep(w)
 
 
 # --- the lab on the host -------------------------------------------------------------------------------------------
@@ -357,6 +414,23 @@ class LabRun:
                                f"{((r.stderr or '') + out).strip()[-1500:]}")
         return json.loads(out[i + len("@@MSL_LAB@@"):].strip())
 
+    def stream(self, sink: CallSink, kind: str):
+        """Attach an experience-service stream to a training conversation's sink (None in lab mode or without one)."""
+        if self.agent.experience is None or self.mode == "lab":
+            return None
+        from src.experience.stream import ExperienceStream
+
+        st = ExperienceStream(self.agent.experience, self.session,
+                              {"task": self.agent.task, "kind": kind, "t": self.agent.t,
+                               "record_ids": sorted(self.agent.snapshot_ids), "agent": "msl-lab-openhands"})
+        sink.listeners.append(st.on_call)
+        return st
+
+    def stream_close(self, st, ended_by: str | None) -> None:
+        if st is not None:
+            got = st.close(ended_by)
+            print(f"[lab] experience stream {self.session}: {got}", flush=True)
+
     def base_url(self, tag: str) -> str:
         sess = f"{self.session}.{tag}" if self.mode == "lab" else self.session
         return f"{self.agent.base_url.rstrip('/')}/sessions/{sess}/v1", sess
@@ -380,6 +454,8 @@ class LabRun:
               "timeout": float(self.cfg.get("LLM_TIMEOUT") or 60)}
         if self.cfg.get("LLM_TEMPERATURE"):
             kw["temperature"] = float(self.cfg["LLM_TEMPERATURE"])
+        if self.tokens:  # token capture: ask the forwarder for this call's ids, logprobs and version (per request)
+            kw["litellm_extra_body"] = dict(CAPTURE_REQUEST)
         llm = CapturingLLM(**kw).attach(sink, tokens=self.tokens)
         env = None
         if exp:
@@ -521,6 +597,7 @@ class LabRun:
         sink = CallSink(tag, require_ids=self.tokens,
                         on_call=lambda n: (n % CHECKPOINT_EVERY == 0) and self.write_conv(tag, "experiment", sink,
                                                                                          conv_box["conv"], extra))
+        exp_stream = self.stream(sink, "experiment")
 
         def nudge_text(left_s, left_it):
             msg = lr.NUDGE.format(minutes=max(1, round(left_s / 60)), steps=left_it)
@@ -566,7 +643,10 @@ class LabRun:
         self.active.pop(tag, None)
         dl = lr.DEADLINES.pop(name, None) or {}
         submitted, auto = bool(end.get("submitted")), end.get("auto")
-        appended = self.append_records(end.get("ids") or [])
+        # A trial that is being cancelled (Harbor's timeout or SIGTERM; `harbor job resume` deletes such trials and runs
+        # them again) keeps its record in its own logs only: appending it would leave a record of a deleted trial in
+        # the store next to its rerun's (seen in the resume test).
+        appended = [] if self.stopping else self.append_records(end.get("ids") or [])
         results[tag] = {"dir": d, "seconds": secs_used, "status": out["status"], "submitted": submitted,
                         "auto_submitted": bool(auto), "ended_by": ended_by if not submitted else "submit",
                         "calls": calls, "records": end.get("ids") or [], "nudges": out["nudges"],
@@ -575,6 +655,7 @@ class LabRun:
         extra.update(ended_by=results[tag]["ended_by"], watchdog=out["watchdog"], record_ids=end.get("ids") or [],
                      seconds=secs_used, submitted=submitted, auto_submitted=bool(auto), status=out["status"])
         self.write_conv(tag, "experiment", sink, conv, extra)
+        self.stream_close(exp_stream, results[tag]["ended_by"])
         entry.update(result=results[tag], summary=f"{results[tag]['ended_by']}, {calls} steps, {secs_used}s")
         how = "submitted" if submitted else ("auto-submitted" if auto else "no submission")
         print(f"[lab] experiment {tag} done in {secs_used}s ({out['status']}; {how}, ended by "
@@ -644,6 +725,7 @@ class LabRun:
             sink = CallSink("selector", require_ids=self.tokens,
                             on_call=lambda n: (n % CHECKPOINT_EVERY == 0) and self.write_conv(
                                 "selector", "selector", sink, conv_box["conv"], extra))
+            sel_stream = self.stream(sink, "selector")
             try:
                 out = self._conversation(
                     ctx, sink, lr.selector_prompt(self.instruction, len(cands), max_seconds, max_iter), max_iter,
@@ -680,6 +762,7 @@ class LabRun:
             extra.update(ended_by=sel["ended_by"], watchdog=sel.get("watchdog"), seconds=sel["seconds"],
                          nominee=sel["nominee"], status=sel["status"])
             self.write_conv("selector", "selector", sink, conv, extra)
+            self.stream_close(sel_stream, sel["ended_by"])
             entry.update(result=sel, summary=f"nominee {sel['nominee']}, ended by {sel['ended_by']}")
             print(f"[lab] selector done in {sel['seconds']}s ({sel['status']}; nominee {sel['nominee']}, best-val "
                   f"{sel['best_val']}, ended by {sel['ended_by']})", flush=True)
@@ -721,11 +804,24 @@ class LabRun:
         if self.mode == "lab":
             ccfg = lr.continuous_cfg()
             self.run_t_end = time.time() + ccfg["total_seconds"]
+            crash = CrashGuard(cfg.get("LAB_CRASH_LIMIT") or 3, cfg.get("LAB_CRASH_BACKOFF_S") or 60,
+                               cfg.get("LAB_CRASH_BACKOFF_MAX_S") or 900, cfg.get("LAB_CRASH_GIVE_UP") or 12,
+                               log=lambda m: print(m, flush=True))
+            self.crash_guard = crash
 
             def runner(tag, d, prompt, *a, **kw):
                 self.overlay()
                 try:
+                    if crash.give_up:
+                        self.results[tag] = {"dir": str(d), "status": "skipped: crash limit", "calls": 0}
+                        return
+                    crash.before_start(self.run_t_end - 300)
                     self.run_experiment(tag, d, prompt, self.results, hard_deadline=self.run_t_end, **kw)
+                    crash.record(self.results.get(tag))
+                    if crash.give_up:
+                        print(f"[lab] {crash.streak} experiments in a row crashed: starting no more experiments",
+                              flush=True)
+                        ccfg["total_steps"] = 0  # plan_next starts nothing more; run_continuous ends with the runners
                 finally:
                     lr.env_overlay(None)
             print(f"[lab] continuous lab {ccfg}", flush=True)
@@ -779,7 +875,9 @@ class LabRun:
                "experiments": self.results, "store": recs.get("store") or [],
                "archive": [{k: r.get(k) for k in keep} for r in recs.get("archive") or []],
                "final": self.final, "selection": self.selection, "fatal": self.fatal,
-               "exec": self.bridge.stats.summary(), "host": self.agent.host_usage()}
+               "exec": self.bridge.stats.summary(), "host": self.agent.host_usage(),
+               "crashes": ({"total": self.crash_guard.total, "streak": self.crash_guard.streak,
+                            "gave_up": self.crash_guard.give_up} if getattr(self, "crash_guard", None) else None)}
         try:
             self.host_dir.mkdir(parents=True, exist_ok=True)
             (self.host_dir / "lab.json").write_text(json.dumps(lab, indent=1, default=str))
@@ -817,7 +915,8 @@ class LabAgent(BaseAgent):
 
     def __init__(self, logs_dir: Path, model_name: str | None = None, *args, base_url: str | None = None,
                  api_key_env: str = "MSL_LLM_API_KEY", record_store: str | None = None, session: str | None = None,
-                 task: str | None = None, **kwargs):
+                 task: str | None = None, experience_url: str | None = None, experience_run: str | None = None,
+                 experience_token_file: str | None = None, **kwargs):
         base_keys = {"logger", "mcp_servers", "skills_dir", "extra_env", "load_trajectory", "environment_logs_dir"}
         base_kw = {k: kwargs.pop(k) for k in list(kwargs) if k in base_keys}
         for k in list(kwargs):  # harbor-internal kwargs we do not use
@@ -828,11 +927,21 @@ class LabAgent(BaseAgent):
         self.base_url = base_url or os.environ.get("MSL_LLM_BASE_URL") or ""
         self.api_key = os.environ.get(api_key_env) or os.environ.get("MSL_LLM_API_KEY") or ""
         self.store = RecordStore(record_store) if record_store else None
+        # Training: stream every captured call to the experience service (docs/agents/EXPERIENCE_AND_CREDIT.md §3);
+        # the trial dir keeps the ATIF either way. Off unless experience_url is given.
+        self.experience = None
+        if experience_url:
+            from src.experience.client import ExperienceClient
+
+            self.experience = ExperienceClient.from_options(experience_url, experience_run, experience_token_file)
         # The trial's id: the forwarder session (the dispatcher's trial id = Harbor's job name, which keys the run's
         # trials/ dir and the records' `trial`, as the in-sandbox runner's URL did), else Harbor's trial dir name.
         self.session = session or Path(logs_dir).parent.name
         self.trial = self.session
-        self.task = task or self.session.split("__")[0]
+        # The record store's task key: --ak task (the dispatcher's), else the task dir of Harbor's trial config (the
+        # trial dir name is the task name cut to 32 characters: a plain `harbor run` would key the store by it).
+        self._task_given = bool(task)
+        self.task = task or task_from_trial_config(Path(logs_dir).parent) or self.session.split("__")[0]
         self.t = 0
         self.snapshot_ids: set[str] = set()
         self.keep_uploaded: set[str] = set()
@@ -875,6 +984,8 @@ class LabAgent(BaseAgent):
             raise ValueError("LabAgent needs the model key in the environment (MSL_LLM_API_KEY)")
         cfg = self.cfg
         x = self._x
+        if not self._task_given:  # Harbor writes the trial's config.json after creating the agent
+            self.task = task_from_trial_config(self.logs_dir.parent) or self.task
         # tmux (the task images have it; install like Terminus2 if missing) and the OpenHands tools for the file editor
         await x(environment, "command -v tmux >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq tmux) "
                              ">/dev/null 2>&1 || (apk add --no-cache tmux) >/dev/null 2>&1; command -v tmux", 900)
