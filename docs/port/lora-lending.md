@@ -93,11 +93,12 @@ recompute, same rank / alpha / lr / targets, per-expert layout, `--megatron-mode
   98k tokens; the hidden size is 2048 and EP8 leaves ~11 GB of weights per GPU. Whether a 131k datum fits is checked
   by the GPU stages; if not, the fallbacks are `BACKEND_MAX_TOKENS` 98304 (drops longer segments, like C4's cap) or
   porting the CP branch to LoRA.
-- **TP/EP grads (fixed)**: multi-LoRA ran Megatron's finalize hook after every `forward_backward` call while grads
-  accumulate across the optimizer window, so the TP/EP SUM of replicated LoRA params' partial grads counted earlier
-  units TP/EP-size times (the gateway warned "prefer TP=1, EP=1"). MSL windows have many units (unit budget 262k
-  tokens), so the 35B at TP2 x EP8 needed this fixed: the executor now sums those grads once per window, at
-  `optim_step`, for the stepped slot (DP all-reduce stays per call: it is linear).
+- **TP/EP grads**: multi-LoRA ran Megatron's finalize hook after every `forward_backward` call while grads
+  accumulate across the optimizer window, so the explicit TP/EP SUM of params tagged `_lora_grad_sum_group` counted
+  earlier units TP/EP-size times (the gateway warned "prefer TP=1, EP=1"). miles-tinker `42c3d7b1f` sums them once
+  per window, at `optim_step`. Only the Inkling LoRA plugin tags params that way; the bridge's MultiLoRALinear
+  (Qwen3.5 / 3.6, the 35B here) tags none, so this fix does not change the 35B (its TP/EP adapter grads come from the
+  bridge's own autograd collectives). It stays on `msl-lora` for Inkling-style adapters.
 - **KL**: miles-tinker's KL reference is the full-FT starting weights; for LoRA the backend refuses `KL_COEF != 0`,
   as the old 35B recipe did (`run_train.py`).
 
