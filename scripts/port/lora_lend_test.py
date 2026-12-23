@@ -178,7 +178,11 @@ def main():
         SUMMARY["calls_before_push"] = calls("pre")
         log(f"calls before the first push: {SUMMARY['calls_before_push']}")
 
-        env = {**os.environ, "ROLLOUT_JSON": str(trainer / "rollout.json"), "TRAINER_DIR": str(trainer),
+        # qsub -V from inside this rt_HC job: drop the job's own PBS / resource / GPU variables, or the backend
+        # inherits RTYPE=rt_HC (no GPUs) whatever -v says
+        clean = {k: v for k, v in os.environ.items()
+                 if not k.startswith(("PBS_", "CUDA_", "NVIDIA_", "OMPI_", "SGE_")) and k not in ("RTYPE", "TMPDIR")}
+        env = {**clean, "ROLLOUT_JSON": str(trainer / "rollout.json"), "TRAINER_DIR": str(trainer),
                "BACKEND_RUN_ID": RUN, "POOL_SPEC": str(SPEC), "MSL_REPO": str(REPO), "MILES_TINKER_SRC": MILES_SRC,
                "WALLTIME": "02:30:00", "KL_COEF": "0", "SPOOL_LOSS_NORM": "experiment", "SPOOL_VERSION_SHIFT": "-1",
                "FRONTEND_CMD": f"{PLATOON_PY} scripts/port/lora_lend_client.py --run-dir {trainer}/backend --dir {X}"}
