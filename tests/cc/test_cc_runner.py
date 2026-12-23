@@ -10,6 +10,25 @@ HERE = Path(__file__).resolve().parent
 RUNNER = Path(cc_runner.__file__)
 
 
+# The runner's oom-mark sweep (and mark_oom_preferred) raises oom_score_adj of EVERY process of this user started after
+# a point in time: right inside a sandbox, but on a test host it also marks the user's unrelated processes, e.g. a
+# second pytest run on the same node, whose own oom_score_adj then reads 1000 (test_oom_mark_sweep... and
+# test_mark_oom_preferred failed that way when suites ran in parallel). So the runner and the marking test run in a PID
+# namespace of their own (as the sandbox does) when the host allows it; PID 1 there is a shell, never the runner.
+def _pidns_ok() -> bool:
+    import shutil
+    if not shutil.which("unshare"):
+        return False
+    return subprocess.run(["unshare", "-r", "--fork", "--pid", "--mount-proc", "true"], capture_output=True).returncode == 0
+
+
+PIDNS = _pidns_ok()
+
+
+def in_pidns(argv: list) -> list:
+    return ["unshare", "-r", "--fork", "--pid", "--mount-proc", "sh", "-c", '"$@"; exit $?', "sh", *argv] if PIDNS else argv
+
+
 def test_claude_env_routes_to_forwarder_and_silences_anthropic():
     env = cc_runner.claude_env({"LLM_BASE_URL": "http://127.0.0.1:18080/sessions/task__1r0/v1", "LLM_API_KEY": "sek",
                                 "LLM_MODEL": "litellm_proxy/qwen3.5-9B", "CC_MODEL": "qwen3.6-35B-A3B",
@@ -93,8 +112,11 @@ def start_runner(tmp_path, **env):
     e = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CC_LOGS_DIR": str(logs), "CC_CLAUDE_BIN": str(fake),
          "FAKE_STATE": str(tmp_path / "state.json"), "LLM_BASE_URL": "http://llm:39317/sessions/t__1r0/v1",
          "LLM_API_KEY": "sek", "LLM_MODEL": "litellm_proxy/qwen", "CC_DEBUG": "0", **env}
-    return subprocess.run([str(sup), str(tmp_path / "msl-cc-supervisor"), str(instr)], env=e, capture_output=True,
-                          text=True, timeout=120)
+    p = subprocess.run(in_pidns([str(sup), str(tmp_path / "msl-cc-supervisor"), str(instr)]), env=e,
+                       capture_output=True, text=True, timeout=120)
+    if PIDNS and p.returncode > 128:  # the namespace's shell reports a signal death as 128 + N: back to -N
+        p.returncode = 128 - p.returncode
+    return p
 
 
 def results(tmp_path):
@@ -252,23 +274,39 @@ def test_oom_mark_sweep_marks_tool_commands_not_claude(tmp_path):
     assert [e for e in events if e["event"] == "segment_end"][0]["oom_marked"] >= 1
 
 
-def test_mark_oom_preferred():
-    since = cc_runner.proc_start(os.getpid())
-    old = subprocess.Popen(["sleep", "30"])  # started after `since`
-    try:
-        n = cc_runner.mark_oom_preferred(since, cc_runner.ancestors(os.getpid()))
-        assert n >= 1 and open(f"/proc/{old.pid}/oom_score_adj").read().strip() == "1000"
-        assert open("/proc/self/oom_score_adj").read().strip() != "1000"
-        # a later start time excludes it, and so does being a child of the spared process
-        assert cc_runner.mark_oom_preferred(cc_runner.proc_start(old.pid) + 10 ** 6, set()) == 0
-        kid = subprocess.Popen(["sleep", "30"])
-        cc_runner.mark_oom_preferred(since, cc_runner.ancestors(os.getpid()), spare_children_of=os.getpid())
-        assert open(f"/proc/{kid.pid}/oom_score_adj").read().strip() != "1000"
-        kid.kill()
-        kid.wait()
-    finally:
-        old.kill()
-        old.wait()
+MARK_TEST = r"""
+import os, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import cc_runner
+since = cc_runner.proc_start(os.getpid())
+old = subprocess.Popen(["sleep", "30"])  # started after `since`
+try:
+    n = cc_runner.mark_oom_preferred(since, cc_runner.ancestors(os.getpid()))
+    assert n >= 1 and open(f"/proc/{old.pid}/oom_score_adj").read().strip() == "1000", n
+    assert open("/proc/self/oom_score_adj").read().strip() != "1000"
+    # a later start time excludes it, and so does being a child of the spared process
+    assert cc_runner.mark_oom_preferred(cc_runner.proc_start(old.pid) + 10 ** 6, set()) == 0
+    kid = subprocess.Popen(["sleep", "30"])
+    cc_runner.mark_oom_preferred(since, cc_runner.ancestors(os.getpid()), spare_children_of=os.getpid())
+    assert open(f"/proc/{kid.pid}/oom_score_adj").read().strip() != "1000"
+    kid.kill()
+    kid.wait()
+finally:
+    old.kill()
+    old.wait()
+print("OK")
+"""
+
+
+def test_mark_oom_preferred(tmp_path):
+    """In a PID namespace: on the host, marking every later process of this user would hit unrelated ones."""
+    pytest = __import__("pytest")
+    if not PIDNS:
+        pytest.skip("no unprivileged PID namespace (unshare -r --pid): marking would reach this user's other processes")
+    (tmp_path / "t.py").write_text(MARK_TEST)
+    p = subprocess.run(in_pidns([sys.executable, str(tmp_path / "t.py"), str(RUNNER.parent)]), capture_output=True,
+                       text=True, timeout=120)
+    assert p.returncode == 0 and "OK" in p.stdout, p.stdout + p.stderr
 
 
 def test_kill_stale_claude():
