@@ -36,8 +36,8 @@ Env:
                       on, src/agents/capture.py) gets them back with logprobs and metadata.msl = {weight_version,
                       weight_version_end, source, floor, upstream, lora_path}: the version this forwarder decided
                       (what the spool records). A request that does not ask gets today's response (ids stripped,
-                      logprobs only if it asked for them). With CAPTURE_DIR set (the shadow spool, kept until C4
-                      passes) the spool record of an asking request is keyed by the response id, so the harness's
+                      logprobs only if it asked for them). With CAPTURE_DIR set (the shadow spool: off by default
+                      on the experience path, deprecated) the spool record of an asking request is keyed by the response id, so the harness's
                       trajectories and the spool join call by call.
     UPSTREAM_HEALTH_PATH (optional, local mode) e.g. /health: the forwarder's own /health then also checks the
                       upstream (cached 5 s) and reports bridge_connected=false while it is down, so the dispatcher

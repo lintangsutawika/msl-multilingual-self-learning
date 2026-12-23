@@ -1,4 +1,10 @@
-# External lab agent (design; Stages 0-1 implemented)
+# External lab agent (design; Stages 0-1 implemented; the default lab agent)
+
+**Default since `defaults/new-stack`:** the training launchers (with the experience service) and the lab evals
+(`eval_lite_lab.sh`, `eval_full.sh`: tokens off, `CAPTURE=0`) run this agent unless `DISPATCH_AGENT_KIND=installed`
+(or, for training, `TRAINER_BACKEND=miles`); see docs/port/README.md "Defaults and opt-outs". The dispatcher's own
+fallback for a bare invocation stays `installed`. The forwarder's shadow spool (`CAPTURE=1`) is off by default and
+deprecated.
 
 Status: design on `design/external-agent` (off `port/platoon-c3` 242eb67); Stages 0 and 1 implemented on
 `port/external-agent` with the decisions of §15 (see §16 for what the implementation changed or found).

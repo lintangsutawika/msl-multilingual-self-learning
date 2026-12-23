@@ -1,5 +1,9 @@
 """SpoolWorkflow: platoon trains on MSL's spool (docs: the platoon port design study; C1).
 
+DEPRECATED (docs/port/README.md "Defaults and opt-outs"): the default path is the experience service
+(src/experience/workflow.py ExperienceWorkflow); this stays for EXPERIENCE=0 on TRAINER_BACKEND=platoon (C4 arm A)
+and replays, and is removed in a later PR.
+
 MSL's rollout side (dispatcher, lab scheduler, sandboxes, forwarder) keeps writing the spool; training runs on the
 miles-tinker BACKEND (Tinker API server + Megatron trainer + weight push to the lent engines), driven by platoon, the
 FRONTEND (trainer client). This workflow is the frontend's way in: each draw (`arun_episode`) claims the next

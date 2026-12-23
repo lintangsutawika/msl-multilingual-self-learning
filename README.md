@@ -51,3 +51,13 @@ DATA_PARALLEL=4 TENSOR_PARALLEL=2 \
 RUN=0 \
   sbatch run.sbatch
 ```
+
+## MSL lab training and lab evals: defaults
+
+The lab launchers under `scripts/port/` default to the new stack: platoon frontend + miles-tinker Trainer on lent pool
+nodes, the external Harbor LabAgent, the experience service with `credit: lab`, all settings from a run config
+(`configs/runs/labsel1.yaml` for `run_labsel.sh`); the lab evals default to the external LabAgent without token capture
+or forwarder spool. Opt out with `TRAINER_BACKEND=miles` (training) or `DISPATCH_AGENT_KIND=installed` (evals); LoRA
+(the 35B configs) needs `TRAINER_BACKEND=miles` and is refused otherwise. `scripts/port/run_labsel.sh dry-run` and
+`DRY_RUN=1 scripts/port/eval_lite_lab.sh ...` print what a launch resolves to. Details, the full switch table and the
+deprecation plan: `docs/port/README.md` ("Defaults and opt-outs").

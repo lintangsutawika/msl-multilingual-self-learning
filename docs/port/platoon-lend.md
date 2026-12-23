@@ -130,7 +130,11 @@ which stays at 0 with no watcher: conservative. Caveat: `k` restarts at 0 when a
 updater's counter, so versions would go backwards across a backend restart; C3 must carry the counter over (or offset
 it) before the stale filter can rely on it.
 
-## Launcher (`TRAINER_BACKEND=platoon`)
+## Launcher (`TRAINER_BACKEND=platoon`, the default)
+
+Since `defaults/new-stack` this is the default backend (docs/port/README.md "Defaults and opt-outs"); with it the
+launcher also defaults to the external agent and the experience service (`EXPERIENCE=1`, run config required). LoRA
+runs are refused here (miles-tinker cannot push adapters to lent engines): `TRAINER_BACKEND=miles`.
 
 `scripts/port/launch_lab.sh start` (and `run_labsel.sh` / `run_labsel_smoke.sh`, which pass it through):
 
@@ -144,7 +148,7 @@ it) before the stale filter can rely on it.
   auto-stop), the lent engines serve the base;
 - the client gets `FWD_INCLUDE_LENT_TO` and no `LATEST_FILE` (no weight watcher);
 - `stop` waits for the backend job to end (up to 10 min) and unlends; `status` shows `rollout.json` and the lent engines'
-  versions. `TRAINER_BACKEND=miles` (the default) is unchanged.
+  versions. `TRAINER_BACKEND=miles` (the opt-out, and the only path for LoRA) is unchanged.
 
 ## Real 1-node test (2026-12-18, passed)
 

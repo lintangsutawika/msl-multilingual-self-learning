@@ -1,4 +1,5 @@
-"""The platoon FRONTEND of TRAINER_BACKEND=platoon: platoon's rl trainer on MSL's spool (SpoolWorkflow), against the
+"""DEPRECATED (the EXPERIENCE=0 platoon path; the default frontend is src/experience/frontend.py; docs/port/README.md
+"Defaults and opt-outs"). The platoon FRONTEND of TRAINER_BACKEND=platoon: platoon's rl trainer on MSL's spool (SpoolWorkflow), against the
 miles-tinker backend (src/platoon_spool/backend.py). Run by scripts/port/backend.pbs on the backend's node, with the
 platoon venv's python (docs/port/platoon-loss-weights.patch and platoon-server-metrics.patch applied):
 

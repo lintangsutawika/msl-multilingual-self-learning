@@ -1,5 +1,12 @@
 # Experience service and credit estimators (design)
 
+**Default since `defaults/new-stack`:** `launch_lab.sh` / `run_labsel*.sh` run the experience path with no switch set
+(`TRAINER_BACKEND=platoon`, `DISPATCH_AGENT_KIND=external`, `EXPERIENCE=1`, `CAPTURE=0`), and a run config is
+required (`run_labsel.sh`: `configs/runs/labsel1.yaml`, `credit: lab`; smokes: `configs/runs/labsel-smoke.yaml`).
+Opt-out: `TRAINER_BACKEND=miles` (or `EXPERIENCE=0` for the spool path on platoon, C4 arm A). LoRA is refused on the
+default path. Deprecated, removed later: `SpoolWorkflow`, the forwarder spool, the `SPOOL_LAB_*` environment
+(docs/port/README.md "Defaults and opt-outs").
+
 Status: design (companion to `EXTERNAL_LAB_AGENT.md` §17). E0, E2 and E3-prep are implemented on branch
 `port/experience` (§9 records what was built and measured). E1, the PeerSource `LabCredit` estimator, was built on
 `port/labcredit-est` and is merged into `port/experience`.
@@ -250,7 +257,7 @@ The new path reads one file, `configs/runs/<name>.yaml` (`src/experience/runconf
   critic_only_steps, checkpoint_every, W&B;
 - `experience`: store, run, consumer, prefetch, kinds, prefer_kinds, lease_s, ready.
 
-The launcher (`launch_lab.sh` with `EXPERIENCE=1 RUN_CONFIG=...`) fills in the service url, the run and the token
+The launcher (`launch_lab.sh`, `EXPERIENCE=1` by default, `RUN_CONFIG=...` required) fills in the service url, the run and the token
 **file path**, then writes the resolved copy to `<trainer run>/run-config.yaml` and `<rollout run>/run-config.yaml`.
 
 - `src/experience/frontend.py --config` builds the trainer settings and `credit_options` from the file alone.
@@ -265,7 +272,7 @@ Environment variables that remain on the new path:
 
 | Variable | Where | Why |
 |---|---|---|
-| `RUN_CONFIG`, `EXPERIENCE=1`, `TRAINER_BACKEND=platoon`, `DISPATCH_AGENT_KIND=external`, `NAME` | launcher | which run and path |
+| `RUN_CONFIG`, `NAME` (`EXPERIENCE=1`, `TRAINER_BACKEND=platoon`, `DISPATCH_AGENT_KIND=external`, `CAPTURE=0` are the defaults) | launcher | which run and path |
 | `POOL_SPEC`, `HPCSB_FLEET_SPEC`, `QUEUE`, `PROJECT`, `WALLTIME`, `AUTO_STOP`, `POOL_WAIT`, `EXPERIENCE_STORE` / `_PY` / `_WALLTIME` / `_WAIT` | launcher | services and jobs (stage 2) |
 | `LAB_*` (agent and lab knobs), `DISPATCH_*` (dispatcher) | client job | rollout side, stage 2 |
 | `DISPATCH_EXPERIENCE_URL` / `_RUN` / `_TOKEN_FILE` / `_LAB_ENV` | client job → harbor | set by the launcher from the resolved config |
@@ -311,7 +318,8 @@ Two sources implement it:
 
 The frontend builds `credit_options` with `options_from_env(<run lab env>, max_staleness = train.max_staleness)` and
 `source = service_source(url, run, token_file)`. `src.credit.engine_lab:EngineLabCredit` (today's engine over the
-trial dirs, wrapped as an estimator) remains as `EXPERIENCE_CREDIT=engine`.
+trial dirs, wrapped as an estimator) remains as `credit: {estimator: engine}` in the run config (formerly
+`EXPERIENCE_CREDIT=engine`).
 
 ### 4.1 Options (`credit_options`) ↔ today's env
 

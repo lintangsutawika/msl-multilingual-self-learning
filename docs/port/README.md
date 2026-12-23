@@ -31,6 +31,61 @@ forwarder, the weight watcher, the dispatcher and every hpc-sandbox pod. That ca
 `SERVE_LOCAL=1` (default) keeps `scripts/rollout.sh` exactly as before (SGLang on the node), so evals
 (`scripts/serve/eval_multi.sh`, `~/wbq/eval_pool.sh`) and old launch templates work unchanged.
 
+## Defaults and opt-outs
+
+The new stack is the **default** (validated as C4 arm B, `scripts/experience/c4_arm.sh B`, `configs/runs/c4-B.yaml`).
+With no switch set, the training launchers (`scripts/port/launch_lab.sh`, `run_labsel.sh`, `run_labsel_smoke.sh`,
+`run_labsel_mixed_smoke.sh`) run the platoon frontend + miles-tinker Trainer on lent pool nodes, the external Harbor
+LabAgent, the experience service with `credit: lab` (`LabCreditEstimator`) and the per-experiment loss norm, all from a
+run config. The lab evals (`eval_lite_lab.sh`, `eval_full.sh`) run the external LabAgent with token capture off and no
+forwarder spool. Check what a launch resolves to without submitting anything:
+
+```bash
+scripts/port/run_labsel.sh dry-run              # or: scripts/port/launch_lab.sh start --dry-run
+DRY_RUN=1 scripts/port/eval_lite_lab.sh <eval name> base 0
+```
+
+| Switch | Old default | New default | Opt-out |
+|---|---|---|---|
+| `TRAINER_BACKEND` | `miles` (MILES `scripts/trainer.sh` + weight watcher) | `platoon` (`scripts/port/backend.pbs`: miles-tinker Trainer + platoon frontend on lent nodes; pool spec needs `"msl": {"single_key": true}`) | `TRAINER_BACKEND=miles` |
+| `DISPATCH_AGENT_KIND` (training) | `installed` (in-sandbox lab runner) | `external` (`src/agents/lab_openhands_agent.py:LabAgent`, `MSL_EXT_VENV`) | `installed`; defaults to it under `TRAINER_BACKEND=miles` |
+| `EXPERIENCE` | `0` (forwarder spool -> `SpoolWorkflow` / MILES spool reader) | `1` (experience service -> `ExperienceWorkflow`) | `0`; defaults to it under `TRAINER_BACKEND=miles` |
+| `RUN_CONFIG` | - (settings in `SPOOL_*` / trainer env) | **required** on the default path; `run_labsel.sh`: `configs/runs/labsel1.yaml`, smokes: `configs/runs/labsel-smoke.yaml` | - (the old path reads the env) |
+| credit | `SPOOL_REWARD=lab_accum` + `SPOOL_LAB_*` (engine in the trainer) | run config `credit: lab` (`LabCreditEstimator`); `engine` / `fixed` selectable in the config | `credit.estimator: engine` in the config, or the old path |
+| loss norm | `SPOOL_LOSS_NORM` (platoon spool path: `experiment`) | run config `trainer.loss_norm: experiment` (the frontend sets `PLATOON_EXPERIMENT_NORM=1`) | `loss_norm: platoon` in the config |
+| version shift | `SPOOL_VERSION_SHIFT` (must be -1 under miles-tinker) | run config `trainer.version_shift: -1` | - |
+| `CAPTURE` (forwarder spool) | `1` | `0` on the experience path (it never reads the spool) | `CAPTURE=1` (shadow spool); stays `1` on the old path |
+| lab evals `DISPATCH_AGENT_KIND` | `installed` | `external`, `DISPATCH_EXT_TOKENS=off`, `CAPTURE=0` | `DISPATCH_AGENT_KIND=installed` (then `CAPTURE` defaults to 1, as before); `DISPATCH_EXT_TOKENS=on` / `CAPTURE=1` when asked for |
+
+`TRAINER_BACKEND=miles` alone gives the whole old path (installed agent, spool, MILES trainer, the `SPOOL_*`
+environment). Any switch can still be set on its own: e.g. C4 arm A is `TRAINER_BACKEND=platoon
+DISPATCH_AGENT_KIND=installed EXPERIENCE=0` (spool -> `SpoolWorkflow`). Unchanged: single-agent (non-lab) OpenHands
+evals (`eval_lite.sh`, ...) and the Claude Code evals (`eval_lite_cc.sh`); the dispatcher's own fallback for a bare
+invocation stays `installed` (the launchers always pass the kind).
+
+**LoRA exception.** miles-tinker cannot push LoRA adapters to lent engines. A LoRA run (`LORA_RANK`, a `*_lora`
+`MEGATRON_MODEL_TYPE`, or a pool spec with `"msl": {"lora": true}` / `engine_args` `enable-lora`: the 35B configs,
+`run_q36*.sh`) is **refused** on the default path with a message to set `TRAINER_BACKEND=miles`; the launcher never
+switches it silently. Run them as `TRAINER_BACKEND=miles scripts/port/run_q36lab3.sh start`.
+This guard is temporary and lives in one function, `require_full_ft_for_lent_pool()` in `launch_lab.sh`
+(TODO: LoRA lending): LoRA adapter push from miles-tinker into lent SGLang engines is being built separately, and the
+default switch is meant to merge together with it, after which the guard is removed or relaxed.
+
+Other launchers on `launch_lab.sh` (`run_lab1-3.sh`, `run_accum*.sh`) have no single-key pool or run config: on the
+default path they are refused with that message; run them with `TRAINER_BACKEND=miles`.
+
+**Open decision:** `configs/runs/labsel1.yaml` `trainer.batch_experiences` is 49 (= labsel's 128 segments / ~2.6
+segments per experiment, C4 arm B's equivalence); 35 is the alternative. Marked in the file.
+
+**Deprecated (kept working, to be removed in a later PR once the default path has a full labsel run behind it):**
+- `SpoolWorkflow` / `TrialWorkflow` (`src/platoon_spool/workflow.py`) and the env-driven platoon frontend
+  (`src/platoon_spool/frontend.py`): the `EXPERIENCE=0` platoon path;
+- the forwarder spool (`CAPTURE=1` / `CAPTURE_DIR`), including the shadow spool next to the experience service;
+- the `SPOOL_LAB_*` environment (and `SPOOL_SOURCE`, `SPOOL_VERSION_SHIFT`, `SPOOL_LOSS_NORM` outside a run config):
+  replaced by the run config; `runconfig.from_env` stays as the converter for replays of old runs.
+Removal order: (1) the shadow spool and `SPOOL_SOURCE=spool` once nothing compares against it; (2) `SpoolWorkflow` and
+the env frontend; (3) `SPOOL_LAB_*` with the MILES path itself, once LoRA has a path on the new stack.
+
 ## Order of operations
 
 `scripts/port/launch_lab.sh start` (login node is fine: it only qsubs, writes files and polls status):
@@ -38,8 +93,10 @@ forwarder, the weight watcher, the dispatcher and every hpc-sandbox pod. That ca
 1. Fleet (if `HPCSB_FLEET_SPEC`): `sandboxhost start --spec fleet.json --no-wait` (idempotent).
 2. Pool: `scripts/port/pool.sh start`, then wait until `pool.sh status` succeeds (router serving), up to `POOL_WAIT`.
 3. Fleet: wait until `FLEET_MIN_HOSTS` hosts report `ready`, up to `FLEET_WAIT`.
-4. qsub the trainer (rt_HF, `scripts/trainer.sh`, lab-s1 settings) and the client (rt_HC, `rollout_client.sh`).
-   Job ids go to `runs/rollout-<NAME>/port-launch.env` for `status`/`stop`.
+4. qsub the trainer and the client (rt_HC, `rollout_client.sh`). Default: the experience service job (if not up), the
+   run in it, `pool.sh lend`, then `scripts/port/backend.pbs` (rt_HF; miles-tinker + `src.experience.frontend` on the
+   resolved run config). `TRAINER_BACKEND=miles`: `scripts/trainer.sh` (rt_HF, lab-s1 settings).
+   Job ids and the resolved switches go to `runs/rollout-<NAME>/port-launch.env` for `status`/`stop`/`restart-trainer`.
 
 The client then: refuses a run dir another live job owns -> waits for the upstream (`/health`, UPSTREAM mode) ->
 starts the forwarder (unix socket `/dev/shm/msl-<job>-<run>/llm.sock` for pods + `127.0.0.1:PORT+200` for host-side
@@ -83,7 +140,8 @@ Client (`rollout_client.sh` / `rollout.sh`; all other rollout.sh knobs pass thro
 | `MSL_VENV`, `MSL_DOTENV` | the checkout's `.venv`/`.env`, else the main checkout's (worktrees) | python env for forwarder/probe/watcher/dispatcher/harbor, and the verifier keys file |
 | `PORT` | 30010 | forwarder TCP port is PORT+200 (127.0.0.1); give concurrent clients on one node different PORTs |
 
-Launcher (`launch_lab.sh`): `NAME` (runs `rollout-<NAME>`, `trainer-<NAME>`), `POOL_SPEC`, `HPCSB_FLEET_SPEC`,
+Launcher (`launch_lab.sh`; the stack switches are in "Defaults and opt-outs": `TRAINER_BACKEND`, `DISPATCH_AGENT_KIND`,
+`EXPERIENCE`, `RUN_CONFIG`, `CAPTURE`): `NAME` (runs `rollout-<NAME>`, `trainer-<NAME>`), `POOL_SPEC`, `HPCSB_FLEET_SPEC`,
 `ROUNDS_IN_FLIGHT`, `LAB_K`, `LAB_M`, `LAB_EXP_MAX_ITER`, `LAB_EXP_MAX_SECONDS`, `LAB_MEMORY_MB`, `NUM_ROLLOUT`,
 `ROLLOUT_BATCH_SIZE`, `GLOBAL_BATCH_SIZE`, `LR`, `SPOOL_MAX_STALENESS`, `SEED`, `POOL_WAIT`, `FLEET_WAIT`,
 `FLEET_MIN_HOSTS`, `WALLTIME`, `EXCLUDE`, `TASKS`, `DIRECTIONS`.
