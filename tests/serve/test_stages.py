@@ -19,7 +19,8 @@ from src.experience import gate as G  # noqa: E402
 class FakeOps:
     """PBS, pool, fleet and service in memory. engine: ok | never (gateway never ready) | dies."""
 
-    def __init__(self, fleet_hosts=1, engine="ok", pool_ok=True, ready_after=0):
+    def __init__(self, fleet_hosts=1, engine="ok", pool_ok=True, ready_after=0, lora=False, adapter="ok"):
+        self.lora, self.adapter = lora, adapter
         self.calls, self.jobs, self.n, self.t = [], {}, 100, 0.0
         self.fleet_hosts, self.engine, self.pool_ok = fleet_hosts, engine, pool_ok
         self.lent, self.service_up, self.created = {}, False, {}
@@ -48,6 +49,11 @@ class FakeOps:
             eng.mkdir(parents=True, exist_ok=True)
             if self.engine == "ok":
                 (eng / "gateway.json").write_text(json.dumps({"status": "ready", "url": "http://e:1"}))
+                if self.lora and self.adapter == "ok":   # the launch push: adapter v1 loaded on every lent engine
+                    ad = Path(env["TRAINER_DIR"]) / "adapters"
+                    ad.mkdir(parents=True, exist_ok=True)
+                    (ad / "current.json").write_text(json.dumps({"name": "m@1", "version": 1, "engines": [
+                        f"http://n:{i}" for i in range(2)]}))
             elif self.engine == "dies":
                 self.jobs[job]["state"] = "F"
         return job
@@ -75,7 +81,9 @@ class FakeOps:
         if args[0] == "lend":
             run = args[args.index("--to") + 1]
             nodes = [args[i + 1] for i, a in enumerate(args) if a == "--node"]
-            self.lent = {n: {"to": run, "forward": True, "engines": {}} for n in nodes}
+            rd = Path(args[args.index("--run-dir") + 1])
+            extra = {"adapter_record": str(rd / "adapters" / "current.json")} if self.lora else {}
+            self.lent = {n: {"to": run, "forward": True, "engines": {}, **extra} for n in nodes}
         elif args[0] == "unlend":
             self.lent = {}
         return self.P()
@@ -306,12 +314,33 @@ def test_old_path_miles(env):
     assert ("pool", "lend") not in ops.calls
 
 
-def test_lora_refused_before_anything(env):
+def test_lora_without_lora_engines_refused_before_anything(env):
     ops = FakeOps()
-    x = ctx(env, ops, LORA_RANK="16")
-    with pytest.raises(C.ConfigError, match="TRAINER_KIND=miles"):
+    x = ctx(env, ops, LORA_RANK="16")          # a LoRA run on a pool without --enable-lora engines
+    with pytest.raises(C.ConfigError, match="no LoRA engines"):
         S.up_all(x)
     assert ops.calls == []
+
+
+LORA = {"POOL_SPEC": str(REPO / "configs/pool/msl-pool-q36-lend.json"),
+        "RUN_CONFIG": str(REPO / "configs/runs/labsel-35b-smoke.yaml")}
+
+
+def test_lora_trainer_stage_waits_for_the_launch_adapter_push(env):
+    ops = FakeOps(lora=True)
+    x = ctx(env, ops, **LORA)
+    S.up_all(x)
+    eng = next(v for v in ops.jobs.values() if v["script"].endswith("backend.pbs"))["env"]
+    assert (eng["LR"], eng["KL_COEF"], eng["ALGORITHM_GATE"]) == ("1e-05", "0.0", "1")
+    assert set(x.st.stages) == set(S.ORDER)
+
+
+def test_lora_adapter_never_pushed_stops_before_the_algorithm(env):
+    ops = FakeOps(lora=True, adapter="never")
+    x = ctx(env, ops, **LORA)
+    with pytest.raises(S.StageError, match="adapter v1"):
+        S.up_all(x)
+    assert ("touch", "START_ALGORITHM") not in ops.calls and "rollout-t1" not in [c[1] for c in ops.calls if c[0] == "qsub"]
 
 
 def test_launched_switches_win_over_a_later_shell(env):

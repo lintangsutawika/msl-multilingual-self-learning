@@ -105,23 +105,38 @@ def test_explicit_switches_are_honoured(env):
     assert setting(out, "RUN_CONFIG")[0].endswith("configs/runs/c4-B.yaml") and setting(out, "CAPTURE")[0] == "1"
 
 
+def test_lora_takes_the_default_path_on_a_lora_lend_pool(env):
+    """LoRA lending (docs/port/lora-lending.md): the 35B on the default path with the LoRA lend pool."""
+    rc, out = run(["scripts/port/run_labsel35_smoke.sh", "dry-run"], env)
+    assert rc == 0, out
+    assert setting(out, "TRAINER_KIND") == ("platoon", "default") and setting(out, "EXPERIENCE") == ("1", "default")
+    assert setting(out, "POOL_SPEC")[0].endswith("configs/pool/msl-pool-q36-lend.json")
+    assert setting(out, "RUN_CONFIG")[0].endswith("configs/runs/labsel-35b-smoke.yaml")
+    assert "LORA=pool spec" in out and "adapter v1" in out
+    if "credit: lab" in out:
+        assert "lr 1e-05" in out and "kl_coef 0.0" in out
+
+
 @pytest.mark.parametrize("script", ["scripts/port/run_q36.sh", "scripts/port/run_q36lab3.sh", "scripts/port/run_q36_smoke.sh"])
-def test_lora_refused_on_the_default_path(env, script):
+def test_lora_refused_only_without_lora_engines(env, script):
+    """The old 35B launchers' pools have no --enable-lora engines (merged-weight sync): refused on the default path,
+    with the two ways out; TRAINER_KIND=miles (alias TRAINER_BACKEND) keeps the old MILES LoRA path."""
     rc, out = run([script, "dry-run"], env)
-    assert rc != 0 and "REFUSED" in out and "LoRA" in out and "TRAINER_BACKEND=miles" in out, out
-    rc, out = run([script, "dry-run"], env, TRAINER_BACKEND="platoon")   # explicit platoon: refused as well
-    assert rc != 0 and "cannot push LoRA adapters" in out
-    rc, out = run([script, "dry-run"], env, TRAINER_BACKEND="miles")      # the opt-out runs
+    assert rc != 0 and "no LoRA engines" in out and "msl-pool-q36-lend.json" in out and "TRAINER_BACKEND=miles" in out, out
+    rc, out = run([script, "dry-run"], env, TRAINER_KIND="miles")
     assert rc == 0, out
     assert setting(out, "DISPATCH_AGENT_KIND") == ("installed", "default") and "scripts/trainer.sh" in out
+    rc, out = run([script, "dry-run"], env, TRAINER_BACKEND="miles")      # the alias
+    assert rc == 0, out
 
 
-def test_lora_pool_spec_alone_is_refused(env):
-    pool = str(REPO / "configs/pool/msl-pool-q36-lora.json")
-    rc, out = run(["scripts/port/launch_lab.sh", "dry-run"], env, POOL_SPEC=pool, RUN_CONFIG=str(REPO / "configs/runs/labsel1.yaml"))
-    assert rc != 0 and "pool spec msl.lora" in out and "TRAINER_BACKEND=miles" in out
+def test_shared_outer_lora_pool_is_refused(env):
+    pool = str(REPO / "configs/pool/msl-pool-q36-lora.json")     # the old watcher path's pool: shared-outer experts
+    rc, out = run(["scripts/port/launch_lab.sh", "dry-run"], env, POOL_SPEC=pool,
+                  RUN_CONFIG=str(REPO / "configs/runs/labsel-35b-smoke.yaml"))
+    assert rc != 0 and "shared-outer" in out and "msl-pool-q36-lend.json" in out
     rc, out = run(["scripts/port/launch_lab.sh", "dry-run"], env, POOL_SPEC=pool, MEGATRON_MODEL_TYPE="qwen3.6-35B-A3B_lora",
-                  TRAINER_BACKEND="miles")
+                  TRAINER_KIND="miles")
     assert rc == 0, out
 
 
@@ -142,14 +157,13 @@ def test_default_path_refusals(env):
     assert rc == 2
 
 
-def test_lora_guard_is_one_removable_check():
-    """The LoRA refusal lives in require_full_ft_for_lent_pool only (TODO: LoRA lending), called from check()."""
+def test_lora_guard_removed():
+    """LoRA lending landed: no blanket LoRA refusal; check_lora_lend refuses only pools whose engines cannot take the
+    trainer engine's adapters."""
     src = (REPO / "src/serve/config.py").read_text()
-    assert src.count("REFUSED: this is a LoRA run") == 1 and "TODO(LoRA lending)" in src
-    fn = src[src.index("def require_full_ft_for_lent_pool"):]
-    assert "REFUSED: this is a LoRA run" in fn[:fn.index("\ndef ")]
+    assert "require_full_ft_for_lent_pool" not in src and "TODO(LoRA lending)" not in src
     chk = src[src.index("def check("):]
-    assert "require_full_ft_for_lent_pool(L)" in chk[:chk.index("\ndef ")]
+    assert "check_lora_lend(L)" in chk[:chk.index("\ndef ")]
 
 
 def test_launch_lab_delegates_to_the_serve_cli():

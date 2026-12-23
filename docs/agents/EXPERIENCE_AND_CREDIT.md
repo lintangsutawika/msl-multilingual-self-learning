@@ -3,8 +3,8 @@
 **Default since `defaults/new-stack`:** `launch_lab.sh` / `run_labsel*.sh` run the experience path with no switch set
 (`TRAINER_BACKEND=platoon`, `DISPATCH_AGENT_KIND=external`, `EXPERIENCE=1`, `CAPTURE=0`), and a run config is
 required (`run_labsel.sh`: `configs/runs/labsel1.yaml`, `credit: lab`; smokes: `configs/runs/labsel-smoke.yaml`).
-Opt-out: `TRAINER_BACKEND=miles` (or `EXPERIENCE=0` for the spool path on platoon, C4 arm A). LoRA is refused on the
-default path. Deprecated, removed later: `SpoolWorkflow`, the forwarder spool, the `SPOOL_LAB_*` environment
+Opt-out: `TRAINER_BACKEND=miles` (or `EXPERIENCE=0` for the spool path on platoon, C4 arm A). LoRA pools take the
+default path too (docs/port/lora-lending.md). Deprecated, removed later: `SpoolWorkflow`, the forwarder spool, the `SPOOL_LAB_*` environment
 (docs/port/README.md "Defaults and opt-outs").
 
 Status: design (companion to `EXTERNAL_LAB_AGENT.md` §17). E0, E2 and E3-prep are implemented on branch

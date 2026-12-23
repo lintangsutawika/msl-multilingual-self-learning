@@ -231,13 +231,17 @@ def engine_env(L: C.Launch, st: State) -> dict:
            "MSL_REPO": str(C.REPO), "KL_COEF": L.get("KL_COEF", "0.01"), "WALLTIME": L.walltime,
            "SPOOL_LOSS_NORM": L.get("SPOOL_LOSS_NORM", "experiment"),
            "SPOOL_VERSION_SHIFT": L.get("SPOOL_VERSION_SHIFT", "-1")}
+    if C.lora_pool(L)["lora"]:
+        # a LoRA pool (the 35B, docs/port/lora-lending.md): the engine trains an adapter (disk-lora push); the old 35B
+        # recipe's defaults: lr 1e-5, no KL (the engine refuses KL_COEF != 0 under LoRA)
+        env.update(LR=L.get("LR", "1e-5"), KL_COEF=L.get("KL_COEF", "0"))
     if L.experience:
         from src.experience import runconfig as RC
 
         rc = RC.load(st.resolved_config)
         t = rc["trainer"]
-        env.update(KL_COEF=str(t["kl_coef"]), NUM_ROLLOUT=str(t["steps"]), GLOBAL_BATCH_SIZE=str(t["batch_experiences"]),
-                   ROLLOUT_BATCH_SIZE=str(t["batch_experiences"]), ALGORITHM_GATE="1",
+        env.update(KL_COEF=str(t["kl_coef"]), LR=str(t["lr"]), NUM_ROLLOUT=str(t["steps"]),
+                   GLOBAL_BATCH_SIZE=str(t["batch_experiences"]), ROLLOUT_BATCH_SIZE=str(t["batch_experiences"]), ALGORITHM_GATE="1",
                    FRONTEND_CMD=f"{L.exp_py} -m src.experience.frontend --run-dir $TRAINER_DIR/backend "
                                 f"--config {st.resolved_config}")
     return env
@@ -298,9 +302,17 @@ def up_trainer(x: Ctx, restart: bool = False) -> None:
     x.wait("trainer engine (miles-tinker) attached to the lent engines", engine_ready, L.wait_s("ENGINE_WAIT", 7200))
 
     def pushed():
-        vs = {u: v for n in _lent_mine(x).values() for u, v in (n.get("engines") or {}).items()}
+        mine = _lent_mine(x)
+        vs = {u: v for n in mine.values() for u, v in (n.get("engines") or {}).items()}
+        recs = {n.get("adapter_record") for n in mine.values() if n.get("adapter_record")}
+        if recs:   # LoRA: the launch adapter push (v1) is loaded on every lent engine (current.json is written after)
+            cur = [ops.read_json(Path(r)) or {} for r in recs]
+            loaded = {e for c in cur for e in (c.get("engines") or [])}
+            ok = all(int(c.get("version") or 0) >= 1 for c in cur) and len(loaded) >= len(vs) > 0
+            return ok, f"adapter {[c.get('name') for c in cur]} v{[c.get('version') for c in cur]} on {len(loaded)} engines"
         return bool(vs) and all(v is not None for v in vs.values()), f"engine versions {sorted(set(map(str, vs.values())))}"
-    x.wait("launch push: every lent engine reports a weight version", pushed, L.wait_s("PUSH_WAIT", 900))
+    x.wait("launch push: every lent engine holds the launch weights (LoRA: adapter v1 loaded)", pushed,
+           L.wait_s("PUSH_WAIT", 900))
     if L.experience:
         ops.touch(eng / "START_ALGORITHM")
 
@@ -586,9 +598,10 @@ READINESS = {
                  "harness: the agent venv imports harbor + openhands-sdk + litellm, lab tools present; nothing lent",
     "experience": "service /v1/health answers; the run exists with the run config's ready policy; resolved config "
                   "written",
-    "trainer": "pool nodes lent to the run (drained, checked, forward); trainer engine gateway ready (attached to the "
-               "lent engines); launch push: every lent engine reports a weight version; trainer algorithm connected "
-               "(algorithm.json)",
+    "trainer": "pool nodes lent to the run (drained, checked, forward; LoRA pools: adapter checks); trainer engine "
+               "gateway ready (attached to the lent engines; LoRA: disk-lora mode); launch push: every lent engine "
+               "reports a weight version (LoRA: adapter v1 loaded on every lent engine, adapters/current.json); "
+               "trainer algorithm connected (algorithm.json)",
     "train": "GO -> the algorithm's handshake (ready policy / config + policy version) passed (registered); it then "
              "waits for trainer.min_ready ready experiences (default one batch) before its first step",
     "dispatch": "client job known to PBS (--wait: running and endpoint.env written); restartable on its own; "

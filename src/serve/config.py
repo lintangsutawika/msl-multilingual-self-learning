@@ -122,6 +122,19 @@ def _pool(spec: str) -> dict:
     return json.loads(Path(spec).read_text())
 
 
+def lora_pool(L: Launch) -> dict:
+    """The pool spec's LoRA facts: {"lora": bool (engines take adapters), "shared_outer": bool}."""
+    if not (L.pool_spec and Path(L.pool_spec).is_file()):
+        return {"lora": False, "shared_outer": False}
+    try:
+        d = _pool(L.pool_spec)
+    except ValueError:
+        return {"lora": False, "shared_outer": False}
+    ea = (d.get("spec") or {}).get("engine_args") or {}
+    on = bool((d.get("msl") or {}).get("lora") or ea.get("enable-lora") or ea.get("enable_lora"))
+    return {"lora": on, "shared_outer": bool(ea.get("experts-shared-outer-loras") or ea.get("experts_shared_outer_loras"))}
+
+
 def lora_reason(L: Launch) -> str:
     """Why this run is LoRA ("" when it is not): LORA_RANK / MEGATRON_MODEL_TYPE (the MILES trainer's switches,
     run_q36*.sh) or the pool spec ("msl": {"lora": true}, engine_args enable-lora)."""
@@ -131,33 +144,28 @@ def lora_reason(L: Launch) -> str:
     m = L.env.get("MEGATRON_MODEL_TYPE") or ""
     if m.endswith(("_lora", "-lora")):
         return f"MEGATRON_MODEL_TYPE={m}"
-    if L.pool_spec and Path(L.pool_spec).is_file():
-        try:
-            d = _pool(L.pool_spec)
-        except ValueError:
-            return ""
-        ea = (d.get("spec") or {}).get("engine_args") or {}
-        if (d.get("msl") or {}).get("lora"):
-            return "pool spec msl.lora"
-        if ea.get("enable-lora") or ea.get("enable_lora"):
-            return "pool spec engine_args enable-lora"
+    if lora_pool(L)["lora"]:
+        return "pool spec msl.lora / engine_args enable-lora"
     return ""
 
 
-def require_full_ft_for_lent_pool(L: Launch) -> None:
-    """The temporary LoRA guard (the only place it lives). The miles-tinker trainer engine cannot yet push LoRA
-    adapters into lent SGLang engines, so a LoRA run on TRAINER_KIND=platoon is refused, never switched to miles
-    silently. TODO(LoRA lending): remove or relax this check when LoRA adapter push into lent engines lands (the
-    separate LoRA-lending workstream); TRAINER_KIND=miles keeps the old MILES LoRA path either way."""
+def check_lora_lend(L: Launch) -> None:
+    """LoRA on the default path (docs/port/lora-lending.md): the trainer engine (miles-tinker msl-lora, disk-lora sync)
+    pushes adapters into the lent engines, so the pool's engines must take adapters (enable-lora) in the per-expert
+    layout miles' multi-LoRA trains. Refused otherwise, with what to use instead."""
     if L.trainer_kind != "platoon":
         return
-    why = lora_reason(L)
-    if why:
+    why, pool = lora_reason(L), lora_pool(L)
+    if why and not pool["lora"]:
         raise ConfigError(
-            f"REFUSED: this is a LoRA run ({why}) and TRAINER_KIND=platoon ({L.origin['TRAINER_KIND']}): the "
-            "miles-tinker Trainer cannot push LoRA adapters to lent engines (yet: LoRA lending is in progress). Set "
-            "TRAINER_KIND=miles (or its alias TRAINER_BACKEND=miles) (the MILES trainer + weight watcher, installed "
-            "agent, spool) for LoRA runs; the launcher does not switch it for you.")
+            f"REFUSED: this is a LoRA run ({why}) but POOL_SPEC={L.pool_spec} has no LoRA engines (--enable-lora): the "
+            "trainer engine pushes adapters into the lent engines. Use a LoRA lend pool (configs/pool/"
+            "msl-pool-q36-lend.json) with a LoRA run config (configs/runs/labsel-35b.yaml), or TRAINER_KIND=miles (or "
+            "its alias TRAINER_BACKEND=miles) for the old MILES LoRA path.")
+    if pool["lora"] and pool["shared_outer"]:
+        raise ConfigError(
+            f"REFUSED: POOL_SPEC={L.pool_spec} uses shared-outer expert LoRAs (experts-shared-outer-loras); miles' "
+            "multi-LoRA trains the per-expert layout: use configs/pool/msl-pool-q36-lend.json, or TRAINER_KIND=miles.")
 
 
 def check(L: Launch) -> None:
@@ -166,7 +174,7 @@ def check(L: Launch) -> None:
         raise ConfigError("set POOL_SPEC=<pool.json> (scripts/port/pool.sh)")
     if not Path(L.pool_spec).is_file():
         raise ConfigError(f"POOL_SPEC {L.pool_spec} not found")
-    require_full_ft_for_lent_pool(L)
+    check_lora_lend(L)
     if L.trainer_kind == "platoon" and not (_pool(L.pool_spec).get("msl") or {}).get("single_key"):
         raise ConfigError(f"TRAINER_KIND=platoon ({L.origin['TRAINER_KIND']}) needs a pool spec with \"msl\": "
                           f"{{\"single_key\": true}} (miles sends one key); POOL_SPEC={L.pool_spec} has none (or opt "

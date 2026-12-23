@@ -137,7 +137,7 @@ it) before the stale filter can rely on it.
 
 Since `defaults/new-stack` this is the default Trainer (docs/port/README.md "Defaults and opt-outs"); with it the
 launcher also defaults to the external agent and the experience service (`EXPERIENCE=1`, run config required). LoRA
-runs are refused here (miles-tinker cannot push adapters to lent engines): `TRAINER_BACKEND=miles`.
+pools are lent too (disk-lora adapter push; `lora-lending.md`).
 
 `scripts/port/launch_lab.sh start` (and `run_labsel.sh` / `run_labsel_smoke.sh`, which pass it through):
 
@@ -151,7 +151,7 @@ runs are refused here (miles-tinker cannot push adapters to lent engines): `TRAI
   auto-stop), the lent engines serve the base;
 - the client gets `FWD_INCLUDE_LENT_TO` and no `LATEST_FILE` (no weight watcher);
 - `stop` waits for the Trainer job to end (up to 10 min) and unlends; `status` shows `rollout.json` and the lent engines'
-  versions. `TRAINER_BACKEND=miles` (the opt-out, and the only path for LoRA) is unchanged.
+  versions. `TRAINER_KIND=miles` (the opt-out; also the old MILES LoRA path) is unchanged.
 
 ## Real 1-node test (2026-12-18, passed)
 

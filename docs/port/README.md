@@ -70,13 +70,19 @@ DISPATCH_AGENT_KIND=installed EXPERIENCE=0` (spool -> `SpoolWorkflow`). Unchange
 evals (`eval_lite.sh`, ...) and the Claude Code evals (`eval_lite_cc.sh`); the dispatcher's own fallback for a bare
 invocation stays `installed` (the launchers always pass the kind).
 
-**LoRA exception.** miles-tinker cannot push LoRA adapters to lent engines. A LoRA run (`LORA_RANK`, a `*_lora`
-`MEGATRON_MODEL_TYPE`, or a pool spec with `"msl": {"lora": true}` / `engine_args` `enable-lora`: the 35B configs,
-`run_q36*.sh`) is **refused** on the default path with a message to set `TRAINER_KIND=miles`; the launcher never
-switches it silently. Run them as `TRAINER_KIND=miles scripts/port/run_q36lab3.sh start`.
-This guard is temporary and lives in one function, `require_full_ft_for_lent_pool()` in `launch_lab.sh`
-(TODO: LoRA lending): LoRA adapter push from miles-tinker into lent SGLang engines is being built separately, and the
-default switch is meant to merge together with it, after which the guard is removed or relaxed.
+**LoRA (the 35B) on the default path** (docs/port/lora-lending.md, merged from PR #37): a LoRA pool is lent like a
+full-FT one; the trainer engine runs the miles-tinker `msl-lora` tree (`--tinker-train-mode lora`, TP2 x EP8, r16 / a32)
+and pushes each adapter version with disk-lora: every lent engine `/load_lora_adapter`s it, then
+`<trainer run>/adapters/current.json` names it (the forwarder sends it per call and records its version). Use the
+LoRA lend pool `configs/pool/msl-pool-q36-lend.json` (per-expert layout; a multi-node copy for a full run) with
+`configs/runs/labsel-35b.yaml` (lr 1e-5, KL 0: the engine refuses KL under LoRA); the smoke is
+`scripts/port/run_labsel35_smoke.sh` (`labsel-35b-smoke.yaml`). The stage-3 gate for a LoRA pool is the launch adapter
+push: adapter v1 loaded on every lent engine. Refused only when the engines cannot take the adapters: a LoRA run on a pool
+without `--enable-lora` engines (the old `run_q36*.sh` pools, merged-weight sync) or a shared-outer expert-LoRA pool
+(`msl-pool-q36-lora.json`). The old MILES LoRA path stays: `TRAINER_KIND=miles scripts/port/run_q36lab3.sh start`.
+The trainer algorithm loads the tokenizer offline from the HF hub cache: on ABCI
+`~/.cache/huggingface/hub/models--Qwen--Qwen3.6-35B-A3B` holds the snapshot's tokenizer / config files; a fresh machine
+needs that entry too.
 
 Other launchers on `launch_lab.sh` (`run_lab1-3.sh`, `run_accum*.sh`) have no single-key pool or run config: on the
 default path they are refused with that message; run them with `TRAINER_KIND=miles`.
@@ -91,7 +97,7 @@ segments per experiment, C4 arm B's equivalence); 35 is the alternative. Marked 
 - the `SPOOL_LAB_*` environment (and `SPOOL_SOURCE`, `SPOOL_VERSION_SHIFT`, `SPOOL_LOSS_NORM` outside a run config):
   replaced by the run config; `runconfig.from_env` stays as the converter for replays of old runs.
 Removal order: (1) the shadow spool and `SPOOL_SOURCE=spool` once nothing compares against it; (2) `SpoolWorkflow` and
-the env trainer algorithm; (3) `SPOOL_LAB_*` with the MILES path itself, once LoRA has a path on the new stack.
+the env trainer algorithm; (3) `SPOOL_LAB_*` with the MILES path itself, once the 35B has a full run on the new stack.
 
 ## Production sequence
 
