@@ -41,6 +41,7 @@ DEFAULTS: dict[str, Any] = {
     "credit": {"estimator": "lab", "options": {}},
     "trainer": {"steps": 20, "batch_experiences": 49, "lr": 2e-6, "kl_coef": 0.01, "max_staleness": 6,
                 "max_tokens": 131072, "loss_norm": "experiment", "version_shift": -1, "critic_only_steps": 0,
+                "min_ready": None, "min_ready_timeout_s": 0,
                 "checkpoint_every": None, "sample_timeout_s": 86400, "wandb_name": None,
                 "wandb_project": "msl-lifelong", "wandb_mode": "offline"},
     "experience": {"store": None, "run": None, "url": None, "token_file": None, "consumer": "platoon", "prefetch": 4,
@@ -83,6 +84,8 @@ def validate(cfg: dict) -> dict:
         raise RunConfigError(f"trainer.loss_norm {t['loss_norm']!r}: platoon | experiment")
     if x["ready"]["window"] is None:
         x["ready"]["window"] = t["max_staleness"]
+    if t["min_ready"] is not None and int(t["min_ready"]) < 1:
+        raise RunConfigError("trainer.min_ready: >= 1 (unset = batch_experiences)")
     if cfg["credit"]["estimator"] == "lab":
         lab_options(cfg, check_only=True)
     return cfg
@@ -156,6 +159,33 @@ def plugin_lab_env(cfg: dict, paths: dict) -> dict:
     return env
 
 
+def min_ready(cfg: dict) -> int:
+    """How many ready experiences the trainer algorithm waits for before its first step (unset: one batch)."""
+    t = cfg["trainer"]
+    return int(t["min_ready"] if t["min_ready"] is not None else t["batch_experiences"])
+
+
+def service_run_config(cfg: dict) -> dict:
+    """The service-side run config the launcher creates and the trainer algorithm's handshake checks."""
+    t, x = cfg["trainer"], cfg["experience"]
+    return {"version_shift": t["version_shift"], "max_staleness": t["max_staleness"],
+            "critic_only_steps": t["critic_only_steps"], "ready_policy": "lab_peers",
+            "ready_options": {"window": x["ready"]["window"], "min_peers": x["ready"]["min_peers"],
+                              "peer_timeout": x["ready"]["peer_timeout"]},
+            "kinds": list(x["kinds"])}
+
+
+def write_plugin_env(cfg: dict, rollout_dir, exclude: str, out) -> Path:
+    """<rollout run>/experience-lab-env.json: the Harbor plugin's outcome settings, from the config."""
+    o, r = cfg["credit"]["options"], Path(rollout_dir)
+    paths = {"SPOOL_TRIALS_DIR": r / "trials", "SPOOL_RECORDS_DIR": r / "records",
+             "SPOOL_LAB_INDEX_DIR": r / "lab_index", "SPOOL_SEL_DIR": r / "selections", "SPOOL_DIR": r / "spool",
+             "SPOOL_TASKS_DIR": o.get("tasks_dir"), "SCORE_KEYS_DIR": o.get("score_keys_dir") or o.get("tasks_dir"),
+             "METRIC_DIRECTIONS": o.get("directions_file"), "SPOOL_EXCLUDE_TASKS": exclude or None}
+    Path(out).write_text(json.dumps(plugin_lab_env(cfg, paths), indent=1))
+    return Path(out)
+
+
 def from_env(env, name: str | None = None) -> dict:
     """A config equivalent to today's environment (SPOOL_* / LAB_* / trainer variables): the converter for old runs."""
     from src.lab_credit.config import LabConfig
@@ -209,13 +239,7 @@ def main(argv=None) -> int:
             return 0
         cfg = load(a.config)
         if a.cmd == "plugin-env":
-            o, r = cfg["credit"]["options"], Path(a.rollout_dir)
-            paths = {"SPOOL_TRIALS_DIR": r / "trials", "SPOOL_RECORDS_DIR": r / "records",
-                     "SPOOL_LAB_INDEX_DIR": r / "lab_index", "SPOOL_SEL_DIR": r / "selections", "SPOOL_DIR": r / "spool",
-                     "SPOOL_TASKS_DIR": o.get("tasks_dir"), "SCORE_KEYS_DIR": o.get("score_keys_dir") or o.get("tasks_dir"),
-                     "METRIC_DIRECTIONS": o.get("directions_file"), "SPOOL_EXCLUDE_TASKS": a.exclude or None}
-            Path(a.out).write_text(json.dumps(plugin_lab_env(cfg, paths), indent=1))
-            print(a.out)
+            print(write_plugin_env(cfg, a.rollout_dir, a.exclude, a.out))
         elif a.cmd == "check":
             check_env()
             print("ok")

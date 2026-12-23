@@ -23,7 +23,7 @@ mkdir -p "$TRAINER_DIR"
 log "job ${PBS_JOBID:-local} on $(hostname); repo $REPO; run $BACKEND_RUN_ID"
 PYTHONPATH="$REPO" "$HOSTPY" -m src.platoon_spool.backend config --rollout-json "$ROLLOUT_JSON" --trainer-dir "$TRAINER_DIR" \
   || { log "config failed"; exit 1; }
-rm -f "$BK/STOP" "$BK/gateway.json"
+rm -f "$BK/STOP" "$BK/gateway.json" "$BK/START_ALGORITHM" "$BK/STOP_ALGORITHM" "$BK/GO" "$BK/algorithm.json"
 PYTHONPATH="$HF_SRC" PYTHONUNBUFFERED=1 "$HOSTPY" -m harnessforge.train gateway-job --run-dir "$BK" \
   >> "$TRAINER_DIR/backend.gateway.log" 2>&1 &
 GW=$!
@@ -44,14 +44,29 @@ if [ "$(status)" = ready ]; then
     python3 -c 'import json,os,sys; a=json.loads(sys.argv[1]); os.execvp(a[0], a)' "$ARGV" >> "$TRAINER_DIR/export.log" 2>&1 &
     EXPORTER=$!
   fi
-  if [ -n "${FRONTEND_CMD:-}" ]; then
+  # ALGORITHM_GATE=1 (the production sequence, python -m src.serve up trainer): the trainer algorithm starts only when
+  # the launcher writes $BK/START_ALGORITHM (after the engine's readiness gate); it then connects, waits for $BK/GO
+  # (`up train`), registers with the experience service and waits for enough ready experiences (src/experience/gate.py).
+  if [ "${ALGORITHM_GATE:-0}" = 1 ]; then
+    log "trainer engine ready; waiting for START_ALGORITHM (python -m src.serve up trainer)"
+    while [ ! -e "$BK/START_ALGORITHM" ] && [ "$STOPPING" = 0 ] && [ ! -e "$BK/STOP_ALGORITHM" ] && kill -0 "$GW" 2>/dev/null; do sleep 5; done
+  fi
+  if [ "$STOPPING" = 1 ] || [ -e "$BK/STOP_ALGORITHM" ] || ! kill -0 "$GW" 2>/dev/null; then
+    log "not starting the trainer algorithm (stopping, STOP_ALGORITHM, or the engine ended)"; FRONT=""
+  elif [ -n "${FRONTEND_CMD:-}" ]; then
+    export ALGORITHM_GATE="${ALGORITHM_GATE:-0}"
     bash -c "$FRONTEND_CMD" >> "$TRAINER_DIR/frontend.log" 2>&1 &
+    FRONT=$!
   else
     "$PLATOON_PY" -m src.platoon_spool.frontend --run-dir "$BK" >> "$TRAINER_DIR/frontend.log" 2>&1 &
+    FRONT=$!
   fi
-  FRONT=$!
+  # `python -m src.serve down algorithm` writes STOP_ALGORITHM: stop the trainer algorithm, keep the engine for teardown
+  if [ -n "$FRONT" ]; then
+    ( while kill -0 "$FRONT" 2>/dev/null; do [ -e "$BK/STOP_ALGORITHM" ] && { kill -TERM "$FRONT" 2>/dev/null; break; }; sleep 5; done ) &
+  fi
   # wait returns early on a trapped signal: wait again until the trainer algorithm is really gone
-  while kill -0 "$FRONT" 2>/dev/null; do wait "$FRONT"; rc=$?; done
+  while [ -n "$FRONT" ] && kill -0 "$FRONT" 2>/dev/null; do wait "$FRONT"; rc=$?; done
   log "trainer algorithm exited rc=$rc"
 else
   log "trainer engine never became ready (status $(status)); see $BK/logs/gateway*.log"

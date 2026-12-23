@@ -91,6 +91,18 @@ def main(argv=None) -> int:
           f"{rc['experience']['run']} (config {a.config})", flush=True)
     if a.dry_run:
         return 0
+    staged = os.environ.get("ALGORITHM_GATE") == "1"
+    if staged:  # the production sequence's gates (src/experience/gate.py): connected -> GO -> registered -> min_ready
+        from src.experience import gate
+        from src.experience.client import ExperienceClient
+
+        x = rc["experience"]
+        try:
+            gate.run_gates(ExperienceClient.from_options(x["url"], x["run"], x["token_file"]), rc, run_dir,
+                           log=lambda m: print(m, flush=True))
+        except gate.GateError as e:
+            gate.write_status(run_dir, "failed", error=str(e))
+            raise SystemExit(f"[trainer algorithm] {e}")
     ip = g.get("ip", "")
     deps = os.path.expanduser(f"~/msl-experience-deps/py{sys.version_info.major}.{sys.version_info.minor}")
     e = {**os.environ, "TINKER_BASE_URL": g["url"], "TINKER_API_KEY": "tml-local",
@@ -102,6 +114,9 @@ def main(argv=None) -> int:
            [sys.executable, "-c", "import sys; from platoon.cli import main; sys.argv=['platoon']+sys.argv[1:]; "
             "sys.exit(main())", "train", str(path)])
     rc_code = subprocess.call(cmd, env=e, cwd=str(REPO))
+    if staged:
+        from src.experience import gate
+        gate.write_status(run_dir, "ended", rc=rc_code)
     # the final checkpoint is written as platoon ends, after the workflow's watcher last looked: sweep it now
     try:
         from src.experience.client import ExperienceClient
