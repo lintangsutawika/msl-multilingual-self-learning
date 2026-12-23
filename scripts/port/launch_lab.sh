@@ -117,7 +117,7 @@ lend_nodes() {
   pool_ctl lend --to "$BACKEND_RUN_ID" "${args[@]}" --run-dir "${S}/${TRAINER_RUN}" --on-restart latest >/dev/null
 }
 unlend_nodes() {
-  log "unlend: nodes lent to ${BACKEND_RUN_ID} back to the pool (base policy reloaded + verified)"
+  log "unlend: nodes lent to ${BACKEND_RUN_ID} back to the pool (base policy reloaded + verified; LoRA pools: adapters unloaded)"
   pool_ctl unlend --to "$BACKEND_RUN_ID" --run-dir "${S}/${TRAINER_RUN}" >/dev/null
 }
 # The miles-tinker backend + platoon frontend job (scripts/port/backend.pbs, docs/port/platoon-c3.md). It gets the
@@ -131,6 +131,12 @@ start_backend() {
     return 0
   fi
   [ -f "$script" ] || { log "BACKEND_SCRIPT $script not found"; return 1; }
+  # A LoRA pool (the 35B, docs/port/lora-lending.md): the backend trains an adapter; the old 35B recipe's defaults
+  # (lr 1e-5, no KL: miles-tinker's KL reference is full-FT only and the backend refuses KL_COEF != 0 under LoRA)
+  local kl_default=0.01 lr_default=2e-6
+  if python3 -c 'import json,sys; sys.exit(0 if (json.load(open(sys.argv[1])).get("msl") or {}).get("lora") else 1)' "$POOL_SPEC"; then
+    kl_default=0 lr_default=1e-5
+  fi
   # the experience path's settings are in its run config: no SPOOL_LAB_* reaches its frontend (it refuses them)
   local unset_lab=()
   if [ "${EXPERIENCE:-0}" = 1 ]; then for v in $(compgen -e | grep '^SPOOL_LAB_' || true); do unset_lab+=(-u "$v"); done; fi
@@ -139,7 +145,7 @@ start_backend() {
     SPOOL_EXCLUDE_TASKS="$EXCLUDE" SPOOL_SATURATED="@${SATURATED:-/groups/gai51740/aci18914wh/msl/base/saturated_tasks_dojo.json}" \
     SPOOL_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" METRIC_DIRECTIONS="$D" \
     NUM_ROLLOUT="${NUM_ROLLOUT:-40}" ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-64}" GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-64}" \
-    LR="${LR:-2e-6}" KL_COEF="${KL_COEF:-0.01}" SPOOL_MAX_STALENESS="${SPOOL_MAX_STALENESS:-4}" SPOOL_REWARD="${SPOOL_REWARD:-lab}" \
+    LR="${LR:-$lr_default}" KL_COEF="${KL_COEF:-$kl_default}" SPOOL_MAX_STALENESS="${SPOOL_MAX_STALENESS:-4}" SPOOL_REWARD="${SPOOL_REWARD:-lab}" \
     SPOOL_TRUNC_REWARD=none SPOOL_EPISODE_BUDGET=0 SPOOL_MAX_TOKENS="${SPOOL_MAX_TOKENS:-$SPOOL_MAX_TOKENS_DEFAULT}" WALLTIME="$WALLTIME" \
     SPOOL_LOSS_NORM="${SPOOL_LOSS_NORM:-experiment}" SPOOL_VERSION_SHIFT="${SPOOL_VERSION_SHIFT:--1}" \
     ${SEED:+SEED="$SEED"} \
