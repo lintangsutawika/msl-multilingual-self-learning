@@ -31,14 +31,14 @@ Env:
                       connections, and a call waiting for one counts against RELAY_REQUEST_TIMEOUT: with more than
                       100 model calls in flight (hundreds of trials against a pool) calls queued here, not in SGLang,
                       and timed out as 502s.
-    FWD_PASS_IDS    (optional) 1 = pass the token ids through to the client (the external lab agent,
-                      src/agents/capture.py; docs/agents/EXTERNAL_LAB_AGENT.md §9): every non-streaming chat
-                      completion asks SGLang for logprobs + prompt / response token ids (as capture does, also with
-                      CAPTURE_DIR unset), the id fields are NOT stripped, logprobs are kept, and the response gets
-                      metadata.msl = {weight_version, weight_version_end, source, floor, upstream, lora_path}: the
-                      version this forwarder decided (what the spool records). With CAPTURE_DIR also set (the
-                      shadow spool) the spool record's id is the response's id, so the harness's trajectories and
-                      the spool join call by call. Default 0: unchanged behaviour.
+    Token pass-through is PER REQUEST (no flag): a non-streaming chat completion that asks for token ids
+                      (return_prompt_token_ids or return_token_ids true: the external lab agent with token capture
+                      on, src/agents/capture.py) gets them back with logprobs and metadata.msl = {weight_version,
+                      weight_version_end, source, floor, upstream, lora_path}: the version this forwarder decided
+                      (what the spool records). A request that does not ask gets today's response (ids stripped,
+                      logprobs only if it asked for them). With CAPTURE_DIR set (the shadow spool, kept until C4
+                      passes) the spool record of an asking request is keyed by the response id, so the harness's
+                      trajectories and the spool join call by call.
     UPSTREAM_HEALTH_PATH (optional, local mode) e.g. /health: the forwarder's own /health then also checks the
                       upstream (cached 5 s) and reports bridge_connected=false while it is down, so the dispatcher
                       holds new trials (as it does when the Modal relay loses its bridge). Unset: always healthy.
@@ -99,7 +99,6 @@ BACKEND_API_KEY = os.environ.get("BACKEND_API_KEY", "")  # injected into forward
 # is a separate HTTP service (src/loop/episode_receiver) on the trainer node.
 EPISODE_RECEIVER_URL = os.environ.get("EPISODE_RECEIVER_URL", "").rstrip("/")
 CAPTURE_DIR = os.environ.get("CAPTURE_DIR", "")
-PASS_IDS = os.environ.get("FWD_PASS_IDS", "0") == "1"
 WEIGHT_VERSION_FILE = os.environ.get("WEIGHT_VERSION_FILE", "")
 MAX_GEN_TOKENS = int(os.environ.get("MAX_GEN_TOKENS", "0") or 0)
 EPISODE_BUDGET = int(os.environ.get("EPISODE_BUDGET", "0") or 0)
@@ -384,9 +383,14 @@ def _command(tool_call: dict) -> str:
     return cmd if isinstance(cmd, str) else ""
 
 
+def wants_ids(body: dict) -> bool:
+    """The client asks for its tokens back (per request: the external agent's token capture)."""
+    return bool(body.get("return_prompt_token_ids") or body.get("return_token_ids"))
+
+
 def _prepare_chat(body: dict) -> dict:
     """Ask SGLang for token ids + logprobs; remember what the client asked for."""
-    asked = {"logprobs": bool(body.get("logprobs")), "stream": bool(body.get("stream"))}
+    asked = {"logprobs": bool(body.get("logprobs")), "stream": bool(body.get("stream")), "ids": wants_ids(body)}
     if not asked["stream"]:
         body["logprobs"] = True
         body["return_prompt_token_ids"] = True
@@ -484,7 +488,8 @@ def _strip_for_client(resp: dict, asked: dict) -> None:
 
 
 def _stamp_for_client(resp: dict, v_start, v_end, extra: dict | None) -> None:
-    """FWD_PASS_IDS: ids and logprobs stay; the version this forwarder decided goes to metadata.msl."""
+    """A request that asked for its ids: ids and logprobs stay; the version this forwarder decided goes to
+    metadata.msl."""
     ex = extra or {}
     meta = resp.get("metadata")
     if not isinstance(meta, dict):
@@ -717,7 +722,8 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
         capture = None
         cap_added = False
         _adp = None
-        if (CAPTURE_DIR or PASS_IDS or MAX_GEN_TOKENS or EPISODE_BUDGET or TRIAL_MAX_STEPS or TRIAL_MAX_SECONDS or REQUEST_DEFAULTS or _POOL_LORA) and frame["method"] == "POST" and path.endswith("/chat/completions"):
+        _asks = '"return_' in frame.get("body", "")  # cheap pre-check; wants_ids decides on the parsed body
+        if (CAPTURE_DIR or _asks or MAX_GEN_TOKENS or EPISODE_BUDGET or TRIAL_MAX_STEPS or TRIAL_MAX_SECONDS or REQUEST_DEFAULTS or _POOL_LORA) and frame["method"] == "POST" and path.endswith("/chat/completions"):
             try:
                 req = json.loads(frame["body"])
                 _apply_request_defaults(req)
@@ -727,7 +733,7 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
                     req["lora_path"] = _adp["name"]
                 if (EPISODE_BUDGET > 0 or TRIAL_MAX_STEPS > 0 or TRIAL_MAX_SECONDS > 0) and trial != "_untagged":
                     _budget_notes(trial, req)
-                if CAPTURE_DIR or PASS_IDS:
+                if CAPTURE_DIR or wants_ids(req):
                     asked = _prepare_chat(req)
                     if not asked["stream"]:
                         capture = (req, asked, _weight_version(), time.monotonic())
@@ -783,10 +789,10 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
                         v_start = v_end = ev
                 if CAPTURE_DIR:
                     record = _build_record(trial, req, resp, v_start, v_end, time.monotonic() - t0, extra)
-                    if PASS_IDS and resp.get("id"):
+                    if asked["ids"] and resp.get("id"):
                         record["id"] = str(resp["id"])  # the harness keys its calls by the response id
                     await asyncio.to_thread(_append, trial, record)
-                if PASS_IDS:
+                if asked["ids"]:
                     _stamp_for_client(resp, v_start, v_end, extra)
                 else:
                     _strip_for_client(resp, asked)

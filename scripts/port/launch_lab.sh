@@ -131,7 +131,10 @@ start_backend() {
     return 0
   fi
   [ -f "$script" ] || { log "BACKEND_SCRIPT $script not found"; return 1; }
-  TRAINER_JOB=$(env ROLLOUT_JSON="${S}/${TRAINER_RUN}/rollout.json" BACKEND_RUN_ID="$BACKEND_RUN_ID" RUN_NAME="$TRAINER_RUN" \
+  # the experience path's settings are in its run config: no SPOOL_LAB_* reaches its frontend (it refuses them)
+  local unset_lab=()
+  if [ "${EXPERIENCE:-0}" = 1 ]; then for v in $(compgen -e | grep '^SPOOL_LAB_' || true); do unset_lab+=(-u "$v"); done; fi
+  TRAINER_JOB=$(env "${unset_lab[@]}" ROLLOUT_JSON="${S}/${TRAINER_RUN}/rollout.json" BACKEND_RUN_ID="$BACKEND_RUN_ID" RUN_NAME="$TRAINER_RUN" \
     TRAINER_DIR="${S}/${TRAINER_RUN}" SPOOL_DIR="${S}/${ROLLOUT_RUN}/spool" POOL_SPEC="$POOL_SPEC" MSL_REPO="$REPO" \
     SPOOL_EXCLUDE_TASKS="$EXCLUDE" SPOOL_SATURATED="@${SATURATED:-/groups/gai51740/aci18914wh/msl/base/saturated_tasks_dojo.json}" \
     SPOOL_TASKS_DIR="$T" SCORE_KEYS_DIR="$T" METRIC_DIRECTIONS="$D" \
@@ -142,6 +145,50 @@ start_backend() {
     ${SEED:+SEED="$SEED"} \
     qsub -N "$TRAINER_RUN" -j oe -o logs/ -P "$PROJECT" -q "$QUEUE" -V -v RTYPE=rt_HF -l select=1 -l walltime="$WALLTIME" "$script")
   log "trainer (miles-tinker backend + platoon frontend) ${TRAINER_JOB}"
+}
+# --- EXPERIENCE=1 (opt-in; docs/agents/EXPERIENCE_AND_CREDIT.md): the experience service replaces the spool ----------
+# The service (its own always-on rt_HC job over EXPERIENCE_STORE; started if not up) gets the run rollout-$NAME; the
+# external agent (DISPATCH_AGENT_KIND=external) streams its calls there and the Harbor plugin posts outcomes; the
+# backend job runs src.experience.frontend (ExperienceWorkflow + EXPERIENCE_CREDIT, default engine) as FRONTEND_CMD.
+EXP_PY="${EXPERIENCE_PY:-/home/aci18914wh/hf-dev/train/platoon-msl-venv/bin/python}"
+EXP_STORE="${EXPERIENCE_STORE:-/groups/gai51740/aci18914wh/msl/experience/${NAME}}"
+start_experience() {
+  [ "${EXPERIENCE:-0}" = 1 ] || return 0
+  [ "$TRAINER_BACKEND" = platoon ] || { log "EXPERIENCE=1 needs TRAINER_BACKEND=platoon"; return 1; }
+  [ "${DISPATCH_AGENT_KIND:-installed}" = external ] || { log "EXPERIENCE=1 needs DISPATCH_AGENT_KIND=external"; return 1; }
+  [ -f "${RUN_CONFIG:-}" ] || { log "EXPERIENCE=1 needs RUN_CONFIG=configs/runs/<name>.yaml (docs/agents/EXPERIENCE_AND_CREDIT.md §3.10)"; return 1; }
+  local rc
+  rc=$(PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.runconfig shell --config "$RUN_CONFIG") || { log "run config $RUN_CONFIG invalid"; return 1; }
+  eval "$rc"
+  EXP_STORE="${RC_STORE:-$EXP_STORE}"
+  mkdir -p "$EXP_STORE"
+  if ! PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.admin wait --store "$EXP_STORE" --timeout 5 >/dev/null 2>&1; then
+    EXPERIENCE_JOB=$(qsub -N "exp-${NAME}" -j oe -o logs/ -P "$PROJECT" -q "$QUEUE" -v RTYPE=rt_HC,EXPERIENCE_STORE="$EXP_STORE",MSL_REPO="$REPO" \
+      -l select=1 -l walltime="${EXPERIENCE_WALLTIME:-72:00:00}" scripts/experience/service.pbs)
+    log "experience service job ${EXPERIENCE_JOB} (store $EXP_STORE)"
+  fi
+  local url cfg tok
+  url=$(PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.admin wait --store "$EXP_STORE" --timeout "${EXPERIENCE_WAIT:-1800}") \
+    || { log "experience service not up"; return 1; }
+  cfg=$(printf '{"version_shift": %s, "max_staleness": %s, "critic_only_steps": %s, "ready_policy": "lab_peers", "ready_options": %s, "kinds": %s}' \
+    "$RC_VERSION_SHIFT" "$RC_MAX_STALENESS" "$RC_CRITIC_ONLY" "$RC_READY" "$RC_KINDS")
+  tok=$(PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.admin create --store "$EXP_STORE" --run "$ROLLOUT_RUN" --config "$cfg") \
+    || { log "experience run $ROLLOUT_RUN not created"; return 1; }
+  # the resolved run config, recorded in the run dirs: what the frontend reads
+  mkdir -p "${S}/${ROLLOUT_RUN}" "${S}/${TRAINER_RUN}"
+  RESOLVED_CONFIG="${S}/${TRAINER_RUN}/run-config.yaml"
+  PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.runconfig resolve --config "$RUN_CONFIG" --out "$RESOLVED_CONFIG" \
+    --url "$url" --run "$ROLLOUT_RUN" --token-file "$tok" --store "$EXP_STORE" >/dev/null || return 1
+  cp "$RESOLVED_CONFIG" "${S}/${ROLLOUT_RUN}/run-config.yaml"
+  # the Harbor plugin's outcome settings (rollout side; stage 2 moves it to the config too)
+  local labenv="${S}/${ROLLOUT_RUN}/experience-lab-env.json"
+  PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.runconfig plugin-env --config "$RESOLVED_CONFIG" --out "$labenv" \
+    --rollout-dir "${S}/${ROLLOUT_RUN}" --exclude "$EXCLUDE" >/dev/null || return 1
+  export DISPATCH_EXPERIENCE_URL="$url" DISPATCH_EXPERIENCE_RUN="$ROLLOUT_RUN" DISPATCH_EXPERIENCE_TOKEN_FILE="$tok" DISPATCH_EXPERIENCE_LAB_ENV="$labenv"
+  # the backend job reads KL_COEF; the steps / batch go to its logs and the trainer's NUM_ROLLOUT, from the config
+  export KL_COEF NUM_ROLLOUT="$RC_STEPS" GLOBAL_BATCH_SIZE="$RC_BATCH" ROLLOUT_BATCH_SIZE="$RC_BATCH"
+  export FRONTEND_CMD="${EXP_PY} -m src.experience.frontend --run-dir \$TRAINER_DIR/backend --config $RESOLVED_CONFIG"
+  log "experience: $url run $ROLLOUT_RUN; config $RUN_CONFIG -> $RESOLVED_CONFIG ($RC_STEPS steps x $RC_BATCH experiences)"
 }
 check_backend_marker() {
   local m="${S}/${TRAINER_RUN}/BACKEND"
@@ -206,6 +253,7 @@ start() {
   # 2. Trainer. miles: unchanged scripts/trainer.sh (reads the client's spool, publishes LATEST). platoon: lend the
   #    pool nodes first (out of the router, drained, checked), then the backend attaches to them.
   local watch_env=(LATEST_FILE="${S}/${TRAINER_RUN}/LATEST")
+  start_experience || exit 1
   if [ "$TRAINER_BACKEND" = platoon ]; then
     lend_nodes || { log "lend failed; see ${S}/${TRAINER_RUN}/rollout.json"; exit 1; }
     start_backend || { unlend_nodes || true; exit 1; }
@@ -235,6 +283,9 @@ POOL_SPEC=${POOL_SPEC}
 HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-}
 HPCSB_FLEET_SPEC_GPU=${HPCSB_FLEET_SPEC_GPU:-}
 STARTED=$(date -Is)
+EXPERIENCE=${EXPERIENCE:-0}
+EXPERIENCE_JOB=${EXPERIENCE_JOB:-}
+EXP_STORE=${EXP_STORE}
 EOS
   # Auto-stop (default on, AUTO_STOP=0 to keep the services): when the trainer job ends, stop the client, the pool
   # and the fleet, so 3 GPU nodes and the CPU hosts do not idle after training (lab run 1 idled ~10 h).
@@ -299,7 +350,12 @@ stop() {
     fi
     unlend_nodes || log "unlend failed: the nodes stay lent (see ${S}/${TRAINER_RUN}/rollout.json); retry: POOL_SPEC=$POOL_SPEC scripts/port/pool.sh unlend --to $BACKEND_RUN_ID"
   fi
+  if [ "${EXPERIENCE:-0}" = 1 ]; then  # the run's pipeline metrics, while the service is up
+    PYTHONPATH="$REPO" "$EXP_PY" -m src.experience.admin metrics --store "$EXP_STORE" --run "$ROLLOUT_RUN" \
+      --out "${S}/${ROLLOUT_RUN}/experience-metrics.json" >/dev/null 2>&1 && log "experience metrics: ${S}/${ROLLOUT_RUN}/experience-metrics.json"
+  fi
   if [ "$services" = 1 ]; then
+    [ -n "${EXPERIENCE_JOB:-}" ] && { qdel "$EXPERIENCE_JOB" 2>/dev/null && log "qdel experience service ${EXPERIENCE_JOB}"; }
     pool_ctl stop || true
     [ -n "${HPCSB_FLEET_SPEC:-}" ] && { fleet_ctl stop || true; }
     [ -n "${HPCSB_FLEET_SPEC_GPU:-}" ] && { FLEET_SPEC="$HPCSB_FLEET_SPEC_GPU" fleet_ctl stop || true; }

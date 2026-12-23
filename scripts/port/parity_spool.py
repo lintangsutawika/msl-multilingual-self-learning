@@ -13,7 +13,8 @@ experiments (from the scan's facts), the batch's Samples (token / loss-mask / lo
 graded before the verifier wrote rewards), and with --datums the SpoolWorkflow's claims of the same step are built as
 platoon datums and checked token for token against the Samples (claims = batch, same order and advantages; datum =
 Sample shifted by one, mask / logprobs / advantages on the model's tokens; checkpoint_version = min weight_version, shift 0);
-the plain-list form is checked against platoon's datum too.
+the plain-list form is checked against platoon's datum too. Each datum's digest ends with the sha of its per-token
+advantages (parity_est.py compares the platoon credit estimator's rows against it).
 
 State (consumed, fixed advantages, own scores, scan index) goes to a temp dir, never the run dir. Scores only are
 printed (no answers, no keys).
@@ -37,27 +38,13 @@ ap.add_argument("--directions", default="/groups/gai51740/aci18914wh/msl/base/me
 ap.add_argument("--saturated", default="/groups/gai51740/aci18914wh/msl/base/saturated_tasks_dojo_accum.json")
 a = ap.parse_args()
 
-G = "/groups/gai51740/aci18914wh/msl"
 run = Path(a.run)
 tmp = Path(tempfile.mkdtemp(prefix="parity_"))
-env = dict(SPOOL_DIR=str(run / "spool"), SPOOL_TRIALS_DIR=str(run / "trials"), SPOOL_REWARD="lab_accum",
-           SPOOL_STATE=f"{tmp}/consumed.json", SPOOL_OWN_SCORES=f"{tmp}/own_scores.json", SPOOL_TASKS_DIR=a.tasks,
-           SCORE_KEYS_DIR=a.tasks, METRIC_DIRECTIONS=a.directions, SPOOL_SATURATED=f"@{a.saturated}", SPOOL_LAB_FIXED=f"{tmp}/fixed.json",
-           SPOOL_SEG_INDEX=f"{tmp}/seg_index.jsonl", SPOOL_MAX_STALENESS="6", SPOOL_LAB_MIN_PEERS="2",
-           SPOOL_LAB_PEER_TIMEOUT="10800", SPOOL_LAB_FRONTIER_BONUS="0", SPOOL_LAB_NOVAL_R="-0.1", LAB_VALIDATE="on",
-           SPOOL_LAB_REWARD_SPLIT="val", SPOOL_LAB_ADV_CENTER="none", SPOOL_LAB_NOVELTY_LAMBDA="0",
-           SPOOL_LAB_AUTO_SUBMIT_R_FACTOR="1.0")
-if a.config == "accum1":   # as run (scripts/port/run_accum.sh, 2026-12-12)
-    env.update(SPOOL_LAB_WINDOW="4", SPOOL_LAB_ALPHA="0")
-else:                       # labsel / accum2 settings (scripts/port/run_labsel.sh)
-    env.update(SPOOL_LAB_WINDOW="", SPOOL_LAB_ALPHA="0.5", SPOOL_LAB_FRONTIER_REF="topk", SPOOL_LAB_FRONTIER_K="5",
-               SPOOL_LAB_NORMALIZE="1", SPOOL_LAB_SELECTOR="1", SPOOL_SEL_WEIGHT="1", SPOOL_SEL_NONOM_A="-0.1")
-if a.new:
-    env["SPOOL_REWARD_BACKFILL"] = "verifier"
-for k in list(os.environ):
-    if k.startswith(("SPOOL_", "LAB_")):
-        del os.environ[k]
-os.environ.update(env)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_env import apply_env, parity_env  # noqa: E402
+
+env = parity_env(a.config, run, tmp, a.tasks, a.directions, a.saturated, new=a.new)
+apply_env(env)
 if a.seg_index:
     shutil.copy(a.seg_index, env["SPOOL_SEG_INDEX"])
 
@@ -194,7 +181,7 @@ for i, spec in enumerate(a.polls.split(",")):
                 li = d["loss_fn_inputs"]
                 dig.append([seg[0]["id"], sha(d["model_input"]), sha(li["target_tokens"]), sha(li["mask"]),
                             sha(li["logprobs"]), repr(li["advantages"][li["mask"].index(1.0)] if 1.0 in li["mask"] else 0.0),
-                            li["checkpoint_version"][0]])
+                            li["checkpoint_version"][0], sha(li["advantages"])])
             rec["datums"] = {"n": len(dig), "tokens": n_tok, "errors": errs[:20], "n_errors": len(errs),
                              "digest": dig, "max_staleness": max(step - x[6] for x in dig) if dig else None}
         consumed.update(seg[0]["id"] for seg, _ in batch)

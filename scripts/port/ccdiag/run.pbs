@@ -1,0 +1,21 @@
+#!/bin/bash
+# Claude Code eval diagnostics (read-only), CPU node:
+#   qsub -q R9920261300 -P gai51740 -v RTYPE=rt_HC,RUNS="litecc2-q36-base litecc-mlexpert",OUT=$HOME/wbq/lab/ccdiag \
+#        -l select=1 scripts/port/ccdiag/run.pbs
+#   cc_diag.py   runner deaths (self-kill / watchdog), continuation-cap stops, unrecognized_model warnings
+#   cc_seg.py    per segment: steps, wall time, end reason, context continuity, idle loops; per spool call: finish
+#                reason, tool calls, tool-call markup left in text, tokens, latency
+#   cc_bg.py     long jobs: run_in_background / nohup, background-time-limit stops, timeouts
+#   cc_decode.py raw prompt tail + response tokens of selected spool calls (needs the model's tokenizer)
+#PBS -N ccdiag
+#PBS -j oe
+#PBS -l walltime=02:00:00
+set -u
+D=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
+[ -f "$D/cc_seg.py" ] || D=${PBS_O_WORKDIR:-$PWD}/scripts/port/ccdiag
+PY=${PY:-/home/aci18914wh/msl-multilingual-self-learning/.venv/bin/python}
+mkdir -p "$OUT"
+python3 "$D/cc_diag.py" $RUNS > "$OUT/diag.txt" 2>&1
+NPROC=28 $PY "$D/cc_seg.py" "$OUT/seg" $RUNS > "$OUT/seg.log" 2>&1
+NPROC=28 python3 "$D/cc_bg.py" $RUNS > "$OUT/bg.txt" 2>&1
+echo done > "$OUT/DONE"

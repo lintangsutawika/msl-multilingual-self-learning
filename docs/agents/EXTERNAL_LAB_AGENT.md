@@ -384,14 +384,16 @@ What the code is (and where it differs from §2-§12):
 - The conversation workspace is the sandbox path (it is in the file editor's tool description); LocalConversation's
   host `mkdir` of it is skipped for registered sandbox dirs. `OH_PERSISTENCE_DIR` is set to an empty dir before
   OpenHands is imported (ABCI's `~/.openhands` exists).
-- Sessions are `<trial>.<tag>` (§9 note); the forwarder's `FWD_PASS_IDS=1` keys shadow spool records by the response
+- Sessions are `<trial>.<tag>` (§9 note); a request that asks for its ids (per request; formerly `FWD_PASS_IDS=1`) keys shadow spool records by the response
   id, which is the trajectory step's `call_id`, so trajectories and spool join call by call.
 - The dispatcher (`DISPATCH_AGENT_KIND=external`) passes the key as `MSL_LLM_API_KEY` only; with the record it writes
   `lab_index` / `sel_index` from the trajectory's `extra.lab.t` after the trial.
 - Harbor patches: the MSL venv differs from harbor c178c20 in 5 files (trial.py config scrub, installed
   openhands_sdk{,_runner}.py, mini_swe_agent.py, singularity.py); the external agent uses none of them and its venv
-  (`scripts/port/mk_ext_venv.sh`, `~/msl-ext-venv`: litellm 1.105.7, libtmux 0.70.0) has none. The `job resume`
-  check of §13 Stage 1 was not run.
+  (`scripts/port/mk_ext_venv.sh`, `~/msl-ext-venv`: litellm 1.105.7, libtmux 0.70.0) has none. `harbor job resume` with stock Harbor 0.22.0 (no trial.py patch) works: tested with 3 trials,
+  SIGTERM mid-trial: the config matches (no secret in the external agent's config), the finished trial is kept,
+  the cancelled one deleted and rerun, every result.json complete, no sandbox / tmux left; a cancelled trial no
+  longer appends to the record store. The trial.py patch is not needed by the external agent.
 - Found: Harbor uploads the host agent dir back into the sandbox after `run()` (`_upload_agent_logs`), so token
   trajectories are copied into the sandbox before the verifier (cost; see Stage 2 prerequisites).
 
@@ -431,6 +433,9 @@ marker (tool responses / user turn + `<|im_start|>assistant\n<think>\n`); messag
 SGLang's tool-call and reasoning parsers. Everything else falls back to SGLang's own rendering with a reason
 (condenser: `history_changed`; a real user turn on Qwen3.5/3.6 without preserve_thinking: `rerender_differs`; reply
 changed, tools changed, other stop token). The call record keeps `tito.{reason, n_input_ids, n_prefix}`.
+TITO stitches on the previous call's prompt / response ids, so a TITO conversation always asks for them per request
+(`CAPTURE_REQUEST`: `return_prompt_token_ids` + `logprobs` in `litellm_extra_body`), also with `tokens=off`; the call
+records then drop the ids as usual (`tokens=off`), but the forwarder sees an id-asking request (shadow spool, if on).
 Stitch modes (`--ak tito_stitch=suffix|extend`, `LAB_TITO_STITCH`; default `suffix`):
 - `suffix` (default): the suffix is the template's rendering of the NEW messages taken in context -- the text after
   the echoed assistant turn's end marker in a render of the whole conversation, so consecutive tool messages are

@@ -170,3 +170,36 @@ def test_resolve_config_and_dispatch_cmd(tmp_path, monkeypatch):
     assert "SECRET-KEY" not in s and d.EXT_AGENT in cmd and str(d.EXT_VENV / "bin" / "harbor") == cmd[0]
     assert "mode=lab" in s and "parallel=2" in s and "base_url=http://127.0.0.1:4242" in s and "session=spooky__1r0" in s
     sys.modules.pop("src.rollout.dispatch", None)
+
+
+def test_task_from_trial_config(tmp_path):
+    from src.agents.lab_openhands_agent import task_from_trial_config
+    (tmp_path / "config.json").write_text(json.dumps({"task": {"path": "/x/tasks/nomad2018-predict-transparent-conductors/"}}))
+    assert task_from_trial_config(tmp_path) == "nomad2018-predict-transparent-conductors"
+    assert task_from_trial_config(tmp_path / "none") is None
+
+
+def test_crash_guard_backs_off_and_gives_up():
+    from src.agents.lab_openhands_agent import CrashGuard
+    slept = []
+    g = CrashGuard(limit=3, base=60, cap=900, give_up=6, sleep=slept.append, log=lambda m: None)
+    crash, ok = {"ended_by": "crash", "status": "error: x"}, {"ended_by": "submit", "status": "ok"}
+    for _ in range(2):
+        g.record(crash)
+        g.before_start()
+    assert slept == [] and not g.give_up                 # under the limit: no wait
+    g.record(crash); g.before_start()
+    g.record(crash); g.before_start()
+    assert slept == [60.0, 120.0]                        # doubling from the limit on
+    g.record(ok)
+    assert g.streak == 0 and g.wait_s() == 0.0           # one good experiment resets it
+    for _ in range(6):
+        g.record(crash)
+    assert g.give_up and g.wait_s() == 480.0 and g.total == 10
+    g2 = CrashGuard(limit=1, base=60, cap=900, give_up=0, sleep=slept.append, log=lambda m: None)
+    for _ in range(9):
+        g2.record({"status": "error: y"})
+    assert g2.wait_s() == 900.0 and not g2.give_up       # capped; give_up=0 never stops
+    import time as _t
+    g2.before_start(deadline=_t.time() + 5)             # never waits past the run's deadline
+    assert slept[-1] <= 5.0

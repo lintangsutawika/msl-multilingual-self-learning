@@ -408,6 +408,21 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path, selector: bool = Fals
                             stdout=out, stderr=subprocess.STDOUT)
 
 
+def experience_args() -> list[str]:
+    """DISPATCH_EXPERIENCE_URL (opt-in; docs/agents/EXPERIENCE_AND_CREDIT.md): the external agent streams its calls to
+    the experience service (run DISPATCH_EXPERIENCE_RUN, token file DISPATCH_EXPERIENCE_TOKEN_FILE) and the Harbor
+    job plugin posts each trial's outcome there (lab mode; DISPATCH_EXPERIENCE_LAB_ENV: the credit layer's settings).
+    Nothing changes without it."""
+    url = os.environ.get("DISPATCH_EXPERIENCE_URL")
+    if not url:
+        return []
+    run, tok = os.environ["DISPATCH_EXPERIENCE_RUN"], os.environ["DISPATCH_EXPERIENCE_TOKEN_FILE"]
+    lab_env = os.environ.get("DISPATCH_EXPERIENCE_LAB_ENV")
+    return ["--ak", f"experience_url={url}", "--ak", f"experience_run={run}", "--ak", f"experience_token_file={tok}",
+            "--plugin", "src.experience.harbor_plugin:ExperiencePlugin", "--pk", f"url={url}", "--pk", f"run={run}",
+            "--pk", f"token_file={tok}", "--pk", "mode=lab", *(["--pk", f"lab_env={lab_env}"] if lab_env else [])]
+
+
 def external_cmd(task: str, trial: str, ep: dict, a, selector: bool, tdir: Path, penv: dict, mounts: list) -> list[str]:
     """The `harbor run` of one external-agent lab trial (DISPATCH_AGENT_KIND=external). Pure (tests)."""
     cont = penv.get("LAB_CONTINUOUS") == "1"
@@ -432,6 +447,7 @@ def external_cmd(task: str, trial: str, ep: dict, a, selector: bool, tdir: Path,
         *(["--ak", f"condenser_max_events={a.condenser_max_events}"] if a.condenser_max_events else []),
         *(["--ak", f"terminal_max_timeout={a.terminal_max_timeout}"] if a.terminal_max_timeout else []),
         *(["--ak", f"llm_timeout={a.llm_timeout}"] if a.llm_timeout else []),
+        *experience_args(),
         "--override-memory-mb", str(int(penv.get("LAB_MEMORY_MB", "16384"))),
         *(["--override-cpus", penv["LAB_CPUS"]] if penv.get("LAB_CPUS") else []),
         "-e", HPCSB_ENV if HPCSB else "sail.harbor:SailboxEnvironment",

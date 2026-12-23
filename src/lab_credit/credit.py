@@ -148,9 +148,31 @@ def combine_advantage(a_peer: float, f: float, alpha: float, normalize: bool, no
     return (1.0 - alpha) * a_peer + alpha * f
 
 
+def peer_term(e: dict, done: list[dict], now: float, R: dict, window: int, min_peers: int, peer_timeout: float,
+              fallback_n: int, force: bool = False) -> tuple | None:
+    """(peer advantage, case, peer trials) of one finished experiment e ({trial, t, finished}) among `done`, the
+    finished experiments of its task in a fixed order (e itself may be among them: it is left out), or None while it
+    is undecided at `now` (fewer than SPOOL_LAB_MIN_PEERS peers and SPOOL_LAB_PEER_TIMEOUT not yet passed).
+
+    force: decide anyway (the platoon estimator's assign, which never waits): an experiment short of peers before its
+    timeout gets the fallback baseline, under the case "early-fallback" / "early-fallback-empty"."""
+    others = [p for p in done if p["trial"] != e["trial"]]
+    peers = [p for p in others if abs(p["t"] - e["t"]) <= window]
+    if len(peers) >= max(1, min_peers):
+        return (R[e["trial"]] - sum(R[p["trial"]] for p in peers) / len(peers), "peers", [p["trial"] for p in peers])
+    timed_out = now - e["finished"] >= peer_timeout
+    if not (timed_out or force):
+        return None
+    last = sorted(others, key=lambda p: p["finished"])[-fallback_n:]
+    base = sum(R[p["trial"]] for p in last) / len(last) if last else 0.0
+    case = "fallback" if last else "fallback-empty"
+    return (R[e["trial"]] - base, case if timed_out else f"early-{case}", [p["trial"] for p in last])
+
+
 def accum_advantages(exps: list[dict], now: float, R: dict, window: int, min_peers: int, peer_timeout: float,
                      fallback_n: int) -> dict:
-    """trial -> (peer advantage, case, peer trials) for every experiment trainable at time `now`."""
+    """trial -> (peer advantage, case, peer trials) for every experiment trainable at time `now` (peer_term over each
+    task's experiments finished by `now`, in the order of `exps`)."""
     by_task: dict[str, list[dict]] = {}
     for e in exps:
         by_task.setdefault(e["task"], []).append(e)
@@ -158,15 +180,9 @@ def accum_advantages(exps: list[dict], now: float, R: dict, window: int, min_pee
     for task, es in by_task.items():
         done = [e for e in es if e["finished"] <= now]
         for e in done:
-            peers = [p for p in done if p is not e and abs(p["t"] - e["t"]) <= window]
-            if len(peers) >= max(1, min_peers):
-                out[e["trial"]] = (R[e["trial"]] - sum(R[p["trial"]] for p in peers) / len(peers), "peers",
-                                   [p["trial"] for p in peers])
-            elif now - e["finished"] >= peer_timeout:
-                last = sorted((p for p in done if p is not e), key=lambda p: p["finished"])[-fallback_n:]
-                base = sum(R[p["trial"]] for p in last) / len(last) if last else 0.0
-                out[e["trial"]] = (R[e["trial"]] - base, "fallback" if last else "fallback-empty",
-                                   [p["trial"] for p in last])
+            got = peer_term(e, done, now, R, window, min_peers, peer_timeout, fallback_n)
+            if got is not None:
+                out[e["trial"]] = got
     return out
 
 
