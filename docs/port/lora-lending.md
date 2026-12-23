@@ -117,3 +117,85 @@ pool path and the weight watcher (`adapter_dir()`) load adapter dirs directly.
 - MSL: `src/pool/msl_lend.py`, `src/relay/node_forwarder.py`, `src/platoon_spool/{backend,frontend,export}.py`,
   `configs/pool/msl-pool-q36-lend.json`, `configs/runs/labsel-35b.yaml`; tests `tests/pool/test_lora_lend.py`,
   `tests/pool/test_forwarder_lora.py`.
+
+## GPU stage (a): 1-node lend / push (2026-12-23, passed)
+
+`scripts/port/lora_lend_test.py` in an rt_HC job (3282048): pool `msl-pool-q36-lend` (1 rt_HF, 8 TP1 LoRA engines)
++ the backend (`backend.pbs`, 1 rt_HF, job 3282122: miles-tinker `msl-lora`, TP2 x EP8, disk-lora) with
+`FRONTEND_CMD = scripts/port/lora_lend_client.py`; MSL forwarder in local mode with `FWD_INCLUDE_LENT_TO`.
+Summary: `/groups/gai51740/aci18914wh/msl/lora-lend/stage-a/summary.json`.
+
+| step | result |
+|---|---|
+| pool start / lend | 751 s (cold) / 14.2 s; LoRA checks passed (enable_lora, max_lora_rank 16, max_loaded_loras 5) |
+| before the first push | 8 calls through the forwarder: base, recorded `(lora None, v0, source engine)` |
+| backend ready | 370 s after start (35B LoRA, TP2 x EP8, 8 cells attached) |
+| push v1 (launch, B = 0) | adapter 1.89 GB, all 8 engines loaded in 8.0 s, `save_weights_for_sampler` 11.6 s; 8 calls recorded `(model-...@1, v1, adapter)`; probe logprobs under v1 = base exactly (mean abs diff 0.0) |
+| push v2 (3 SGD steps on the probe, lr 1e-4) | 11.7 s; 8 calls recorded `(model-...@2, v2, adapter)`; probe mean logprob base -3.545 -> v2 engine -0.4787 vs trainer -0.4778 (mean abs diff engine vs trainer 0.014, vs base 3.07): the served adapter is the trained one (expert-LoRA export OK, per-expert layout); engine 0 = engine 5; v1 still served unchanged |
+| end | frontend exit -> `hf/step_0` + `latest.json` exported, backend stopped, unlend: 2 adapters unloaded per engine, no adapter left, **no base reload**, all versions 0, base probe logprobs identical to before the lend, router back to 8 workers, nothing lent |
+
+A first attempt failed before training: the backend was qsub'd with `-V` from inside the rt_HC job and inherited
+`RTYPE=rt_HC` (no GPUs); the test now scrubs PBS / resource variables before `qsub -V`.
+
+## Findings from the GPU stages (fixed)
+
+- **MTP head** (miles-tinker `c06f11c32`): the bridge builds Qwen3.5/3.6's MTP layer from the HF config whatever
+  `--mtp-num-layers` says, and the untrained head runs a full-vocab loss over every whole sequence: a 126k-token
+  forward at TP2 OOMed allocating 58 GiB of fp32 MTP logits (stage b, first attempt), and its auxiliary gradient
+  reaches the trunk's adapters. LoRA mode now builds the model without it unless `--enable-mtp-training`.
+- **Tokenizer for the frontend**: platoon's renderer loads `Qwen/Qwen3.6-35B-A3B` from the HF hub cache offline
+  (`HF_HUB_OFFLINE=1`); the first stage-c attempt failed there. The cache entry
+  `~/.cache/huggingface/hub/models--Qwen--Qwen3.6-35B-A3B` now holds the snapshot's tokenizer/config files (copied
+  from `/groups/.../base/hf/Qwen3.6-35B-A3B`).
+- **qsub -V from a job**: a backend qsub'd with `-V` from inside an rt_HC job inherits `RTYPE=rt_HC` (no GPUs);
+  `launch_lab.sh` runs on the login node and is not affected; the test drivers scrub the job's variables.
+
+## GPU stage (b): one batch on the LoRA backend vs the sampler (2026-12-23)
+
+`scripts/port/lora_parity_test.py` (rt_HC 3282379; own pool `msl-pool-q36lendb` + backend 3282466, miles-tinker
+`c06f11c32`): 8 recorded 35B calls from `labeval-q36-base` (the last call of each of the first 8 trials: 42k-126k
+tokens, 1,398 response tokens; base weights, no presence penalty) through the backend at its initial adapter (= base),
+then one PPO step (lr 1e-5, advantages +1/-1). `/groups/.../lora-lend/stage-b/parity-backend.json(.npz)`.
+
+| | miles-tinker LoRA (TP2 x EP8, CP1, thd) | old MILES LoRA gap test (qwen36.md: TP2 x CP4 x EP8, bshd, 8 sequences of the same spool) |
+|---|---|---|
+| trainer vs sampler, per token, mean abs | 0.0199 | 0.0070 as logged (MILES' reduction reads ~half the per-token value, i.e. ~0.014) |
+| mean signed diff | -0.0008 | -0.0011 |
+| ESS | 0.997 | 0.994 |
+| max abs | 0.51 | - |
+| 126k-token datum | forward 62 s for the batch, step 86.5 s (6.2k tok/s, 3 units), no OOM | needed CP4 |
+| after one step (lr 1e-5) | mean abs 0.0229, ESS 0.996, grad_norm 2210 (unnormalized sum loss: weights 1/len per datum, 530k tokens) | - |
+
+Not a same-batch MILES-vs-tinker comparison: the MILES side is its recorded gap test on 8 sequences of the same spool
+(not necessarily the same 8), and the expert-LoRA layouts differ (MILES: shared-outer, miles-tinker: per-expert), so
+grad norms are not comparable. The first attempt OOMed (58 GiB MTP logits, fixed by dropping the untrained MTP head).
+
+## GPU stage (c): 3-step labsel smoke on the default path (2026-12-23, passed)
+
+`stage_c_chain.sh` (run `lora35-smoke2`): `run_labsel.sh` with `TRAINER_BACKEND=platoon EXPERIENCE=1
+DISPATCH_AGENT_KIND=external`, `RUN_CONFIG=configs/runs/labsel-35b-smoke.yaml`, `POOL_SPEC=msl-pool-q36-lend.json`,
+the labsel smoke fleet (1 x 8), 2 toy tasks. Pool 1 rt_HF + backend 1 rt_HF + rt_HC (fleet, experience service,
+client).
+
+- Backend ready in 6 min; platoon ran 3 steps (13 / 11 / 10 datums, 113 / 204 / 147 s per step, grad_norm
+  0.019 / 0.048 / 0.052), experience service: 33 experiences scored, 24 consumed.
+- disk-lora pushes v1..v5 (launch, 3 steps, platoon's final save): 1.89 GB each, written in 1.2-1.4 s, loaded on 8
+  engines in 6.7-8.1 s.
+- Spool: 660 calls, 0 unaligned; 307 before the first push (base, `engine` v0), then 71 / 154 / 91 / 15 / 22 calls
+  on adapters v1..v5, each recorded with `weight_version_source: adapter` and its version.
+- `hf/step_0..2` exported (+ `step_3`: platoon's final save re-published v4's adapter as v5; the exporter now skips
+  unchanged versions), `latest.json` adapter-only.
+- End: unlend unloaded 24 adapters (3 kept per engine x 8), base untouched (all engines version 0), nodes returned;
+  auto-stop tore down the fleet, service, client and pool. The first attempt (`lora35-smoke1`) failed at the
+  frontend's tokenizer (HF cache), see above.
+
+## What remains before LoRA is a default
+
+- A same-batch MILES-vs-miles-tinker parity with grad norms needs one adapter layout on both sides (MILES per-expert
+  LoRA, or shared-outer in miles' multi-LoRA); the logprob gap above is the comparable part.
+- A long run at scale: batch 49+, real tasks, several pool nodes; the 28-40% LoRA decode slowdown of the engines
+  applies to every rollout.
+- 131k: the backend handled a 126k-token datum in a 530k-token batch at CP1; longer contexts (the pool serves 262k)
+  would need CP for LoRA in miles-tinker.
+- No KL under LoRA (as the old recipe). Merged `hf/step_N` exports are not produced (adapter dirs only).
+- The frontend needs the tokenizer in the HF cache (done on ABCI for Qwen3.6-35B-A3B); a fresh machine needs it too.
