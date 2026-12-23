@@ -4,6 +4,8 @@
 # hosts. 40 rounds in flight (8 hosts x 5), K=M=4, 60 min per experiment, 600 s command cap, update batch 128,
 # staleness 6, 100 steps, publish every 2 steps (merged HF export -> staggered update_weights_from_disk).
 #   scripts/port/run_q36.sh start | status | stop [--drain] [--services]
+# LoRA: the default stack (miles-tinker Trainer) cannot push LoRA adapters to lent engines; launch_lab.sh refuses it.
+# Run with TRAINER_BACKEND=miles, e.g. TRAINER_BACKEND=miles scripts/port/run_q36.sh start
 cd "$(dirname "$0")/../.." || exit 1
 M=/groups/gai51740/aci18914wh/msl/base/hf/Qwen3.6-35B-A3B
 export NAME=${NAME:-q36-lab1} POOL_SPEC=$PWD/configs/pool/msl-pool-q36-lab1.json HPCSB_FLEET_SPEC=$PWD/configs/sandboxhost/msl-fleet-q36-lab1.json

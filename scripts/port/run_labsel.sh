@@ -20,9 +20,14 @@
 # sandbox hosts + 1 client = 7 rt_HC. LAB_MIXED=0: the old single CPU fleet (10 rt_HC x 16).
 # Full FT of Qwen3.5-9B, lr 2e-6, batch 128, 100 steps, staleness 6.
 #   scripts/port/run_labsel.sh start | status | stop [--drain] [--services] | restart-trainer
-# TRAINER_BACKEND=platoon (default miles): the pool nodes are lent to a miles-tinker backend instead of running the
-# MILES trainer + weight watcher (scripts/port/launch_lab.sh, docs/port/platoon-lend.md); the pool spec needs
-# "msl": {"single_key": true}.
+# Default stack (scripts/port/launch_lab.sh, docs/port/README.md "Defaults and opt-outs"): platoon frontend +
+# miles-tinker Trainer on the lent pool nodes (single-key pool msl-pool-labsel1-plat.json), the external LabAgent, the
+# experience service and the run config RUN_CONFIG (default configs/runs/labsel1.yaml: `credit: lab`, per-experiment loss
+# norm, batch_experiences, steps, lr, KL; on this path the SPOOL_* / batch / NUM_ROLLOUT / LR exports below are the old
+# path's and are NOT read by the trainer: change the run config instead). Check with
+#   scripts/port/run_labsel.sh dry-run
+# Opt-out, the old path: TRAINER_BACKEND=miles (MILES trainer + weight watcher, installed agent, forwarder spool,
+# msl-pool-labsel1.json, the environment below).
 cd "$(dirname "$0")/../.." || exit 1
 export LAB_MIXED=${LAB_MIXED:-1}
 if [ "$LAB_MIXED" = 1 ]; then
@@ -36,8 +41,9 @@ if [ "$LAB_MIXED" = 1 ]; then
 else
   export HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-$PWD/configs/sandboxhost/msl-fleet-labsel1.json}
 fi
-export TRAINER_BACKEND=${TRAINER_BACKEND:-miles}
-export NAME=${NAME:-labsel1} POOL_SPEC=${POOL_SPEC:-$PWD/configs/pool/msl-pool-labsel1.json}
+# TRAINER_BACKEND unset = the default (platoon): the single-key copy of the pool; launch_lab.sh resolves the rest.
+export NAME=${NAME:-labsel1} POOL_SPEC=${POOL_SPEC:-$PWD/configs/pool/msl-pool-labsel1$([ "${TRAINER_BACKEND:-platoon}" = platoon ] && echo -plat).json}
+export RUN_CONFIG=${RUN_CONFIG:-$PWD/configs/runs/labsel1.yaml}
 # Task copies whose verifier also grades the experiment's submission on the test split (scripts/port/make_accum_tasks.py).
 # The verifier also writes each experiment's REWARD per split (task-owned rewards; the trainer skips grades without them).
 export TASKS=${TASKS:-/groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward/tasks}
