@@ -143,33 +143,21 @@ def test_default_path_refusals(env):
 
 
 def test_lora_guard_is_one_removable_check():
-    """The LoRA refusal lives in require_full_ft_for_lent_pool only (TODO: LoRA lending), called from check_stack."""
+    """The LoRA refusal lives in require_full_ft_for_lent_pool only (TODO: LoRA lending), called from check()."""
+    src = (REPO / "src/serve/config.py").read_text()
+    assert src.count("REFUSED: this is a LoRA run") == 1 and "TODO(LoRA lending)" in src
+    fn = src[src.index("def require_full_ft_for_lent_pool"):]
+    assert "REFUSED: this is a LoRA run" in fn[:fn.index("\ndef ")]
+    chk = src[src.index("def check("):]
+    assert "require_full_ft_for_lent_pool(L)" in chk[:chk.index("\ndef ")]
+
+
+def test_launch_lab_delegates_to_the_serve_cli():
     sh = (REPO / "scripts/port/launch_lab.sh").read_text()
-    assert sh.count("REFUSED: this is a LoRA run") == 1 and "TODO(LoRA lending)" in sh
-    fn = sh[sh.index("require_full_ft_for_lent_pool() {"):]
-    assert "REFUSED: this is a LoRA run" in fn[:fn.index("\n}\n")]
-    cs = sh[sh.index("check_stack() {"):]
-    assert "require_full_ft_for_lent_pool || return 1" in cs[:cs.index("\n}\n")]
-
-
-def test_start_checks_before_any_job():
-    """`start` runs the same refusals as dry-run before it touches the fleet, the pool or qsub."""
-    sh = (REPO / "scripts/port/launch_lab.sh").read_text()
-    body = sh[sh.index("\nstart() {"):]
-    body = body[:body.index("\n}\n")]
-    first = min(body.index(k) for k in ("fleet_ctl", "pool_ctl", "qsub", "start_experience"))
-    assert body.index("check_stack || exit 1") < first
-
-
-def test_old_state_files_read_as_the_old_path():
-    """status / stop / restart-trainer read the launch state, not this shell's defaults: a state from before the new
-    defaults (no TRAINER_BACKEND / EXPERIENCE line) is a miles run without the experience service."""
-    sh = (REPO / "scripts/port/launch_lab.sh").read_text()
-    load = sh[sh.index("load_state() {"):]
-    load = load[:load.index("\n}\n")]
-    assert "TRAINER_BACKEND=miles; EXPERIENCE=0" in load and load.index("EXPERIENCE=0") < load.index('. "$STATE"')
-    for k in ("DISPATCH_AGENT_KIND", "CAPTURE", "RUN_CONFIG", "RESOLVED_CONFIG"):
-        assert f"\n{k}=${{{k}" in sh   # recorded in the state
+    for frag in ('exec "$SERVE" up all', 'exec "$SERVE" up all --dry-run', 'exec "$SERVE" down all "$@"',
+                 'exec "$SERVE" status', 'exec "$SERVE" up trainer --restart'):
+        assert frag in sh
+    assert "qsub" not in sh.split("set -euo pipefail", 1)[1]    # no job logic left in the wrapper
 
 
 # --- lab evals --------------------------------------------------------------------------------------------------------
@@ -203,7 +191,7 @@ def test_single_agent_and_cc_evals_unchanged(script):
 
 
 def test_dispatcher_fallback_unchanged(monkeypatch):
-    """A bare dispatcher (no launcher) keeps installed; the launchers pass the kind explicitly."""
+    """A bare dispatcher (no launcher) keeps installed; the launch CLI passes the kind explicitly."""
     src = (REPO / "src/rollout/dispatch.py").read_text()
     assert 'os.environ.get("DISPATCH_AGENT_KIND", "installed") == "external"' in src
-    assert 'DISPATCH_AGENT_KIND="$DISPATCH_AGENT_KIND" CAPTURE="$CAPTURE"' in (REPO / "scripts/port/launch_lab.sh").read_text()
+    assert '"DISPATCH_AGENT_KIND": L.agent_kind, "CAPTURE": str(L.capture)' in (REPO / "src/serve/stages.py").read_text()

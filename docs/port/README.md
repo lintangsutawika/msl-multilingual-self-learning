@@ -93,6 +93,43 @@ segments per experiment, C4 arm B's equivalence); 35 is the alternative. Marked 
 Removal order: (1) the shadow spool and `SPOOL_SOURCE=spool` once nothing compares against it; (2) `SpoolWorkflow` and
 the env trainer algorithm; (3) `SPOOL_LAB_*` with the MILES path itself, once LoRA has a path on the new stack.
 
+## Production sequence
+
+A launch starts its components as **independent services, in production order, each health-gated before the next**
+(`python -m src.serve`, `src/serve/`; thin wrappers in `scripts/serve/`; `launch_lab.sh start` and `run_labsel*.sh`
+delegate to it). Each stage is one command, idempotent (a healthy component is left alone), and exits non-zero when its
+gate fails; the stages share a small typed state file, `runs/rollout-<NAME>/serve-state.json` (endpoints, job ids,
+key-file paths; never a secret; the legacy `port-launch.env` is written beside it).
+
+| # | Stage (`up <stage>`, `scripts/serve/up_<stage>.sh`) | Starts | Ready when |
+|---|---|---|---|
+| 1 | `inference` | SGLang pool (single key), sandbox fleet(s); checks the harness prerequisites | every engine routed and serving (`pool.sh wait`); >= `FLEET_MIN_HOSTS` fleet hosts ready; the external agent's venv imports harbor + openhands-sdk + litellm, lab tools present. Nothing is lent. |
+| 2 | `experience` | experience service (its own durable rt_HC job, reused if healthy); the run (ready policy from the run config); the resolved run config | `/v1/health` answers; the run exists; `<trainer run>/run-config.yaml` written |
+| 3 | `trainer` | lends the pool nodes to the run, then the trainer engine (miles-tinker, `backend.pbs` on its rt_HF node, attached to the lent engines), then the trainer algorithm (platoon) | nodes lent (drained, checked, `forward`); engine `gateway.json` ready; launch push: every lent engine reports a weight version; `algorithm.json` = connected (engine + service reachable) |
+| 4 | `train` | writes `GO`: the algorithm registers (handshake: the service run's ready policy / config — `version_shift`, `max_staleness`, `critic_only_steps`, ready options `min_peers` / `window` / `peer_timeout`, kinds — must equal its run config; it sends the current policy version) and then **waits** until `trainer.min_ready` experiences are ready (default one batch), logging `n/threshold`; no step before | `algorithm.json` = registered / waiting (`--wait-ready`: blocks until `training`) |
+| 5 | `dispatch` | the dispatcher (`rollout_client.sh`: forwarder + harbor runs of the external LabAgent = simulated user requests), streaming steps and rewards into the service until the threshold is met and training proceeds | client job known to PBS (`--wait`: running + `endpoint.env`). Stop / restart it alone: `down dispatch`, `up dispatch [--restart]`. Another user: `up dispatch --user U` (own rollout dir, own experience run and token file in the same service; the trainer consumes the main run only) |
+
+Teardown (`down all`, `launch_lab.sh stop`) runs the reverse order: dispatch -> trainer algorithm (`STOP_ALGORITHM`)
+-> trainer engine (qdel) + unlend -> experience (metrics; the service only with `--services`: it is durable and may serve
+other runs) -> pool and fleet (only with `--services`). It also deletes leftover jobs of the run found by name
+(`rollout-<NAME>[-*]`, `trainer-<NAME>`, `exp-<NAME>`). `status` shows each component's health. `up all --dry-run`
+prints the resolved settings and this staged plan without touching anything.
+
+Diagram-ready order: `[1 inference: pool + fleet + harness]` -> `[2 experience service + run]` -> `[3a lend nodes]` ->
+`[3b trainer engine (miles-tinker) on the lent engines]` -> `[3c trainer algorithm (platoon) connected]` ->
+`[4 register: ready policy + version; wait for min_ready]` -> `[5 dispatcher(s): users -> LabAgent trials -> steps +
+rewards -> service]` -> (threshold met) -> training steps -> weight pushes to the lent engines. Teardown: 5 -> 3c -> 3b +
+3a -> 2 -> 1.
+
+Notes:
+- Lending precedes the engine's start (3a before 3b): miles-tinker attaches to the lent engines' addresses when it starts
+  (`rollout.json`), so "start the engine, then lend" is "lend, then start the engine attached to them".
+- `TRAINER_KIND=miles` (the old path): stage 2 is a no-op (spool), stage 3 is the MILES trainer job, stage 4 a no-op.
+- The PBS job bodies stay shell (`backend.pbs`, `service.pbs`, `rollout_client.sh`, `trainer.sh`); with
+  `ALGORITHM_GATE=1` (set by stage 3) `backend.pbs` starts the trainer algorithm only on `START_ALGORITHM`.
+- Possible later steps (not now): a full orchestrator (restart policies, one supervisor for every component), and
+  registering endpoints in the experience service (service discovery instead of the state file).
+
 ## Order of operations
 
 `scripts/port/launch_lab.sh start` (login node is fine: it only qsubs, writes files and polls status):
