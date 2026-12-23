@@ -48,6 +48,8 @@ DEFAULTS = {
 _LORA_LAYERS = "language_model.decoder.layers.*"
 LORA_DEFAULTS = {
     "model_name": "Qwen/Qwen3.6-35B-A3B",
+    # miles-tinker branch msl-lora (disk-lora sync, TP/EP LoRA grad window, no MTP head under LoRA) = msl-kl + LoRA
+    "miles_src": str(HOME / "hf-dev/train/miles-tinker-msl-lora"),
     "megatron_model_type": "qwen3.6-35B-A3B_multilora",
     "targets": [f"{_LORA_LAYERS}.{m}" for m in (
         "self_attention.linear_qkv", "self_attention.linear_proj",
@@ -114,7 +116,7 @@ def backend_run(rollout: dict, trainer_dir: Path, run_id: str) -> dict:
                                              L.get("megatron_model_type", DEFAULTS["megatron_model_type"]))},
         "gateway": {
             "sif": env("BACKEND_SIF", DEFAULTS["sif"]),
-            "miles_src": env("MILES_TINKER_SRC", DEFAULTS["miles_src"]),
+            "miles_src": env("MILES_TINKER_SRC", L.get("miles_src", DEFAULTS["miles_src"])),
             "extra_site": base["gateway"]["extra_site"],
             "trainer_gpus": 8, "rollout_nodes": 0, "tp": tp, "weight_sync": "disk-delta",
             **gateway_lora,

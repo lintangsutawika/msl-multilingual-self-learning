@@ -127,7 +127,7 @@ def test_backend_config_for_a_lent_lora_pool(pool, tmp_path, monkeypatch):
     abci = tmp_path / "abci-base.json"
     abci.write_text(json.dumps({"launcher": {}, "gateway": {"extra_site": "/x"}}))
     monkeypatch.setenv("BACKEND_ABCI_BASE", str(abci))
-    for k in ("KL_COEF", "LR", "LORA_RANK", "BACKEND_TP", "MEGATRON_MODEL_TYPE", "BACKEND_MODEL_NAME"):
+    for k in ("KL_COEF", "LR", "LORA_RANK", "BACKEND_TP", "MEGATRON_MODEL_TYPE", "BACKEND_MODEL_NAME", "MILES_TINKER_SRC"):
         monkeypatch.delenv(k, raising=False)
     run = backend.backend_run(rec, run_dir, "backend")
     g = run["gateway"]
@@ -137,6 +137,7 @@ def test_backend_config_for_a_lent_lora_pool(pool, tmp_path, monkeypatch):
     assert a[i + 1] == "disk-lora" and a[a.index("--update-weight-disk-dir") + 1] == str(run_dir / "adapters")
     assert a[a.index("--expert-model-parallel-size") + 1] == "8" and "--tinker-kl-coef" not in a
     assert run["model"]["megatron_model_type"] == "qwen3.6-35B-A3B_multilora"
+    assert g["miles_src"].endswith("miles-tinker-msl-lora")
     assert run["train"]["optimizer"]["learning_rate"] == 1e-5
     monkeypatch.setenv("KL_COEF", "0.01")
     with pytest.raises(SystemExit, match="KL_COEF"):
