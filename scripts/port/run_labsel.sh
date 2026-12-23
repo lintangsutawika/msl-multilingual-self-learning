@@ -79,7 +79,7 @@ if [ "$LAB_VALIDATE" = off ] && [ "$SPOOL_LAB_REWARD_SPLIT" = val ]; then
   echo "run_accum.sh: SPOOL_LAB_REWARD_SPLIT=val needs validation scores, but LAB_VALIDATE=off records none; use test" >&2; exit 2
 fi
 export WANDB_EXP_NAME=${WANDB_EXP_NAME:-9b-${NAME}-lr${LR:-2e-6}-valreward-cap5-win${SPOOL_LAB_WINDOW:-$SPOOL_MAX_STALENESS}-a${SPOOL_LAB_ALPHA}-${SPOOL_LAB_FRONTIER_REF}${SPOOL_LAB_FRONTIER_K}-sel${LAB_SEL_TOP_M}$([ "$LAB_MIXED" = 1 ] && echo "-gpu${LAB_GPU_TASK_FRAC}")}  # one W&B run across trainer restarts
-if [ "$LAB_MIXED" = 1 ] && [ "${1:-}" = start ]; then
+if [ "$LAB_MIXED" = 1 ] && { [ "${1:-}" = start ] || { [ "${1:-}" = up ] && { [ "${2:-}" = all ] || [ "${2:-}" = inference ]; }; }; }; then
   # The GPU pool needs its variant tree and its prepared (CUDA PyTorch) image; without the image every trial would
   # replay the pip install of torch in its sandbox.
   [ -f "$LAB_GPU_TASKS" ] || { echo "run_labsel.sh: LAB_GPU_TASKS $LAB_GPU_TASKS not found" >&2; exit 2; }
