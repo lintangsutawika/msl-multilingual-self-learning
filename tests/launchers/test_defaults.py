@@ -134,9 +134,9 @@ def test_default_path_refusals(env):
 def test_lora_guard_is_one_removable_check():
     """The LoRA refusal lives in require_full_ft_for_lent_pool only (TODO: LoRA lending), called from check_stack."""
     sh = (REPO / "scripts/port/launch_lab.sh").read_text()
-    assert sh.count("cannot push LoRA adapters") == 1 and "TODO(LoRA lending)" in sh
+    assert sh.count("REFUSED: this is a LoRA run") == 1 and "TODO(LoRA lending)" in sh
     fn = sh[sh.index("require_full_ft_for_lent_pool() {"):]
-    assert "cannot push LoRA adapters" in fn[:fn.index("\n}\n")]
+    assert "REFUSED: this is a LoRA run" in fn[:fn.index("\n}\n")]
     cs = sh[sh.index("check_stack() {"):]
     assert "require_full_ft_for_lent_pool || return 1" in cs[:cs.index("\n}\n")]
 
