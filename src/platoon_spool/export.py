@@ -70,6 +70,22 @@ class LoraExporter:
         self.adapter_dir, self.out, self.every = Path(adapter_dir), Path(out), max(1, int(every or 1))
         self.run_id, self.base, self.base_model, self.log = run_id, base, base_model, log
         self.last_seen: int | None = None
+        self.last_digest: str | None = None
+        self.last_changed: int | None = None    # newest version whose adapter differs from the one before it
+
+    @staticmethod
+    def digest(src: Path) -> str | None:
+        """sha1 of the version's adapter tensors (platoon's final save re-publishes the last step's weights)."""
+        import hashlib
+        h = hashlib.sha1()
+        try:
+            for f in sorted(src.glob("adapter_model*.safetensors")):
+                with open(f, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 24), b""):
+                        h.update(chunk)
+        except FileNotFoundError:
+            return None
+        return h.hexdigest()
 
     def versions(self) -> dict[int, Path]:
         out = {}
@@ -126,15 +142,21 @@ class LoraExporter:
                 continue
             if self.last_seen is not None and v != self.last_seen + 1:
                 self.log(f"[export] versions v{self.last_seen + 1}..v{v - 1} were never seen (exporter too slow?)")
+            d = self.digest(vs[v])
+            changed = d is None or d != self.last_digest
+            self.last_digest = d
             k = self.step_of(v)
-            if k >= 0 and k % self.every == 0:
-                self.export(v, vs[v])
+            if not changed:
+                self.log(f"[export] v{v} = v{v - 1} (same adapter): not exported")
+            else:
+                self.last_changed = v
+                if k >= 0 and k % self.every == 0:
+                    self.export(v, vs[v])
             self.last_seen = v
             done.append(v)
-        if final and vs:
-            v = max(vs)
-            if self.step_of(v) >= 0:
-                self.export(v, vs[v])
+        if final and self.last_changed is not None and self.step_of(self.last_changed) >= 0 \
+                and self.last_changed in vs:
+            self.export(self.last_changed, vs[self.last_changed])
         return done
 
     def run(self, stop, interval: float = 10.0) -> None:

@@ -173,3 +173,11 @@ def test_lora_exporter_links_versions_into_steps(tmp_path):
     import shutil
     shutil.rmtree(ad / "model-a@3")          # retired by the backend: the export survives
     assert (out / "step_1" / "adapter_model.safetensors").read_bytes() == b"w3"
+    # platoon's final save re-publishes the last step's adapter: not a new step
+    d = ad / "model-a@4"
+    d.mkdir()
+    (d / "adapter_model.safetensors").write_bytes(b"w3")
+    (d / "adapter_config.json").write_text("{}")
+    (d / "version.json").write_text(json.dumps({"name": "model-a@4", "version": 4}))
+    assert ex.poll(final=True) == [4]
+    assert not (out / "step_2").exists() and json.loads((out / "latest.json").read_text())["step"] == 1
