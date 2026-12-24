@@ -565,15 +565,23 @@ def up_all(x: Ctx) -> None:
 
 
 def autostop(x: Ctx) -> None:
-    """Wait until PBS says the trainer job ended (an unreachable PBS is not an ending), then down all --services."""
+    """Wait until PBS says the trainer job ended (an unreachable PBS is not an ending), then down all --services.
+    Only for the trainer job it was started for: if the run's state names another trainer job (the trainer was taken
+    down and started again: `down trainer` + `up`, which spawns a watcher of its own) this watcher exits without
+    touching anything, so it never tears down the run that replaced its trainer."""
+    watched = x.st.trainer_job
     while True:
-        s = x.ops.job_state(x.st.trainer_job)
+        current = x.sf.load().trainer_job if x.sf.exists() else watched
+        if current != watched:
+            x.log(f"trainer job {watched} replaced by {current or 'none'}: this auto-stop watcher exits (no teardown)")
+            return
+        s = x.ops.job_state(watched)
         if s in ENDED_STATES:
             break
         if s == "?":
             x.log("qstat failed: PBS unreachable? not treating it as the trainer ending")
         x.ops.sleep(float(x.L.get("AUTOSTOP_POLL", "300")))
-    x.log(f"trainer {x.st.trainer_job} ended: down all --services")
+    x.log(f"trainer {watched} ended: down all --services")
     down_all(x, services=True)
 
 

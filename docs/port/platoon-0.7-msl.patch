@@ -109,3 +109,28 @@
  
      def __init__(self, loss_fn: str, loss_fn_config: dict[str, Any]) -> None:
          self.loss_fn = loss_fn
+--- a/platoon/train/policy/service.py
++++ b/platoon/train/policy/service.py
+@@ -5,6 +5,7 @@
+ A start opens each policy's through these (:meth:`~platoon.train.policy.policy.Policy.open`).
+ """
+ 
++import os
+ import asyncio
+ import contextlib
+ import logging
+@@ -72,7 +73,13 @@
+         training_client = await service_client.create_training_client_from_state_async(spec.load_checkpoint_path)
+         logger.info(f"Loaded weights from {spec.load_checkpoint_path}")
+     else:
+-        training_client = await service_client.create_lora_training_client_async(spec.model_name, rank=spec.lora_rank)
++        # MSL (docs/port/platoon-0.7-msl.patch): the LoRA layout's unembed flag must match the trainer engine's targets
++        lora_kwargs = {}
++        if os.environ.get("PLATOON_LORA_TRAIN_UNEMBED") in ("0", "1"):
++            lora_kwargs["train_unembed"] = os.environ["PLATOON_LORA_TRAIN_UNEMBED"] == "1"
++        training_client = await service_client.create_lora_training_client_async(
++            spec.model_name, rank=spec.lora_rank, **lora_kwargs
++        )
+         logger.info(f"Created new training client for {spec.model_name} with rank {spec.lora_rank}")
+ 
+     return training_client

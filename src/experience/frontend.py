@@ -105,6 +105,10 @@ def main(argv=None) -> int:
             raise SystemExit(f"[trainer algorithm] {e}")
     ip = g.get("ip", "")
     deps = os.path.expanduser(f"~/msl-experience-deps/py{sys.version_info.major}.{sys.version_info.minor}")
+    if (json.loads((run_dir / "run.json").read_text()).get("gateway") or {}).get("train_mode") == "lora":
+        # tinker 0.40's LoRA client asks for train_unembed=True by default; the engine trains attn + mlp only (the old 35B
+        # recipe), and mainline refuses a mismatched layout (platoon-0.7-msl.patch passes this through)
+        os.environ.setdefault("PLATOON_LORA_TRAIN_UNEMBED", "0")
     e = {**os.environ, "TINKER_BASE_URL": g["url"], "TINKER_API_KEY": "tml-local",
          "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PYTHONUNBUFFERED": "1",
          "PYTHONPATH": os.pathsep.join(x for x in (str(REPO), deps, os.environ.get("PYTHONPATH", "")) if x),
