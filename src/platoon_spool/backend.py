@@ -66,9 +66,9 @@ LORA_DEFAULTS = {
 # pusher's label_shift is 1 and the launch save is label 1 as before). LoRA: native LoRA, adapters committed under the
 # tinker root and followed by the pusher (miles pushes nothing); targets are mainline's groups.
 MAINLINE = {
-    # neulab/miles-tinker msl-kl at bda9bd66a (mainline f8cf16be + the KL term + the disk-delta dtype cast + KL weights validation), a detached worktree at that commit
-    "miles_src": str(HOME / "hf-dev/train/miles-tinker-msl-kl-bda9bd66a"),
-    "miles_commit": "bda9bd66afb4e830cba2a1ef8c0b2b7a4c918787",
+    # neulab/miles-tinker msl-kl at bd695fc99 (mainline f8cf16be + the KL term + the disk-delta dtype cast + KL weights validation), a detached worktree at that commit
+    "miles_src": str(HOME / "hf-dev/train/miles-tinker-msl-kl-bd695fc99"),
+    "miles_commit": "bd695fc996532039c84479eee87ebcc714d43f2b",
     "sif": "/groups/gai51740/aci18914wh/sif/miles-dev-202612110843.sif",
     "extra_site": str(HOME / "hf-dev/train/extra-site-mainline"),   # tinker==0.40.1 + pyqwest (the image has none)
     "megatron_model_type": "qwen3.5-9B",
