@@ -20,8 +20,27 @@ BK="$TRAINER_DIR/backend"
 log() { echo "[trainer $(date +%H:%M:%S)] $*" | tee -a "$TRAINER_DIR/backend.log"; }
 mkdir -p "$TRAINER_DIR"
 log "job ${PBS_JOBID:-local} on $(hostname); repo $REPO; run $BACKEND_RUN_ID"
+SINK=""; SINK_ADDR=""
+if [ "${BACKEND_MILES:-msl-kl}" = mainline ]; then
+  # MSL's sink + WeightPusher (src/infra/weights): the trainer engine attaches only to the sink; every saved version
+  # goes into the lent engines from here. Full FT: disk-delta via the sink (label shift 1); LoRA: follow the tinker
+  # root's committed sampler adapters.
+  rm -f "$BK/sink.json"; mkdir -p "$BK"
+  SINK_ARGS=(--rollout-json "$ROLLOUT_JSON" --record-dir "$TRAINER_DIR/weights-msl" --addr-file "$BK/sink.json")
+  if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("lora") else 1)' "$ROLLOUT_JSON"; then
+    SINK_ARGS+=(--tinker-root "$BK/tinker")
+  else
+    SINK_ARGS+=(--label-shift 1)
+  fi
+  PYTHONPATH="$REPO" PYTHONUNBUFFERED=1 "$HOSTPY" -m src.infra.weights serve "${SINK_ARGS[@]}" >> "$TRAINER_DIR/pusher.log" 2>&1 &
+  SINK=$!
+  for i in $(seq 60); do [ -s "$BK/sink.json" ] && break; kill -0 "$SINK" 2>/dev/null || break; sleep 1; done
+  SINK_ADDR=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["addr"])' "$BK/sink.json" 2>/dev/null)
+  [ -n "$SINK_ADDR" ] || { log "sink did not start (see $TRAINER_DIR/pusher.log)"; exit 1; }
+  log "sink + weight pusher at $SINK_ADDR (records $TRAINER_DIR/weights-msl)"
+fi
 PYTHONPATH="$REPO" "$HOSTPY" -m src.platoon_spool.backend config --rollout-json "$ROLLOUT_JSON" --trainer-dir "$TRAINER_DIR" \
-  || { log "config failed"; exit 1; }
+  --sink-addr "$SINK_ADDR" || { log "config failed"; exit 1; }
 rm -f "$BK/STOP" "$BK/gateway.json" "$BK/START_ALGORITHM" "$BK/STOP_ALGORITHM" "$BK/GO" "$BK/algorithm.json"
 PYTHONPATH="$REPO" PYTHONUNBUFFERED=1 "$HOSTPY" -m src.infra.trainer_job run --run-dir "$BK" \
   >> "$TRAINER_DIR/backend.gateway.log" 2>&1 &
@@ -80,6 +99,7 @@ fi
 touch "$BK/STOP"
 for i in $(seq 90); do kill -0 "$GW" 2>/dev/null || break; sleep 10; done
 kill -TERM "$GW" 2>/dev/null
+[ -n "$SINK" ] && kill -TERM "$SINK" 2>/dev/null
 log "Trainer job stopped"
 if [ "${NO_UNLEND:-0}" != 1 ] && [ -n "${POOL_SPEC:-}" ]; then
   POOL_SPEC="$POOL_SPEC" bash scripts/port/pool.sh unlend --to "$BACKEND_RUN_ID" --run-dir "$TRAINER_DIR" >/dev/null 2>>"$TRAINER_DIR/backend.log" \

@@ -108,7 +108,9 @@ def serve_args(run: TrainerRun, *, port: int, addrs: list[str] | None = None) ->
         args += ["--log-probs-chunk-size", str(int(g["log_probs_chunk_size"]))]
     for k, v in sg.items():
         args += [f"--sglang-{k}", str(v)]
-    args += ["--rollout-external", "--rollout-external-engine-addrs", *(run.engine_addrs() if addrs is None else addrs)]
+    # msl-kl takes a --rollout-external switch; mainline derives it from the addresses (and refuses the switch)
+    args += [*(["--rollout-external"] if g.get("rollout_external_flag", True) else []),
+             "--rollout-external-engine-addrs", *(run.engine_addrs() if addrs is None else addrs)]
     if sync == "disk-delta":
         args += ["--update-weight-transfer-mode", "disk-delta",
                  "--update-weight-disk-dir", str(run.paths.delta_dir),
@@ -130,10 +132,11 @@ def container_argv(run: TrainerRun, *, node_local: str, ifname: str = "", master
                    extra_env: dict[str, str] | None = None) -> list[str]:
     """`singularity exec ... <sif>` (append the command). The repo is on the container's PYTHONPATH (src.infra)."""
     g = run.gateway
-    binds = [f"{g['miles_src']}:/root/miles", g["extra_site"], str(run.dir), node_local,
+    extra_site = [g["extra_site"]] if g.get("extra_site") else []     # mainline images ship their own tinker SDK
+    binds = [f"{g['miles_src']}:/root/miles", *extra_site, str(run.dir), node_local,
              *hf_cache_binds(), str(REPO), *g.get("binds", ["/groups"])]
     env = {
-        "PYTHONPATH": ":".join(["/root/miles", "/root/Megatron-LM", g["extra_site"], str(REPO)]),
+        "PYTHONPATH": ":".join(["/root/miles", "/root/Megatron-LM", *extra_site, str(REPO)]),
         "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONFAULTHANDLER": "1",
         "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
         "TMPDIR": f"{node_local}/tmp", "RAY_TMPDIR": f"{node_local}/ray",
@@ -178,7 +181,10 @@ def inner_head(run_dir: str, ip: str, port: int, local_ckpt: str, gpus: int = 8)
         time.sleep(10)
     ray.shutdown()
     print(f"ray cluster up: {gpus} GPUs after {time.time() - t0:.0f}s", flush=True)
-    from miles.utils.external_utils.command_utils import shell_safe_model_args  # noqa: PLC0415
+    try:   # mainline moved it
+        from miles.utils.external_utils.model_args_utils import shell_safe_model_args  # noqa: PLC0415
+    except ImportError:
+        from miles.utils.external_utils.command_utils import shell_safe_model_args  # noqa: PLC0415
     model_args = shell_safe_model_args(run["model"].get("megatron_model_type", "qwen3.5-9B"))
     args = serve_args(run, port=port)
     env_vars = {

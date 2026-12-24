@@ -55,9 +55,10 @@ def make_exporter(run_dir: Path, out: Path, every: int):
 
     run = TrainerRun.load(run_dir / "run.json")
     m = run["model"]
+    offset = int((run.get("export") or {}).get("version_offset", VERSION_OFFSET))   # mainline full FT: 3
     return MslExporter(base=m["hf_checkpoint"], deltas=run.paths.delta_dir, work=run.paths.export_work, out=out,
                        every=every, policy_file=out / "latest.json", run_id=run.run_id, base_model=m.get("name"),
-                       version_offset=VERSION_OFFSET, log=lambda s: print(s, flush=True))
+                       version_offset=offset, log=lambda s: print(s, flush=True))
 
 
 class LoraExporter:

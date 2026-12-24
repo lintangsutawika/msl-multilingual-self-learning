@@ -60,12 +60,65 @@ LORA_DEFAULTS = {
 }
 
 
+# BACKEND_MILES=mainline (docs/port/infra-ownership.md): miles-tinker mainline (+ the KL term, branch msl-main-kl) in
+# the miles-dev image. The trainer engine attaches only to MSL's sink (src/infra/weights); the WeightPusher puts every
+# saved version into the lent engines. Full FT: disk-delta through the sink (mainline's warmup publishes v1, so the
+# pusher's label_shift is 1 and the launch save is label 1 as before). LoRA: native LoRA, adapters committed under the
+# tinker root and followed by the pusher (miles pushes nothing); targets are mainline's groups.
+MAINLINE = {
+    "miles_src": str(HOME / "hf-dev/train/miles-tinker-main-kl"),
+    "sif": "/groups/gai51740/aci18914wh/sif/miles-dev-202612110843.sif",
+    "extra_site": "",
+    "megatron_model_type": "qwen3.5-9B",
+    "lora_megatron_model_type": "qwen3.6-35B-A3B_lora",
+    "lora_targets": ["attn", "mlp"],
+    "label_shift": 1,
+    "export_version_offset": 3,     # warmup v1, launch save v2, after k steps v(k+2): step_N = v(N + 3)
+    "sink_local_dir": "/tmp/msl-sink-unused",   # miles' --update-weight-local-checkpoint-dir: the sink ignores it
+}
+
+
+def miles_flavour() -> str:
+    f = env("BACKEND_MILES", "msl-kl")
+    if f not in ("msl-kl", "mainline"):
+        raise SystemExit(f"BACKEND_MILES must be msl-kl or mainline, not {f!r}")
+    return f
+
+
+def mainline_run(rollout: dict, trainer_dir: Path, run_id: str, sink_addr: str) -> dict:
+    """The run.json of a mainline trainer engine attached to MSL's sink (no key, no version offset, no disk-lora)."""
+    if not sink_addr:
+        raise SystemExit("BACKEND_MILES=mainline needs --sink-addr (python -m src.infra.weights serve, backend.pbs)")
+    lora = bool(rollout.get("lora"))
+    run = backend_run(rollout, trainer_dir, run_id, _mainline=True)
+    g, m, M = run["gateway"], run["model"], MAINLINE
+    kl = env("KL_COEF", "0" if lora else "0.01")
+    extra = []
+    if float(kl) != 0.0:
+        extra += ["--tinker-kl-coef", kl, "--tinker-kl-type", env("KL_TYPE", "low_var_kl")]   # msl-main-kl
+    g.update(sif=env("BACKEND_SIF", M["sif"]), miles_src=env("MILES_TINKER_SRC", M["miles_src"]),
+             extra_site=env("BACKEND_EXTRA_SITE", M["extra_site"]), extra_args=extra, rollout_external_flag=False)
+    if lora:
+        g["lora"]["targets"] = list(M["lora_targets"])
+        g["extra_args"] += ["--expert-model-parallel-size", env("BACKEND_EP", LORA_DEFAULTS["ep"]),
+                            "--expert-tensor-parallel-size", "1"]
+        m["megatron_model_type"] = env("MEGATRON_MODEL_TYPE", M["lora_megatron_model_type"])
+    else:
+        m["megatron_model_type"] = env("MEGATRON_MODEL_TYPE", M["megatron_model_type"])
+    run["rollout"]["engine_local_dir"] = M["sink_local_dir"]
+    run["export"]["version_offset"] = 2 if lora else M["export_version_offset"]
+    run["msl_push"] = {"flavour": "mainline", "sink": sink_addr, "label_shift": 0 if lora else M["label_shift"],
+                       "record_dir": str(trainer_dir / "weights-msl"),
+                       "follow_tinker_root": str(trainer_dir / run_id / "tinker") if lora else None}
+    return run
+
+
 def env(name: str, default: str) -> str:
     v = os.environ.get(name)
     return default if v in (None, "") else v
 
 
-def backend_run(rollout: dict, trainer_dir: Path, run_id: str) -> dict:
+def backend_run(rollout: dict, trainer_dir: Path, run_id: str, _mainline: bool = False) -> dict:
     """The harnessforge TrainRun (resolved: no `extends`) of the backend job."""
     if rollout.get("status") != "lent":
         raise SystemExit(f"rollout.json status {rollout.get('status')!r}: lend the pool nodes first (pool.sh lend)")
@@ -81,7 +134,7 @@ def backend_run(rollout: dict, trainer_dir: Path, run_id: str) -> dict:
     kl = env("KL_COEF", "0" if lora else "0.01")
     extra = ["--engine-api-key-file", rollout["api_key_file"],
              "--weight-version-offset", env("BACKEND_WEIGHT_VERSION_OFFSET", "auto")]
-    if float(kl) != 0.0:
+    if float(kl) != 0.0 and not _mainline:
         if lora:
             raise SystemExit("LoRA backend: KL_COEF must be 0 (miles-tinker's KL reference is the full-FT start "
                              "weights; the old 35B LoRA recipe ran without KL too)")
@@ -141,14 +194,17 @@ def backend_run(rollout: dict, trainer_dir: Path, run_id: str) -> dict:
 def cmd_config(a) -> int:
     trainer_dir = Path(a.trainer_dir)
     rollout = json.loads(Path(a.rollout_json).read_text())
-    run = backend_run(rollout, trainer_dir, a.run_id)
+    mainline = miles_flavour() == "mainline"
+    run = mainline_run(rollout, trainer_dir, a.run_id, a.sink_addr) if mainline \
+        else backend_run(rollout, trainer_dir, a.run_id)
     d = trainer_dir / a.run_id
     d.mkdir(parents=True, exist_ok=True)
     (d / "run.json").write_text(json.dumps(run, indent=1) + "\n")
     # harnessforge's own view of the attachment: the engines and their host-local dir. NOT "lent": the gateway job's
     # teardown (harnessforge unlend_for_run) then leaves the nodes to MSL's keyed unlend (pool.sh unlend).
     (d / "rollout.json").write_text(json.dumps({
-        "status": "attached-by-msl", "engines": rollout["engines"], "engine_local_dir": rollout["engine_local_dir"],
+        "status": "attached-by-msl", "engines": [a.sink_addr] if mainline else rollout["engines"],
+        "engine_local_dir": run["rollout"]["engine_local_dir"],
         "nodes": rollout.get("nodes", []), "pool_id": rollout.get("pool_id"), "policy": rollout.get("policy"),
         **({"lora": True, "adapter_dir": rollout.get("adapter_dir")} if rollout.get("lora") else {})},
         indent=1) + "\n")
@@ -177,6 +233,7 @@ def main(argv=None) -> int:
     c.add_argument("--rollout-json", required=True)
     c.add_argument("--trainer-dir", required=True)
     c.add_argument("--run-id", default="backend")
+    c.add_argument("--sink-addr", default="", help="BACKEND_MILES=mainline: host:port of the MSL sink")
     e = sub.add_parser("exporter-argv")
     e.add_argument("--run-dir", required=True)
     e.add_argument("--out", required=True)

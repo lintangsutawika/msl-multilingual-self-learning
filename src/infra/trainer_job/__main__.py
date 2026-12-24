@@ -20,7 +20,7 @@ def exporter_argv(run_dir: str, out: str) -> list[str]:
     tail = ["-m", "src.platoon_spool.export", "--run-dir", str(run_dir), "--out", out, "--follow"]
     if train_mode(run) == "lora":
         return ["env", f"PYTHONPATH={REPO}", sys.executable, *tail]
-    pp = ":".join([str(REPO), "/root/miles", run.gateway["extra_site"]])
+    pp = ":".join([str(REPO), "/root/miles", *([run.gateway["extra_site"]] if run.gateway.get("extra_site") else [])])
     return container_argv(run, node_local=node_local_dir(), extra_env={"PYTHONPATH": pp}) + ["python3", *tail]
 
 
