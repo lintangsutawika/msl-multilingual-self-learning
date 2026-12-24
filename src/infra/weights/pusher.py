@@ -217,7 +217,8 @@ class WeightPusher:
                 c.call("POST", "/continue_generation", {})
         res = self._each(self.lent.urls, reload)
         rec = {"label": label, "kind": "delta", "stream_id": sid, "file_version": int(file_version), "path": str(vdir),
-               "engines": res, "pull_s": round(t_pull, 3), "push_s": round(time.time() - t0, 3)}
+               "engines": res, "pull_s": round(t_pull, 3), "push_s": round(time.time() - t0, 3),
+               "pull_via": "agents" if self.channel is not None else "pull_weights"}
         self.rec.append(rec)
         if any(r != "ok" for r in res.values()):
             raise PushError(f"reload of label {label} failed on {[u for u, r in res.items() if r != 'ok']}")

@@ -97,7 +97,7 @@ def test_deltas_go_through_the_agents_not_pull_weights(setup, monkeypatch):
     p = WeightPusher(lent, tmp / "rec", log=lambda s: None)
     p.seed(delta)
     rec = p.push_delta(delta, 1)
-    assert rec["label"] == 1 and set(rec["engines"].values()) == {"ok"}
+    assert rec["label"] == 1 and set(rec["engines"].values()) == {"ok"} and rec["pull_via"] == "agents"
     assert sorted(c[:2] for c in calls) == [(0, 0), (0, 1), (1, 0), (1, 1)]
     assert all(c[2] == f"{lent.engine_local_dir}/{c[3]}" for c in calls)
     for e in engines:
