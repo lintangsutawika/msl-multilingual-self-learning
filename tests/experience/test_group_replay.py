@@ -1,7 +1,8 @@
 """Replays on a recorded run (C4 arm B, the experience path's E3 run: /groups/.../msl/experience/c4-B):
 
 1. G = 1 parity: on a copy of the store (now with the task-group tables), the estimator over the service source gives
-   every experience the advantage and case the run's credit log recorded, at the recorded clock.
+   every experience the advantage and case the run's credit log recorded, at the recorded clock (878 of 879; the one
+   other differs identically on main: a live-cache artefact of the recording, see the test).
 2. Regrouped by task (G = 4, m = 3): the run's experiments, grouped in start order per task into waves of 4, ingested
    into a scratch store (client clock) and replayed over their finish times: groups close per the rule, units are handed
    out whole, stragglers are never handed out and never peers, and each member's credit is the group baseline (group
@@ -17,6 +18,7 @@ sys.path.insert(0, str(REPO))
 G = "/groups/gai51740/aci18914wh/msl"
 C4 = Path(f"{G}/experience/c4-B")
 RUN = "rollout-c4-B"
+KNOWN_LIVE_CACHE_DIFF = "homesite-quote-conversion__1220063012x243"
 pytestmark = pytest.mark.skipif(not (C4 / "experience.sqlite").exists(), reason="needs the C4 arm B store")
 pytest.importorskip("platoon")
 
@@ -65,7 +67,9 @@ def test_g1_parity_with_the_recorded_credit_log(c4):
             diff.append((exp, rec["A"], rec["case"], len(rec.get("peers") or []), a, case, len(audit.get("peers") or []),
                          sorted(set(rec.get("peers") or []) ^ set(audit.get("peers") or []))))
     print(f"G=1 parity on C4 arm B: {same}/{n} experiences equal to the credit log (A and case); differ: {diff}")
-    assert n > 100 and same == n
+    # One experience differs on main (01f3712) too: in the live run its peer x198 had finished 12 s before the take,
+    # but the live ServicePeerSource's 30 s task cache did not hold it yet; the replay (pinned clock) sees it.
+    assert n > 100 and [d[0] for d in diff] in ([], [KNOWN_LIVE_CACHE_DIFF])
 
 
 def test_regrouped_by_task(c4, tmp_path):
