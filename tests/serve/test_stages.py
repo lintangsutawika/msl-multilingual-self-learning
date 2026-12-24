@@ -403,9 +403,23 @@ class FakeClient:
         return n
 
 
-def _rc():
+def _rc(name="e2-labsel-smoke.yaml"):
+    """E2's smoke config (G = 1, B = 8 experiences); the task-groups smoke (labsel-smoke.yaml: G = 2, B = 4 groups)
+    gates on 4 ready units and registers its group rule with the service run."""
     from src.experience import runconfig as RC
-    return RC.load(REPO / "configs/runs/labsel-smoke.yaml")
+    return RC.load(REPO / "configs/runs" / name)
+
+
+def test_gate_counts_units_of_a_group_run(tmp_path):
+    from src.experience import runconfig as RC
+    rc = _rc("labsel-smoke.yaml")
+    assert RC.min_ready(rc) == 4 and RC.service_run_config(rc)["group_options"]["size"] == 2
+    c = FakeClient(RC.service_run_config(rc), pv=None, counts=(1, 4))
+    (tmp_path / "GO").touch()
+    assert G.run_gates(c, rc, tmp_path, poll=0, log=lambda m: None, sleep=lambda s: None) == 4
+    with pytest.raises(G.GateError, match="group_options"):   # a service run without the group rule is refused
+        G.register(FakeClient({k: v for k, v in RC.service_run_config(rc).items() if k != "group_options"}), rc,
+                   tmp_path, log=lambda m: None)
 
 
 def test_gate_handshake_version_and_threshold(tmp_path):
