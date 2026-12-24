@@ -112,22 +112,22 @@ def test_estimator_and_service_source_read_no_spool_env(monkeypatch):
 
 def test_default_labsel_config_is_c4_arm_b_at_labsel_length():
     """configs/runs/labsel1.yaml (run_labsel.sh's default RUN_CONFIG): C4 arm B's validated credit + trainer settings,
-    labsel's run length, and the batch size still marked as an open decision (49 vs 35)."""
+    labsel's run length and batch (35 experiences ~= 128 segments; C4 arm B ran 49)."""
     lab = RC.resolve(RC.load(REPO / "configs/runs/labsel1.yaml"), SVC["url"], SVC["run"], SVC["token_file"])
     c4 = RC.resolve(RC.load(REPO / "configs/runs/c4-B.yaml"), SVC["url"], SVC["run"], SVC["token_file"])
     assert RC.lab_options(lab) == env_options(LABSEL_ENV) == RC.lab_options(c4)
     assert RC.estimator_ref(lab) == "src.lab_credit.estimator:LabCreditEstimator"
     t = lab["trainer"]
-    assert (t["steps"], t["batch_experiences"], t["kl_coef"], t["max_staleness"]) == (100, 49, 0.01, 6)
+    assert (t["steps"], t["batch_experiences"], t["kl_coef"], t["max_staleness"]) == (100, 35, 0.01, 6)
     assert (t["loss_norm"], t["version_shift"], t["max_tokens"]) == ("experiment", -1, 131072)
     o = lab["credit"]["options"]
     assert (o["alpha"], o["frontier_ref"], o["frontier_k"], o["normalize"], o["reward_split"], o["selector"]) == \
         (0.5, "topk", 5, True, "val", True)
-    assert {k: v for k, v in lab["trainer"].items() if k not in ("steps", "wandb_name")} == \
-        {k: v for k, v in c4["trainer"].items() if k not in ("steps", "wandb_name")}
+    assert {k: v for k, v in lab["trainer"].items() if k not in ("steps", "wandb_name", "batch_experiences")} == \
+        {k: v for k, v in c4["trainer"].items() if k not in ("steps", "wandb_name", "batch_experiences")}
     assert lab["experience"] == c4["experience"]
     text = (REPO / "configs/runs/labsel1.yaml").read_text()
-    assert "OPEN DECISION" in text and "35" in text
+    assert "OPEN DECISION" not in text and "batch_experiences: 35" in text
 
 
 def test_default_smoke_config_is_e2():

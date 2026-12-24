@@ -27,9 +27,8 @@ credit:
     directions_file: /groups/gai51740/aci18914wh/msl/base/metric_directions_dojo_v2.json
 trainer:
   steps: 100
-  # OPEN DECISION (not chosen yet): batch_experiences 49 (= 128 segments / ~2.6 segments per experiment, the C4 arm B
-  # equivalent of labsel's batch 128) or 35. 49 until decided.
-  batch_experiences: 49
+  # 35 experiences ~= 128 segments (C4 measured ~3.7 segments per experiment), the same data per step as accum1.
+  batch_experiences: 35
   lr: 2.0e-06
   kl_coef: 0.01
   max_staleness: 6
