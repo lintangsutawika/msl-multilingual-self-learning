@@ -242,7 +242,7 @@ def engine_env(L: C.Launch, st: State) -> dict:
         t = rc["trainer"]
         env.update(KL_COEF=str(t["kl_coef"]), LR=str(t["lr"]), NUM_ROLLOUT=str(t["steps"]),
                    GLOBAL_BATCH_SIZE=str(t["batch_experiences"]), ROLLOUT_BATCH_SIZE=str(t["batch_experiences"]), ALGORITHM_GATE="1",
-                   FRONTEND_CMD=f"{L.exp_py} -m src.experience.frontend --run-dir $TRAINER_DIR/backend "
+                   FRONTEND_CMD=f"{L.trainer_py} -m src.experience.frontend --run-dir $TRAINER_DIR/backend "
                                 f"--config {st.resolved_config}")
     return env
 

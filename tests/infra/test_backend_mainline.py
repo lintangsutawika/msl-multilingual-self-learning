@@ -40,6 +40,7 @@ def _drop(args, flag, n=1):
 
 def _render(tmp: Path, lend: dict, monkeypatch, flavour: str) -> list[str]:
     monkeypatch.setenv("BACKEND_MILES", flavour)
+    monkeypatch.setenv("MILES_TINKER_COMMIT", "any")      # the pin is checked in test_mainline_pins_miles_commit
     trainer = tmp / flavour
     rc = backend.main(["config", "--rollout-json", str(_write(tmp / f"{flavour}-lend.json", lend)),
                        "--trainer-dir", str(trainer), "--sink-addr", SINK if flavour == "mainline" else ""])
@@ -117,3 +118,20 @@ def test_msl_kl_default_unchanged(tmp_path, monkeypatch):
     monkeypatch.setenv("KL_COEF", "0.01")
     old, run = _render(tmp_path, _lend("full9b"), monkeypatch, "msl-kl")
     assert "msl_push" not in run.raw and "--engine-api-key-file" in old and "--rollout-external" in old
+
+
+def test_mainline_pins_miles_commit(tmp_path, monkeypatch):
+    import subprocess
+    repo = tmp_path / "mt"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "f").write_text("x")
+    subprocess.run(["git", "-C", str(repo), "add", "f"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "c"], check=True)
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    backend.check_miles_pin(str(repo), head)
+    with pytest.raises(SystemExit, match="not the pinned"):
+        backend.check_miles_pin(str(repo), "0" * 40)
+    (repo / "f").write_text("y")
+    with pytest.raises(SystemExit, match="local changes"):
+        backend.check_miles_pin(str(repo), head)
+    assert backend.MAINLINE["miles_commit"].startswith("45a8974f2")

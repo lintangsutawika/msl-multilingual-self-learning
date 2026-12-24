@@ -1,0 +1,111 @@
+--- a/platoon/train/step/step.py
++++ b/platoon/train/step/step.py
+@@ -23,6 +23,7 @@
+ 
+ import asyncio
+ import logging
++import os
+ import time
+ from collections.abc import Awaitable, Callable, Mapping, Sequence
+ from dataclasses import dataclass
+@@ -574,9 +575,30 @@
+         # Normalize by represented action-token mass so Tinker's
+         # sum-reduced objective behaves like a mean reduction and
+         # grad_norm is not sensitive to batch size.
++        if os.environ.get("PLATOON_EXPERIMENT_NORM") == "1":
++            # MSL (src/experience/workflow.py, src/platoon_spool/workflow.py): per-experiment token mean over the batch
++            # this step TRAINS (after the stale filter and failures): weights = mask / (G * N_e), advantages = A * that.
++            if self.geometry.num_microbatches != 1:
++                raise ValueError("PLATOON_EXPERIMENT_NORM=1 needs train.num_microbatches 1 (the step's whole batch)")
++            if self.roles is not None:
++                raise ValueError("PLATOON_EXPERIMENT_NORM=1 does not count by role (one trained policy, no roles)")
++            msl_experiment_norm(microbatch_datums, filtered_datums)
++            return filtered_datums
++        if os.environ.get("PLATOON_PRENORMALIZED_DATUMS") == "1":
++            # The workflow normalized each datum itself: send advantages and weights as they are.
++            for datum in filtered_datums:
++                if "weights" not in datum.loss_fn_inputs:
++                    raise ValueError("PLATOON_PRENORMALIZED_DATUMS=1: every datum must carry loss_fn_inputs['weights']")
++            return filtered_datums
+         weight = self.counting.short_microbatch_weight(microbatch_num, fill.places, self.geometry.groups_per_microbatch)
+         scale = advantage_scale(microbatch_datums, weight)
+         scale_advantages(filtered_datums, scale)
++        if os.environ.get("PLATOON_SEND_LOSS_WEIGHTS") == "1":
++            # miles-tinker --tinker-kl-coef reduces its KL-to-reference penalty with loss_fn_inputs["weights"]: send the
++            # normalization the advantages carry, on the action tokens (0 elsewhere).
++            for original, datum in zip(microbatch_datums, filtered_datums, strict=True):
++                mask = (original.loss_fn_inputs["mask"].to_torch() > 0).float()
++                datum.loss_fn_inputs["weights"] = tinker.TensorData.from_torch(mask * scale)
+         if self.roles is not None:  # each role's share of the mass the step sends
+             self.roles.sent(lane.policy_id, microbatch_datums, scale)
+         return filtered_datums
+@@ -758,6 +780,30 @@
+             f"Batch time: {batch_elapsed:.1f}s | "
+             f"Datums: {self.tally.total_datums}"
+         )
++
++
++MSL_NORM_GROUP_KEY = "norm_group"
++
++
++def msl_experiment_norm(originals: list[tinker.Datum], sent: list[tinker.Datum]) -> None:
++    """MSL's per-experiment normalization of a trained batch (PLATOON_EXPERIMENT_NORM): each original carries its
++    experiment as the side channel ``norm_group``; with G = len(originals) and N_e = the action tokens (mask) of
++    experiment e in the batch, every sent datum gets weights = mask / (G * N_e) and advantages * 1 / (G * N_e)."""
++    masks = [(d.loss_fn_inputs["mask"].to_torch() > 0).float() for d in originals]
++    groups = []
++    for d in originals:
++        if MSL_NORM_GROUP_KEY not in d.loss_fn_inputs:
++            raise ValueError("PLATOON_EXPERIMENT_NORM=1: every datum must carry loss_fn_inputs['norm_group']")
++        groups.append(int(d.loss_fn_inputs[MSL_NORM_GROUP_KEY].to_torch().reshape(-1)[0].item()))
++    totals: dict[int, float] = {}
++    for g, m in zip(groups, masks, strict=True):
++        totals[g] = totals.get(g, 0.0) + float(m.sum().item())
++    n = len(originals)
++    for g, m, datum in zip(groups, masks, sent, strict=True):
++        scale = 1.0 / (n * max(totals[g], 1.0))
++        datum.loss_fn_inputs["weights"] = tinker.TensorData.from_torch(m * scale)
++        advantages = datum.loss_fn_inputs["advantages"].to_torch().float()
++        datum.loss_fn_inputs["advantages"] = tinker.TensorData.from_torch(advantages * scale)
+ 
+ 
+ def _nothing_sent(lane: PolicyLane) -> Callable[[str], None]:
+--- a/platoon/train/objectives/policy_gradient.py
++++ b/platoon/train/objectives/policy_gradient.py
+@@ -128,8 +128,26 @@
+             fval = float(value)
+             if math.isfinite(fval):
+                 metrics.setdefault(f"optim/{key}", fval)
++    metrics.update(kl_ref_metrics(server_metrics))
+ 
+     return metrics
++
++
++def kl_ref_metrics(result_metrics: dict[str, float]) -> dict[str, float]:
++    """miles-tinker --tinker-kl-coef (MSL): the backend's KL penalty to the starting weights and its loss, per request.
++    kl_ref_weighted = sum_t w_t KL_t, kl_ref_token_mean = the plain per-token mean; nothing without KL stats. The
++    per-datum metrics arrive summed as <name>:sum (tinker 0.16) or <name> (later SDKs)."""
++    def get(name: str) -> float:
++        return float(result_metrics.get(f"{name}:sum", result_metrics.get(name, 0.0)) or 0.0)
++    tokens = get("kl_tokens")
++    if not tokens:
++        return {}
++    return {
++        "optim/kl_ref_weighted": get("kl"),
++        "optim/kl_ref_token_mean": get("kl_token_sum") / tokens,
++        "optim/kl_ref_tokens": tokens,
++        "optim/server_loss": get("loss"),
++    }
+ 
+ 
+ class PolicyGradient:
+@@ -141,7 +159,8 @@
+     # mask (redundant there, since the advantages of masked tokens are 0), the sampler version the datum came from,
+     # its trajectory depth and start, which the batch transforms weight by, and the action tokens it represents, which
+     # they keep for the loss's normalization.  The metrics read the mask from the originals.
+-    side_channels = frozenset({"mask", "checkpoint_version", "traj_depth", "traj_start", LOSS_NORMALIZATION_TOKENS_KEY})
++    side_channels = frozenset({"mask", "checkpoint_version", "traj_depth", "traj_start", LOSS_NORMALIZATION_TOKENS_KEY,
++                               "norm_group"})  # norm_group: MSL's experiment id (PLATOON_EXPERIMENT_NORM)
+ 
+     def __init__(self, loss_fn: str, loss_fn_config: dict[str, Any]) -> None:
+         self.loss_fn = loss_fn

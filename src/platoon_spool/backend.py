@@ -66,7 +66,9 @@ LORA_DEFAULTS = {
 # pusher's label_shift is 1 and the launch save is label 1 as before). LoRA: native LoRA, adapters committed under the
 # tinker root and followed by the pusher (miles pushes nothing); targets are mainline's groups.
 MAINLINE = {
-    "miles_src": str(HOME / "hf-dev/train/miles-tinker-main-kl"),
+    # neulab/miles-tinker msl-kl at 45a8974f2 (mainline f8cf16be + the KL term), a detached worktree at that commit
+    "miles_src": str(HOME / "hf-dev/train/miles-tinker-msl-kl-45a8974"),
+    "miles_commit": "45a8974f214c331ec271b6e0f77dea0db32b9e1a",
     "sif": "/groups/gai51740/aci18914wh/sif/miles-dev-202612110843.sif",
     "extra_site": str(HOME / "hf-dev/train/extra-site-mainline"),   # tinker==0.40.1 + pyqwest (the image has none)
     "megatron_model_type": "qwen3.5-9B",
@@ -76,6 +78,24 @@ MAINLINE = {
     "export_version_offset": 3,     # warmup v1, launch save v2, after k steps v(k+2): step_N = v(N + 3)
     "sink_local_dir": "/tmp/msl-sink-unused",   # miles' --update-weight-local-checkpoint-dir: the sink ignores it
 }
+
+
+def check_miles_pin(src: str, commit: str) -> None:
+    """The mainline trainer engine runs the pinned miles-tinker commit: a git checkout at another HEAD (or with local
+    changes) is refused, unless MILES_TINKER_COMMIT=any."""
+    if commit == "any":
+        return
+    import subprocess
+    try:
+        head = subprocess.run(["git", "-C", src, "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+        dirty = subprocess.run(["git", "-C", src, "status", "--porcelain", "--untracked-files=no"],
+                               capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError) as e:
+        raise SystemExit(f"{src}: not a git checkout of miles-tinker ({e}); set MILES_TINKER_COMMIT=any to skip")
+    if head != commit or dirty:
+        raise SystemExit(f"{src} is at {head[:12]}{' with local changes' if dirty else ''}, not the pinned "
+                         f"miles-tinker {commit[:12]} (MILES_TINKER_COMMIT)")
 
 
 def miles_flavour() -> str:
@@ -96,7 +116,9 @@ def mainline_run(rollout: dict, trainer_dir: Path, run_id: str, sink_addr: str) 
     extra = []
     if float(kl) != 0.0:
         extra += ["--tinker-kl-coef", kl, "--tinker-kl-type", env("KL_TYPE", "low_var_kl")]   # msl-main-kl
-    g.update(sif=env("BACKEND_SIF", M["sif"]), miles_src=env("MILES_TINKER_SRC", M["miles_src"]),
+    miles_src = env("MILES_TINKER_SRC", M["miles_src"])
+    check_miles_pin(miles_src, env("MILES_TINKER_COMMIT", M["miles_commit"]))
+    g.update(sif=env("BACKEND_SIF", M["sif"]), miles_src=miles_src,
              extra_site=env("BACKEND_EXTRA_SITE", M["extra_site"]), extra_args=extra, rollout_external_flag=False)
     if lora:
         g["lora"]["targets"] = list(M["lora_targets"])

@@ -14,7 +14,12 @@ REPO="${MSL_REPO:-${PBS_O_WORKDIR:-$(cd "$(dirname "$0")/../.." && pwd)}}"
 cd "$REPO" || exit 1
 : "${ROLLOUT_JSON:?}" "${TRAINER_DIR:?}" "${BACKEND_RUN_ID:?}"
 HOSTPY="${BACKEND_HOST_PYTHON:-/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python}"
-PLATOON_PY="${PLATOON_PY:-/home/aci18914wh/hf-dev/train/platoon-msl-venv/bin/python}"
+# the trainer algorithm speaks the trainer engine's Tinker SDK: mainline needs tinker 0.40.1 (platoon 0.7.2 venv)
+if [ "${BACKEND_MILES:-msl-kl}" = mainline ]; then
+  PLATOON_PY="${PLATOON_PY:-/home/aci18914wh/hf-dev/train/platoon-msl-main-venv/bin/python}"
+else
+  PLATOON_PY="${PLATOON_PY:-/home/aci18914wh/hf-dev/train/platoon-msl-venv/bin/python}"
+fi
 export SPOOL_VERSION_SHIFT="${SPOOL_VERSION_SHIFT:--1}" SPOOL_LOSS_NORM="${SPOOL_LOSS_NORM:-experiment}"
 BK="$TRAINER_DIR/backend"
 log() { echo "[trainer $(date +%H:%M:%S)] $*" | tee -a "$TRAINER_DIR/backend.log"; }

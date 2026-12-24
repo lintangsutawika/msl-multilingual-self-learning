@@ -75,6 +75,10 @@ def log(msg: str) -> None:
 # ----------------------------------------------------------------------------- spec / paths
 def read_spec(path: str | Path) -> dict[str, Any]:
     cfg = json.loads(Path(path).read_text())
+    # POOL_SIF overrides the spec's image at start (e.g. back to miles.sif = SGLang 0.5.20, the image the eval baselines
+    # were measured on; the training-stack specs default to miles-dev = SGLang 1.0.1, docs/port/infra-ownership.md)
+    if os.environ.get("POOL_SIF"):
+        cfg["sif"] = os.environ["POOL_SIF"]
     if not str(cfg.get("pool_id", "")).startswith("msl-"):
         raise SystemExit(f"{path}: pool_id must start with 'msl-' (got {cfg.get('pool_id')!r})")
     if not cfg.get("state_root"):
