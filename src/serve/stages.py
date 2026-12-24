@@ -520,8 +520,11 @@ def down_experience(x: Ctx, services: bool = False) -> None:
     L, st, ops = x.L, x.st, x.ops
     if L.experience and st.exp_store:
         out = L.rollout_dir / "experience-metrics.json"
-        if ops.exp_metrics(st.exp_store, L.rollout_run, out):
-            x.log(f"experience metrics: {out}")
+        try:
+            if ops.exp_metrics(st.exp_store, L.rollout_run, out):
+                x.log(f"experience metrics: {out}")
+        except Exception as e:  # noqa: BLE001 - a service already gone must not stop the teardown
+            x.log(f"experience metrics not written (service unreachable: {type(e).__name__}); continuing the teardown")
     if services:
         if st.experience_job:
             x.log(f"experience service job {st.experience_job}: qdel" + ("" if ops.qdel(st.experience_job) else

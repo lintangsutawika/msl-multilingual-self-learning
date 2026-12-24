@@ -479,3 +479,15 @@ def test_down_trainer_clears_the_job_so_its_watcher_exits(env):
     calls = len(ops.calls)
     S.autostop(watcher)                         # its job ended, but the run no longer names it: no teardown
     assert not any(c[0] == "qdel" for c in ops.calls[calls:])
+
+
+def test_down_all_survives_an_unreachable_experience_service(env):
+    ops = FakeOps()
+    x = ctx(env, ops)
+    S.up_all(x)
+
+    def gone(*a, **k):
+        raise ConnectionRefusedError("service gone")
+    ops.exp_metrics = gone
+    S.down_all(ctx(env, ops), services=True)
+    assert ("pool", "stop") in [c[:2] for c in ops.calls]     # the teardown went on to the pool
