@@ -86,3 +86,24 @@ class RecordStore:
             sq.write_text(str(seq))
             os.replace(sq, d / "seq")
         return rec
+
+    def retract(self, task: str, trial: str) -> list[str]:
+        """Remove the records a trial appended (task groups: a cancelled straggler is never in the lab record; the
+        agent of a cancelled trial appends nothing, so this covers only a record appended just before the cancel).
+        Under the lock; returns the removed ids. seq is not rewound (ids and seqs stay unique)."""
+        d = self.task_dir(task)
+        if not d.is_dir():
+            return []
+        gone = []
+        with locked(d):
+            for r in _records(d):
+                try:
+                    if json.loads((r / "record.json").read_text()).get("trial") != trial:
+                        continue
+                except Exception:
+                    continue
+                tmp = d / f".{r.name}.retracted-{os.getpid()}"
+                os.replace(r, tmp)          # out of the record at once (a loader never sees half a record)
+                shutil.rmtree(tmp, ignore_errors=True)
+                gone.append(r.name)
+        return gone
