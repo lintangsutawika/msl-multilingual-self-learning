@@ -7,7 +7,7 @@ This module only adds:
   * auth: fresh per-start keys in <state_root>/.keys/<pool_id>/{api_key,admin_api_key} (umask 077,
     never printed). Engines start through src/pool/keyed_launch.py, which appends --api-key /
     --admin-api-key, so the keys are not in pool.json, the spec or the agent log. Control calls of
-    the harnessforge controller (load, status) get the matching Bearer header (see _install_auth).
+    the pool controller (load, status) get the matching Bearer header (see _install_auth).
   * versions: a policy id is the trainer's integer version as a string ("0" = base). Engines report it
     as weight_version (SGLang /model_info and every chat completion's metadata.weight_version), the
     forwarder records it per call.

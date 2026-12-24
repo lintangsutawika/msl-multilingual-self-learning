@@ -1,4 +1,4 @@
-"""src/infra/pool + launch: MSL's own pool code (moved from third_party/harnessforge; docs/port/infra-ownership.md S1)."""
+"""src/infra/pool + launch: MSL's own pool code (moved from the vendored harnessforge copy, now deleted; docs/port/infra-ownership.md S1)."""
 from __future__ import annotations
 
 import json

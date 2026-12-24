@@ -3,7 +3,6 @@
  "run_id": "backend",
  "runs_root": "@ROOT@",
  "python": "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python",
- "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-main/src",
  "launcher": {
   "kind": "pbs",
   "queue": "R9920261300",

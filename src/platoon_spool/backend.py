@@ -1,9 +1,9 @@
 """The miles-tinker BACKEND job of TRAINER_BACKEND=platoon (scripts/port/backend.pbs; docs/port/platoon-c3.md).
 
-MSL drives harnessforge's backend job (`python -m harnessforge.train gateway-job`, MHO's name for it: "gateway")
-directly, without harnessforge's `train launch`, whose lend and engine checks cannot talk to MSL's keyed engines.
-MSL's own `pool.sh lend` has already lent the nodes and written <trainer run>/rollout.json; this module turns it into a
-harnessforge run dir <trainer run>/backend:
+MSL runs the trainer-engine job itself (`python -m src.infra.trainer_job run`, src/infra/trainer_job; MHO's name for
+it: "gateway"). MSL's own `pool.sh lend` has already lent the nodes and written <trainer run>/rollout.json; this module
+turns it into the job's run dir <trainer run>/backend (BACKEND_MILES=mainline: the engine attaches only MSL's sink and
+src.infra.weights pushes the weights; docs/port/infra-ownership.md):
 
     python -m src.platoon_spool.backend config --rollout-json R --trainer-dir T [--run-id ID]   # writes T/backend/run.json
     python -m src.platoon_spool.backend exporter-argv --run-dir T/backend --out T/hf            # JSON argv (container)
@@ -17,11 +17,11 @@ LoRA pools (rollout.json "lora": true, the 35B; docs/port/lora-lending.md): the 
 (--tinker-train-mode lora, rank from the frontend's LORA_RANK, alpha LORA_ALPHA, the old miles recipe's targets) at
 TP2 x EP8 (no CP: the gateway refuses it) and syncs with --update-weight-transfer-mode disk-lora: each sampler version
 is written under <trainer run>/adapters/<name>/ and loaded by every lent engine; <trainer run>/adapters/current.json
-names the newest one all of them hold (the forwarder's per-call adapter). harnessforge's gateway accepts only
+names the newest one all of them hold (the forwarder's per-call adapter). The trainer job accepts only
 broadcast for LoRA, so the run says weight_sync "broadcast" and extra_args (appended last, argparse keeps the last
 value) switch the transfer mode. No KL under LoRA (KL_COEF must be 0, as in the old 35B recipe).
 
-Host python, stdlib only (and harnessforge on PYTHONPATH for exporter-argv). Never reads or prints a key: only the key
+Host python, stdlib only. Never reads or prints a key: only the key
 FILE's path goes on the backend's command line.
 """
 from __future__ import annotations
@@ -34,7 +34,7 @@ from pathlib import Path
 
 HOME = Path.home()
 DEFAULTS = {
-    # the trainer SIF's extra site-packages (formerly harnessforge-main configs/train/abci-base.json gateway.extra_site)
+    # the trainer SIF's extra site-packages (the msl-kl flavour's; mainline: MAINLINE["extra_site"])
     "extra_site": str(HOME / "hf-dev/train/extra-site"),
     "miles_src": str(HOME / "hf-dev/train/miles-tinker-msl"),
     "sif": str(HOME / "mho-model-harness-optimization/miles_latest.sif"),
@@ -143,7 +143,7 @@ def env(name: str, default: str) -> str:
 
 
 def backend_run(rollout: dict, trainer_dir: Path, run_id: str, _mainline: bool = False) -> dict:
-    """The harnessforge TrainRun (resolved: no `extends`) of the backend job."""
+    """The trainer job's run.json (src.infra.trainer_job.run; resolved: no `extends`), msl-kl flavour."""
     if rollout.get("status") != "lent":
         raise SystemExit(f"rollout.json status {rollout.get('status')!r}: lend the pool nodes first (pool.sh lend)")
     if not rollout.get("engines") or not rollout.get("api_key_file") or not rollout.get("engine_local_dir"):
@@ -224,8 +224,8 @@ def cmd_config(a) -> int:
     d = trainer_dir / a.run_id
     d.mkdir(parents=True, exist_ok=True)
     (d / "run.json").write_text(json.dumps(run, indent=1) + "\n")
-    # harnessforge's own view of the attachment: the engines and their host-local dir. NOT "lent": the gateway job's
-    # teardown (harnessforge unlend_for_run) then leaves the nodes to MSL's keyed unlend (pool.sh unlend).
+    # the trainer job's view of the attachment: the engines and their host-local dir. NOT "lent": the nodes stay MSL's
+    # to unlend (pool.sh unlend, keyed).
     (d / "rollout.json").write_text(json.dumps({
         "status": "attached-by-msl", "engines": [a.sink_addr] if mainline else rollout["engines"],
         "engine_local_dir": run["rollout"]["engine_local_dir"],
