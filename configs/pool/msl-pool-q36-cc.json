@@ -1,7 +1,7 @@
 {
  "pool_id": "msl-pool-q36-cc",
  "state_root": "/groups/gai51740/aci18914wh/msl/pools",
- "sif": "/home/aci18914wh/mho-model-harness-optimization/miles.sif",
+ "sif": "/groups/gai51740/aci18914wh/sif/miles-dev-202612110843.sif",
  "python": "python3",
  "binds": [
   "/groups",

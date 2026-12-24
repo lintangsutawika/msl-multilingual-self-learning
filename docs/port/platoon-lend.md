@@ -35,6 +35,9 @@ repo can be lent; no separate pool-tooling copy is needed.
 
 ## Image: `miles.sif` is kept
 
+(Superseded 2026-12-24: the training-stack and eval pool specs start on `miles-dev-202612110843.sif`, SGLang 1.0.1;
+`POOL_SIF=/home/aci18914wh/mho-model-harness-optimization/miles.sif` still selects this image. See docs/port/infra-ownership.md section 8.)
+
 Both SIFs carry the same SGLang, byte for byte (all 3,618 `.py` files under `/sgl-workspace/sglang/python/sglang`
 hash-equal; 0.5.20.dev56+g3283911, sglang-router 0.3.2, `/pull_weights` present). `miles.sif` is built *from*
 `miles_latest.sif` (its label: `deffile.from: .../miles_latest.sif`), so the engines run the same server code either

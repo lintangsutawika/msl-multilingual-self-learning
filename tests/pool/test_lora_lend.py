@@ -10,7 +10,7 @@ import pytest
 import msl_lend
 import msl_pool as mp
 from fake_engines import make_pool
-from harnessforge.pool.sglang import PoolError
+from src.infra.pool.pool import PoolError
 
 LORA = {"max_lora_rank": 16, "max_loaded_loras": 5, "max_loras_per_batch": 4, "experts_shared_outer_loras": False}
 RUN = "msl-backend-l"

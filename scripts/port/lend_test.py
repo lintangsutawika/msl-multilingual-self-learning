@@ -29,7 +29,7 @@ OUT = Path(os.environ.get("C1B_OUT", "/groups/gai51740/aci18914wh/msl/c1b/real")
 RUN = "c1b-dummy-run"
 CTRL_PY = os.environ.get("POOL_PYTHON", "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python")
 FWD_PY = os.environ.get("FWD_PYTHON", "/home/aci18914wh/msl-multilingual-self-learning/.venv/bin/python")
-sys.path[:0] = [str(REPO / "src/pool"), str(REPO / "third_party/harnessforge/src")]
+sys.path[:0] = [str(REPO / "src/pool"), str(REPO)]
 import msl_pool as mp  # noqa: E402
 import msl_lend  # noqa: E402
 

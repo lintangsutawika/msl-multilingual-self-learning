@@ -1,7 +1,7 @@
 #!/bin/bash
 #PBS -j oe
 # MSL trainer job for TRAINER_BACKEND=platoon (BACKEND_SCRIPT of scripts/port/launch_lab.sh; docs/port/platoon-c3.md):
-# the trainer ENGINE (miles-tinker) (harnessforge's gateway job, serve_tinker in the miles SIF on this rt_HF node, attached to
+# the trainer ENGINE (miles-tinker) (src/infra/trainer_job: serve_tinker in the miles SIF on this rt_HF node, attached to
 # the pool engines lent in <trainer run>/rollout.json) + the trainer ALGORITHM (platoon) (src/platoon_spool/frontend.py:
 # SpoolWorkflow on the spool) + the HF exporter (hf/step_N, MSL naming). When the trainer algorithm ends (NUM_ROLLOUT steps),
 # or on SIGTERM (qdel / launch_lab.sh stop), everything stops and the lent nodes are returned (pool.sh unlend).
@@ -14,17 +14,40 @@ REPO="${MSL_REPO:-${PBS_O_WORKDIR:-$(cd "$(dirname "$0")/../.." && pwd)}}"
 cd "$REPO" || exit 1
 : "${ROLLOUT_JSON:?}" "${TRAINER_DIR:?}" "${BACKEND_RUN_ID:?}"
 HOSTPY="${BACKEND_HOST_PYTHON:-/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python}"
-PLATOON_PY="${PLATOON_PY:-/home/aci18914wh/hf-dev/train/platoon-msl-venv/bin/python}"
-export HF_SRC="${HF_SRC:-/home/aci18914wh/hf-dev/train/harnessforge-main/src}"
+# the trainer algorithm speaks the trainer engine's Tinker SDK: mainline needs tinker 0.40.1 (platoon 0.7.2 venv)
+if [ "${BACKEND_MILES:-msl-kl}" = mainline ]; then
+  PLATOON_PY="${PLATOON_PY:-/home/aci18914wh/hf-dev/train/platoon-msl-main-venv/bin/python}"
+else
+  PLATOON_PY="${PLATOON_PY:-/home/aci18914wh/hf-dev/train/platoon-msl-venv/bin/python}"
+fi
 export SPOOL_VERSION_SHIFT="${SPOOL_VERSION_SHIFT:--1}" SPOOL_LOSS_NORM="${SPOOL_LOSS_NORM:-experiment}"
 BK="$TRAINER_DIR/backend"
 log() { echo "[trainer $(date +%H:%M:%S)] $*" | tee -a "$TRAINER_DIR/backend.log"; }
 mkdir -p "$TRAINER_DIR"
 log "job ${PBS_JOBID:-local} on $(hostname); repo $REPO; run $BACKEND_RUN_ID"
+SINK=""; SINK_ADDR=""
+if [ "${BACKEND_MILES:-msl-kl}" = mainline ]; then
+  # MSL's sink + WeightPusher (src/infra/weights): the trainer engine attaches only to the sink; every saved version
+  # goes into the lent engines from here. Full FT: disk-delta via the sink (label shift 1); LoRA: follow the tinker
+  # root's committed sampler adapters.
+  rm -f "$BK/sink.json"; mkdir -p "$BK"
+  SINK_ARGS=(--rollout-json "$ROLLOUT_JSON" --record-dir "$TRAINER_DIR/weights-msl" --addr-file "$BK/sink.json")
+  if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("lora") else 1)' "$ROLLOUT_JSON"; then
+    SINK_ARGS+=(--tinker-root "$BK/tinker")
+  else
+    SINK_ARGS+=(--label-shift 1)
+  fi
+  PYTHONPATH="$REPO" PYTHONUNBUFFERED=1 "$HOSTPY" -m src.infra.weights serve "${SINK_ARGS[@]}" >> "$TRAINER_DIR/pusher.log" 2>&1 &
+  SINK=$!
+  for i in $(seq 60); do [ -s "$BK/sink.json" ] && break; kill -0 "$SINK" 2>/dev/null || break; sleep 1; done
+  SINK_ADDR=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["addr"])' "$BK/sink.json" 2>/dev/null)
+  [ -n "$SINK_ADDR" ] || { log "sink did not start (see $TRAINER_DIR/pusher.log)"; exit 1; }
+  log "sink + weight pusher at $SINK_ADDR (records $TRAINER_DIR/weights-msl)"
+fi
 PYTHONPATH="$REPO" "$HOSTPY" -m src.platoon_spool.backend config --rollout-json "$ROLLOUT_JSON" --trainer-dir "$TRAINER_DIR" \
-  || { log "config failed"; exit 1; }
+  --sink-addr "$SINK_ADDR" || { log "config failed"; exit 1; }
 rm -f "$BK/STOP" "$BK/gateway.json" "$BK/START_ALGORITHM" "$BK/STOP_ALGORITHM" "$BK/GO" "$BK/algorithm.json"
-PYTHONPATH="$HF_SRC" PYTHONUNBUFFERED=1 "$HOSTPY" -m harnessforge.train gateway-job --run-dir "$BK" \
+PYTHONPATH="$REPO" PYTHONUNBUFFERED=1 "$HOSTPY" -m src.infra.trainer_job run --run-dir "$BK" \
   >> "$TRAINER_DIR/backend.gateway.log" 2>&1 &
 GW=$!
 FRONT=""; EXPORTER=""; STOPPING=0
@@ -40,7 +63,7 @@ rc=1
 if [ "$(status)" = ready ]; then
   log "trainer engine ready: $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$BK/gateway.json")"
   if [ "${EXPORT:-1}" = 1 ]; then
-    ARGV=$(PYTHONPATH="$REPO:$HF_SRC" "$HOSTPY" -m src.platoon_spool.backend exporter-argv --run-dir "$BK" --out "$TRAINER_DIR/hf")
+    ARGV=$(PYTHONPATH="$REPO" "$HOSTPY" -m src.platoon_spool.backend exporter-argv --run-dir "$BK" --out "$TRAINER_DIR/hf")
     python3 -c 'import json,os,sys; a=json.loads(sys.argv[1]); os.execvp(a[0], a)' "$ARGV" >> "$TRAINER_DIR/export.log" 2>&1 &
     EXPORTER=$!
   fi
@@ -81,6 +104,7 @@ fi
 touch "$BK/STOP"
 for i in $(seq 90); do kill -0 "$GW" 2>/dev/null || break; sleep 10; done
 kill -TERM "$GW" 2>/dev/null
+[ -n "$SINK" ] && kill -TERM "$SINK" 2>/dev/null
 log "Trainer job stopped"
 if [ "${NO_UNLEND:-0}" != 1 ] && [ -n "${POOL_SPEC:-}" ]; then
   POOL_SPEC="$POOL_SPEC" bash scripts/port/pool.sh unlend --to "$BACKEND_RUN_ID" --run-dir "$TRAINER_DIR" >/dev/null 2>>"$TRAINER_DIR/backend.log" \

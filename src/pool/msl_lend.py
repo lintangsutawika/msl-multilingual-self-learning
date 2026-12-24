@@ -1,7 +1,7 @@
 """Lend MSL pool nodes to a trainer that drives their engines itself (the miles-tinker backend in external mode,
 TRAINER_BACKEND=platoon; docs/port/platoon-lend.md).
 
-harnessforge's SGLangPool.lend / unlend (vendored in third_party/harnessforge, node agents with the "lend" feature) do the
+SGLangPool.lend / unlend (src/infra/pool, node agents with the "lend" feature) do the
 pool side: the lent engines leave the router, load() and the weight watcher skip them, and a lent engine that dies is
 restarted by its node agent on the policy file only (never on the pool's policy), else held down. This module adds MSL's
 parts, the same steps as harnessforge.train.external.lend_for_run / unlend_for_run, with MSL's keys:
@@ -38,8 +38,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 import msl_pool as mp
-from harnessforge.pool import http as hf_http
-from harnessforge.pool.sglang import PoolError
+from src.infra.pool import http as hf_http
+from src.infra.pool.pool import PoolError
 
 UNSET_VERSIONS = ("default", None)
 
@@ -256,9 +256,10 @@ def unlend(cfg: dict[str, Any], *, to: str | None = None, nodes: list[int] | Non
             _write(rec_path, rec)
         raise
     vs = {u: v for u, v in mp.engine_versions(cfg, urls).items()}
+    host_local = _remove_host_local(cfg, mine, rec_path, log)
     if rec_path:
         rec = _read(rec_path)
-        rec.update(status="returned", returned_at=time.time(), returned_versions=vs)
+        rec.update(status="returned", returned_at=time.time(), returned_versions=vs, host_local_removed=host_local)
         if mp.lora_mode(cfg):
             rec.update(unloaded_adapters=unloaded, base_reloaded=reload)
         _write(rec_path, rec)
@@ -267,6 +268,29 @@ def unlend(cfg: dict[str, Any], *, to: str | None = None, nodes: list[int] | Non
     if mp.lora_mode(cfg):
         out.update(unloaded=unloaded, base_reloaded=reload)
     return out
+
+
+def _remove_host_local(cfg: dict[str, Any], nodes: list[int], rec_path: Path | None,
+                       log: Callable[[str], None] = mp.log) -> str | None:
+    """After an unlend: the run's host-local dir on the returned hosts (its delta-stream checkpoints and staged
+    adapters, e.g. 18 GB of /dev/shm per 9B stream) is removed by the node agents. Best effort, never fails the unlend."""
+    rec = _read(rec_path) if rec_path else {}
+    eld = rec.get("engine_local_dir")
+    if not eld:
+        return None
+    root = os.path.dirname(str(eld).rstrip("/"))
+    try:
+        from src.infra.weights.agent_channel import AgentChannel
+        d = mp.pool_dir(cfg).dir
+        if not AgentChannel.supported(d, nodes):
+            log(f"host-local {root}: left in place (node agents without the weights feature)")
+            return None
+        AgentChannel(d, nodes).run("remove", paths=[root], timeout=120)
+        log(f"host-local {root} removed on nodes {nodes}")
+        return root     # recorded in rollout.json (host_local_removed)
+    except Exception as e:  # noqa: BLE001
+        log(f"host-local {root} not removed: {e}")
+        return None
 
 
 def _unload_run_adapters(cfg: dict[str, Any], p, nodes: list[int], *, log: Callable[[str], None] = mp.log,

@@ -36,7 +36,7 @@ PLATOON_PY = os.environ.get("PLATOON_PY", "/home/aci18914wh/hf-dev/train/platoon
 MILES_SRC = os.environ.get("MILES_TINKER_SRC", "/home/aci18914wh/hf-dev/train/miles-tinker-msl-lora")
 PROBE = ("The lighthouse keeper of Brannoch Point counted exactly four hundred and twelve gulls every morning, "
          "wrote the number in a green ledger, and never once told anyone why the number mattered to him.")
-sys.path[:0] = [str(REPO / "src/pool"), str(REPO / "third_party/harnessforge/src")]
+sys.path[:0] = [str(REPO / "src/pool"), str(REPO)]
 import msl_pool as mp  # noqa: E402
 
 cfg = mp.read_spec(SPEC)

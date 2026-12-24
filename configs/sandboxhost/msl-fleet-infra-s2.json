@@ -1,0 +1,27 @@
+{
+ "_comment": "S2 smoke (infra/own): 1 host x 2 slots, the MSL fleet daemon (src.infra.fleet) with real hpc-sandbox pods.",
+ "fleet_id": "sbh-msl-infra-s2",
+ "state_root": "~/hf-dev/sandboxhosts/state",
+ "hosts": 1,
+ "slots_per_host": 2,
+ "lease_s": 900,
+ "python": "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python",
+ "provider_options": {
+  "image_cache": "/groups/gai51740/aci18914wh/msl/hpc-sandbox-images/cache",
+  "max_starting": 8,
+  "fakeroot": true,
+  "allow_network_none": true
+ },
+ "launcher": {
+  "kind": "pbs",
+  "queue": "R9920261300",
+  "account": "gai51740",
+  "resource_type": "rt_HC",
+  "walltime": "01:00:00",
+  "name_prefix": "mslsbh",
+  "extra_args": [
+   "-W",
+   "umask=022"
+  ]
+ }
+}

@@ -6,7 +6,6 @@
  "slots_per_host": 12,
  "lease_s": 900,
  "python": "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python",
- "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-dppo/src",
  "provider_options": {
   "image_cache": "/groups/gai51740/aci18914wh/msl/hpc-sandbox-images/cache",
   "max_starting": 8,

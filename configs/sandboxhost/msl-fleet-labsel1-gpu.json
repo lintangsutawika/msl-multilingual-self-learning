@@ -1,12 +1,11 @@
 {
-  "_comment": "9B labsel1 with mixed pools: GPU pool, 2 rt_HF hosts x 32 = 64 sandboxes (LAB_INFLIGHT_GPU) for the LAB_GPU_TASKS; shared-GPU sandboxes (harnessforge-labselgpu: gpu_pinning sandboxes_per_gpu 4): every H200 holds 4 one-experiment sandboxes, each with its own 5 NUMA-local CPUs (20 per GPU, 160 of the node's 192) and a 55 GB memory watchdog (LAB_GPU_MEMORY_MB=56320: 32 x 55 = 1760 GB), /dev/shm 16 GB; nvidia-smi/CUDA see the one GPU as device 0. umask 022 required.",
+  "_comment": "9B labsel1 with mixed pools: GPU pool, 2 rt_HF hosts x 32 = 64 sandboxes (LAB_INFLIGHT_GPU) for the LAB_GPU_TASKS; shared-GPU sandboxes (src.infra.fleet.gpu: gpu_pinning sandboxes_per_gpu 4): every H200 holds 4 one-experiment sandboxes, each with its own 5 NUMA-local CPUs (20 per GPU, 160 of the node's 192) and a 55 GB memory watchdog (LAB_GPU_MEMORY_MB=56320: 32 x 55 = 1760 GB), /dev/shm 16 GB; nvidia-smi/CUDA see the one GPU as device 0. umask 022 required.",
   "fleet_id": "sbh-msl-labsel1-gpu",
   "state_root": "~/hf-dev/sandboxhosts/state",
   "hosts": 2,
   "slots_per_host": 32,
   "lease_s": 900,
   "python": "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python",
-  "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-labselgpu/src",
   "provider_options": {
     "image_cache": "/groups/gai51740/aci18914wh/msl/hpc-sandbox-images/cache",
     "max_starting": 8,

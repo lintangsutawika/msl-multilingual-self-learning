@@ -1,0 +1,44 @@
+{
+ "status": "lent",
+ "pool_id": "msl-pool-q36lend",
+ "state_root": "/groups/gai51740/aci18914wh/msl/pools",
+ "pool_spec": "/home/aci18914wh/msl-lora/configs/pool/msl-pool-q36-lend.json",
+ "run_id": "msl-backend-lora35-smoke2",
+ "nodes": [
+  0
+ ],
+ "engines": [
+  "10.0.86.73:31000",
+  "10.0.86.73:31020",
+  "10.0.86.73:31040",
+  "10.0.86.73:31060",
+  "10.0.86.73:31080",
+  "10.0.86.73:31100",
+  "10.0.86.73:31120",
+  "10.0.86.73:31140"
+ ],
+ "engine_urls": [
+  "http://10.0.86.73:31000",
+  "http://10.0.86.73:31020",
+  "http://10.0.86.73:31040",
+  "http://10.0.86.73:31060",
+  "http://10.0.86.73:31080",
+  "http://10.0.86.73:31100",
+  "http://10.0.86.73:31120",
+  "http://10.0.86.73:31140"
+ ],
+ "engine_local_dir": "/dev/shm/aci18914wh-mslbackend-msl-backend-lora35-smoke2-20261223-175804/engine-local",
+ "policy": "0",
+ "hf_checkpoint": "/groups/gai51740/aci18914wh/msl/base/hf/Qwen3.6-35B-A3B",
+ "restart_policy_file": "/groups/gai51740/aci18914wh/msl/runs/trainer-lora35-smoke2/engine_restart_policy.json",
+ "on_restart": "latest",
+ "api_key_file": "/groups/gai51740/aci18914wh/msl/pools/.keys/msl-pool-q36lend/api_key",
+ "admin_api_key_file": "/groups/gai51740/aci18914wh/msl/pools/.keys/msl-pool-q36lend/admin_api_key",
+ "single_key": true,
+ "lent_at": 1798016284.2568245,
+ "lora": true,
+ "adapter_dir": "/groups/gai51740/aci18914wh/msl/runs/trainer-lora35-smoke2/adapters",
+ "lora_rank": 16,
+ "lora_keep": 3,
+ "adapter_record": "/groups/gai51740/aci18914wh/msl/runs/trainer-lora35-smoke2/adapters/current.json"
+}

@@ -1,9 +1,9 @@
-"""HF exports of a TRAINER_BACKEND=platoon run in MSL's naming (harnessforge's DeltaExporter underneath).
+"""HF exports of a TRAINER_BACKEND=platoon run in MSL's naming (src.infra.weights.stream.DeltaExporter underneath).
 
 MSL's MILES trainer writes hf/step_<rollout_id>: step_N = the weights after N + 1 optimizer steps (LATEST
 {version: N + 1, path: step_N}); MSL's eval scripts read those names. The backend's disk-delta stream has v0 = base,
 v1 = platoon's launch push and v(k+1) = the weights after k steps, so step_N = v(N + 2): version_offset 2. Every
-changed version from step_0 on is exported (harnessforge skips k = 0), plus the last one at the end.
+changed version from step_0 on is exported (DeltaExporter skips k = 0), plus the last one at the end.
 
     python3 -m src.platoon_spool.export --run-dir <trainer run>/backend --out <trainer run>/hf [--follow] [--every K]
 
@@ -28,8 +28,8 @@ VERSION_OFFSET = 2
 
 
 def make_exporter(run_dir: Path, out: Path, every: int):
-    from harnessforge.train.config import TrainRun
-    from harnessforge.train.export import DeltaExporter, versions
+    from src.infra.trainer_job.run import TrainerRun
+    from src.infra.weights.stream import DeltaExporter, versions
 
     class MslExporter(DeltaExporter):
         def poll(self, *, final: bool = False) -> list[int]:
@@ -53,11 +53,12 @@ def make_exporter(run_dir: Path, out: Path, every: int):
                     self.snapshot(last)
             return done
 
-    run = TrainRun.load(run_dir / "run.json")
+    run = TrainerRun.load(run_dir / "run.json")
     m = run["model"]
+    offset = int((run.get("export") or {}).get("version_offset", VERSION_OFFSET))   # mainline full FT: 3
     return MslExporter(base=m["hf_checkpoint"], deltas=run.paths.delta_dir, work=run.paths.export_work, out=out,
                        every=every, policy_file=out / "latest.json", run_id=run.run_id, base_model=m.get("name"),
-                       version_offset=VERSION_OFFSET, log=lambda s: print(s, flush=True))
+                       version_offset=offset, log=lambda s: print(s, flush=True))
 
 
 class LoraExporter:

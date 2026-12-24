@@ -1,5 +1,5 @@
 """The side effects of the launch, behind one class (tests substitute a fake): PBS (qsub / qstat / qdel), the pool
-CLI (scripts/port/pool.sh -> src/pool/msl_pool.py, msl_lend.py), the fleet controller (harnessforge.sandboxhost), the
+CLI (scripts/port/pool.sh -> src/pool/msl_pool.py, msl_lend.py), the fleet controller (src.infra.fleet), the
 experience service's admin calls (src/experience/admin.py) and the files the PBS jobs write."""
 from __future__ import annotations
 
@@ -88,9 +88,9 @@ class Ops:
     # --- fleet --------------------------------------------------------------------------------------------------------
     def fleet(self, spec: str, *args: str) -> subprocess.CompletedProcess:
         s = json.loads(Path(spec).read_text())
-        py, src = os.path.expanduser(s["python"]), os.path.expanduser(s["harnessforge_src"])
-        return subprocess.run([py, "-m", "harnessforge.sandboxhost", args[0], "--spec", spec, *args[1:]],
-                              env={**os.environ, "PYTHONPATH": src}, capture_output=True, text=True)
+        py = os.path.expanduser(s["python"])
+        return subprocess.run([py, "-m", "src.infra.fleet", args[0], "--spec", spec, *args[1:]],
+                              env={**os.environ, "PYTHONPATH": str(REPO)}, capture_output=True, text=True)
 
     def fleet_ready_hosts(self, spec: str) -> int:
         p = self.fleet(spec, "status", "--json")

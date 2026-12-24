@@ -15,6 +15,10 @@ DEF_EXCLUDE = ("covid19-global-forecasting-week-2,covid19-global-forecasting-wee
                "demand-forecasting-kernels-only,rossmann-store-sales,walmart-recruiting-store-sales-forecasting,"
                "bike-sharing-demand,loan-default-prediction,novozymes-enzyme-stability-prediction")
 DEF_EXP_PY = "/home/aci18914wh/hf-dev/train/platoon-msl-venv/bin/python"
+# the trainer algorithm (platoon) must speak the trainer engine's Tinker SDK: miles-tinker mainline (BACKEND_MILES=
+# mainline) accepts only tinker 0.40.1 clients -> platoon 0.7.2 + tinker 0.40.1 (+ docs/port/platoon-0.7-msl.patch)
+DEF_TRAINER_PY = {"msl-kl": DEF_EXP_PY,
+                  "mainline": "/home/aci18914wh/hf-dev/train/platoon-msl-main-venv/bin/python"}
 # Longest trainable segment, the same on both trainers (C4 A/B): the trainer engine trains at context parallel 1.
 SPOOL_MAX_TOKENS_DEFAULT = "131072"
 
@@ -45,6 +49,7 @@ class Launch:
     fleet_spec_gpu: str = ""
     backend_run_id: str = ""
     exp_py: str = DEF_EXP_PY
+    trainer_py: str = DEF_EXP_PY
     exp_store: str = ""
     ext_venv: str = ""
 
@@ -114,6 +119,7 @@ def resolve(env=None) -> Launch:
         fleet_spec=env.get("HPCSB_FLEET_SPEC") or "", fleet_spec_gpu=env.get("HPCSB_FLEET_SPEC_GPU") or "",
         backend_run_id=env.get("BACKEND_RUN_ID") or f"msl-backend-{name}",
         exp_py=env.get("EXPERIENCE_PY") or DEF_EXP_PY,
+        trainer_py=env.get("PLATOON_PY") or DEF_TRAINER_PY.get(env.get("BACKEND_MILES") or "msl-kl", DEF_EXP_PY),
         exp_store=env.get("EXPERIENCE_STORE") or f"/groups/gai51740/aci18914wh/msl/experience/{name}",
         ext_venv=env.get("MSL_EXT_VENV") or str(Path.home() / "msl-ext-venv"))
 

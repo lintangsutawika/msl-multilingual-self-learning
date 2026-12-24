@@ -10,9 +10,8 @@ log() { echo "[eval-full $(date +%F' '%T)] $*"; }
 # PBS copies the job output to logs/ only at the end: keep a live copy in the run dir.
 mkdir -p "/groups/gai51740/aci18914wh/msl/runs/$RUN_NAME"
 exec > >(tee -a "/groups/gai51740/aci18914wh/msl/runs/$RUN_NAME/eval_full.log") 2>&1
-FL=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["harnessforge_src"])' "$HPCSB_FLEET_SPEC")
 FPY=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["python"])' "$HPCSB_FLEET_SPEC")
-fleet() { PYTHONPATH=$FL $FPY -m harnessforge.sandboxhost "$1" --spec "$HPCSB_FLEET_SPEC" "${@:2}"; }
+fleet() { PYTHONPATH=$PWD $FPY -m src.infra.fleet "$1" --spec "$HPCSB_FLEET_SPEC" "${@:2}"; }
 CPID=""; STOPPED=0
 stop_all() {
   [ "$STOPPED" = 1 ] && return; STOPPED=1
@@ -23,7 +22,7 @@ stop_all() {
   fi
   log "stopping pool and fleet"
   bash scripts/port/pool.sh stop || log "pool stop failed: run POOL_SPEC=$POOL_SPEC scripts/port/pool.sh stop"
-  fleet stop || log "fleet stop failed: stop it with harnessforge.sandboxhost stop --spec $HPCSB_FLEET_SPEC"
+  fleet stop || log "fleet stop failed: stop it with scripts/sandbox_fleet.sh stop $HPCSB_FLEET_SPEC"
   log "STOPPED"
 }
 trap stop_all EXIT

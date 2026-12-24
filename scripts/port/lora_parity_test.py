@@ -18,7 +18,7 @@ RUN = "msl-backend-lora-b"
 CTRL_PY = os.environ.get("POOL_PYTHON", "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python")
 PLATOON_PY = os.environ.get("PLATOON_PY", "/home/aci18914wh/hf-dev/train/platoon-msl-venv/bin/python")
 MILES_SRC = os.environ.get("MILES_TINKER_SRC", "/home/aci18914wh/hf-dev/train/miles-tinker-msl-lora")
-sys.path[:0] = [str(REPO / "src/pool"), str(REPO / "third_party/harnessforge/src")]
+sys.path[:0] = [str(REPO / "src/pool"), str(REPO)]
 import msl_lend  # noqa: E402
 import msl_pool as mp  # noqa: E402
 
@@ -52,7 +52,7 @@ def main():
                "MILES_TINKER_SRC": MILES_SRC, "WALLTIME": "02:00:00", "KL_COEF": "0", "EXPORT": "0",
                "SPOOL_LOSS_NORM": "experiment", "SPOOL_VERSION_SHIFT": "-1",
                "FRONTEND_CMD": f"{PLATOON_PY} scripts/port/lora_parity_client.py --run-dir {trainer}/backend "
-                               f"--spool {SPOOL} --out {result}"}
+                               f"--spool {SPOOL} --out {result} --fresh-sample {os.environ.get('PARITY_FRESH', '0')}"}
         r = subprocess.run(["qsub", "-N", "msllora-b-backend", "-j", "oe", "-o", str(OUT / "backend.OU"), "-P",
                             "gai51740", "-q", "R9920261300", "-V", "-v", "RTYPE=rt_HF", "-l", "select=1", "-l",
                             "walltime=02:00:00", "scripts/port/backend.pbs"], env=env, capture_output=True,
