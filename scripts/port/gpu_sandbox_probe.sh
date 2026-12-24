@@ -6,4 +6,4 @@ cd $PBS_O_WORKDIR  # qsub -P gai51740 -q R9920261300 -v RTYPE=rt_HF -l select=1 
 export HPC_SANDBOX_SCRATCH=$PBS_LOCALDIR/hpcsb; mkdir -p $HPC_SANDBOX_SCRATCH/tmp
 export APPTAINER_TMPDIR=$HPC_SANDBOX_SCRATCH/tmp SINGULARITY_TMPDIR=$HPC_SANDBOX_SCRATCH/tmp
 nvidia-smi --query-gpu=index,pci.bus_id,driver_version --format=csv; lscpu | grep -i "numa\|socket\|core\|thread"
-PYTHONPATH=/home/aci18914wh/hf-dev/train/harnessforge-litegpu/src timeout 3000 /home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python -u scripts/port/gpu_sandbox_probe.py
+PYTHONPATH=$PWD timeout 3000 /home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python -u scripts/port/gpu_sandbox_probe.py

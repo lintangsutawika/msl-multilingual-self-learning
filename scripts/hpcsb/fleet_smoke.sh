@@ -16,9 +16,9 @@ SPEC=$HOME/msl-port-sandbox/configs/sandboxhost/msl-fleet-smoke.json
 # daemon inside this job (same daemon, same protocol over TCP; only not on another node). Real hosts join when they start.
 if [ "${INJOB_HOST:-0}" = 1 ]; then
   HS=/local/${PBS_JOBID}/sbh; mkdir -p $HS/tmp
-  ( export PYTHONPATH=$HOME/hf-dev/train/harnessforge-dppo/src HF_SANDBOXHOST_SCRATCH=$HS HPC_SANDBOX_SCRATCH=$HS/hpcsb \
+  ( export PYTHONPATH=$PWD HF_SANDBOXHOST_SCRATCH=$HS HPC_SANDBOX_SCRATCH=$HS/hpcsb \
       APPTAINER_TMPDIR=$HS/tmp SINGULARITY_TMPDIR=$HS/tmp PYTHONUNBUFFERED=1
-    exec setsid $HOME/hf-dev/remote-sandboxes/venv/bin/python -m harnessforge.sandboxhost serve \
+    exec setsid $HOME/hf-dev/remote-sandboxes/venv/bin/python -m src.infra.fleet serve \
       --state $HOME/hf-dev/sandboxhosts/state/sbh-msl-smoke --index 9 ) > logs/smoke_injob_host.log 2>&1 &
   echo $! > logs/smoke_injob_host.pid
 fi

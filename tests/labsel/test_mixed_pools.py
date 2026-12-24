@@ -220,10 +220,10 @@ def test_gpu_task_list_is_valid():
 
 
 # --- GPU host: shared-GPU units ----------------------------------------------------------------------------------------
-HF_GPU = Path("/home/aci18914wh/hf-dev/train/harnessforge-labselgpu/src/harnessforge/sandboxhost/gpu.py")
+HF_GPU = Path(__file__).resolve().parents[2] / "src/infra/fleet/gpu.py"
 
 
-@pytest.mark.skipif(not HF_GPU.is_file(), reason="harnessforge-labselgpu not on this machine")
+@pytest.mark.skipif(not HF_GPU.is_file(), reason="src/infra/fleet/gpu.py missing")
 def test_share_units():
     spec = importlib.util.spec_from_file_location("hf_gpu", HF_GPU)
     g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)

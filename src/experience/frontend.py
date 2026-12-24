@@ -86,6 +86,9 @@ def main(argv=None) -> int:
         raise SystemExit(f"backend not ready: {g.get('status')}")
     if rc["trainer"]["loss_norm"] == "experiment":
         os.environ["PLATOON_EXPERIMENT_NORM"] = "1"   # the platoon patch's switch, set from the config
+        # the per-token weights only feed the trainer engine's KL term: mainline refuses loss_fn_inputs a loss does not
+        # read, so without a KL (the 35B LoRA recipe) they are not sent (platoon-0.7-msl.patch)
+        os.environ.setdefault("PLATOON_EXPERIMENT_NORM_WEIGHTS", "1" if float(rc["trainer"]["kl_coef"] or 0) > 0 else "0")
     cfg = platoon_config(run_dir, g["url"], rc)
     path = run_dir / "platoon-train.json"
     path.write_text(json.dumps(cfg, indent=1) + "\n")
@@ -108,6 +111,10 @@ def main(argv=None) -> int:
             raise SystemExit(f"[trainer algorithm] {e}")
     ip = g.get("ip", "")
     deps = os.path.expanduser(f"~/msl-experience-deps/py{sys.version_info.major}.{sys.version_info.minor}")
+    if (json.loads((run_dir / "run.json").read_text()).get("gateway") or {}).get("train_mode") == "lora":
+        # tinker 0.40's LoRA client asks for train_unembed=True by default; the engine trains attn + mlp only (the old 35B
+        # recipe), and mainline refuses a mismatched layout (platoon-0.7-msl.patch passes this through)
+        os.environ.setdefault("PLATOON_LORA_TRAIN_UNEMBED", "0")
     e = {**os.environ, "TINKER_BASE_URL": g["url"], "TINKER_API_KEY": "tml-local",
          "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PYTHONUNBUFFERED": "1",
          "PYTHONPATH": os.pathsep.join(x for x in (str(REPO), deps, os.environ.get("PYTHONPATH", "")) if x),

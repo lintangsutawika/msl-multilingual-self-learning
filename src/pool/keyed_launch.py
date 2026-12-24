@@ -1,4 +1,4 @@
-"""Engine / router launcher for MSL pools (harnessforge engine_cmd / router_cmd; runs inside the SIF).
+"""Engine / router launcher for MSL pools (src.infra.pool engine_cmd / router_cmd; runs inside the SIF).
 
     python3 keyed_launch.py --key-dir <dir> engine <sglang.launch_server args...>
     python3 keyed_launch.py --key-dir <dir> router <sglang_router.launch_router args...>

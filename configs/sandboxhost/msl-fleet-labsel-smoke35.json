@@ -1,0 +1,27 @@
+{
+ "_comment": "labsel smoke fleet for the 35B smoke: its own fleet_id, so a concurrent 9B smoke (msl-fleet-labsel-smoke.json) and this one never tear down each other's sandboxes",
+ "fleet_id": "sbh-msl-labsel-smoke35",
+ "state_root": "~/hf-dev/sandboxhosts/state",
+ "hosts": 1,
+ "slots_per_host": 8,
+ "lease_s": 900,
+ "python": "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python",
+ "provider_options": {
+  "image_cache": "/groups/gai51740/aci18914wh/msl/hpc-sandbox-images/cache",
+  "max_starting": 8,
+  "fakeroot": true,
+  "allow_network_none": true
+ },
+ "launcher": {
+  "kind": "pbs",
+  "queue": "R9920261300",
+  "account": "gai51740",
+  "resource_type": "rt_HC",
+  "walltime": "06:00:00",
+  "name_prefix": "mslsbh",
+  "extra_args": [
+   "-W",
+   "umask=022"
+  ]
+ }
+}

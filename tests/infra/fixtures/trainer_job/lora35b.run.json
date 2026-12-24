@@ -1,0 +1,105 @@
+{
+ "_comment": "MSL TRAINER_BACKEND=platoon backend (src/platoon_spool/backend.py); written from rollout.json",
+ "run_id": "backend",
+ "runs_root": "@ROOT@",
+ "python": "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python",
+ "launcher": {
+  "kind": "pbs",
+  "queue": "R9920261300",
+  "account": "gai51740"
+ },
+ "model": {
+  "name": "Qwen/Qwen3.6-35B-A3B",
+  "hf_checkpoint": "/groups/gai51740/aci18914wh/msl/base/hf/Qwen3.6-35B-A3B",
+  "ref_load": "/groups/gai51740/aci18914wh/msl/base/qwen3.5-9B_torch_dist",
+  "megatron_model_type": "qwen3.6-35B-A3B_multilora"
+ },
+ "gateway": {
+  "sif": "/home/aci18914wh/mho-model-harness-optimization/miles_latest.sif",
+  "miles_src": "/home/aci18914wh/hf-dev/train/miles-tinker-msl-lora",
+  "extra_site": "/home/aci18914wh/hf-dev/train/extra-site",
+  "trainer_gpus": 8,
+  "rollout_nodes": 0,
+  "tp": 2,
+  "weight_sync": "broadcast",
+  "train_mode": "lora",
+  "lora": {
+   "slots": 2,
+   "rank": 16,
+   "alpha": 32,
+   "targets": [
+    "language_model.decoder.layers.*.self_attention.linear_qkv",
+    "language_model.decoder.layers.*.self_attention.linear_proj",
+    "language_model.decoder.layers.*.mlp.experts.linear_fc1",
+    "language_model.decoder.layers.*.mlp.experts.linear_fc2",
+    "language_model.decoder.layers.*.mlp.shared_experts.linear_fc1",
+    "language_model.decoder.layers.*.mlp.shared_experts.linear_fc2",
+    "language_model.decoder.layers.*.self_attention.in_proj",
+    "language_model.decoder.layers.*.self_attention.out_proj"
+   ]
+  },
+  "walltime": "05:00:00",
+  "max_tokens_per_gpu": 131072,
+  "max_tokens_per_datum": 131072,
+  "log_probs_chunk_size": 1024,
+  "max_concurrent_samples": 512,
+  "sglang": {
+   "context-length": 262144
+  },
+  "env": {
+   "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"
+  },
+  "binds": [
+   "/groups",
+   "/home/aci18914wh/msl-lora"
+  ],
+  "extra_args": [
+   "--engine-api-key-file",
+   "/groups/gai51740/aci18914wh/msl/pools/.keys/msl-pool-q36lend/api_key",
+   "--weight-version-offset",
+   "auto",
+   "--update-weight-transfer-mode",
+   "disk-lora",
+   "--update-weight-disk-dir",
+   "/groups/gai51740/aci18914wh/msl/runs/trainer-lora35-smoke2/adapters",
+   "--tinker-sampler-versions-to-keep",
+   "3",
+   "--expert-model-parallel-size",
+   "8",
+   "--expert-tensor-parallel-size",
+   "1"
+  ]
+ },
+ "rollout": {
+  "mode": "external",
+  "engine_local_dir": "/dev/shm/aci18914wh-mslbackend-msl-backend-lora35-smoke2-20261223-175804/engine-local",
+  "lend_nodes": [
+   0
+  ],
+  "msl_rollout_json": "/groups/gai51740/aci18914wh/msl/runs/trainer-lora35-smoke2/rollout.json"
+ },
+ "train": {
+  "context_window_length": 131072,
+  "optimizer": {
+   "learning_rate": 2e-06
+  }
+ },
+ "export": {
+  "every": 1,
+  "version_offset": 2
+ },
+ "data": {
+  "dataset": "msl-spool"
+ },
+ "harness": {
+  "id": "msl-spool"
+ },
+ "driver": {
+  "where": "none"
+ },
+ "stats": {
+  "wandb": {
+   "mode": "disabled"
+  }
+ }
+}

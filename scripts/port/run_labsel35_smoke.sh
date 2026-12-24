@@ -8,5 +8,6 @@
 cd "$(dirname "$0")/../.." || exit 1
 export NAME=${NAME:-defaults-smoke35} POOL_SPEC=${POOL_SPEC:-$PWD/configs/pool/msl-pool-q36-lend.json}
 export RUN_CONFIG=${RUN_CONFIG:-$PWD/configs/runs/labsel-35b-smoke.yaml} WANDB_EXP_NAME=${WANDB_EXP_NAME:-35b-labsel-smoke}
+export HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-$PWD/configs/sandboxhost/msl-fleet-labsel-smoke35.json}   # own fleet: runs beside a 9B smoke
 export LLM_TIMEOUT=${LLM_TIMEOUT:-300}   # agent-side per-call timeout for the 35B's long thinking calls (as q36lab3)
 exec scripts/port/run_labsel_smoke.sh "$@"

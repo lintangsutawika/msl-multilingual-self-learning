@@ -56,7 +56,7 @@ CHECK_TEXT = ("The quick brown fox jumps over the lazy dog. In machine learning,
 if POOL_SPEC:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pool"))
     import msl_pool  # noqa: E402  (stdlib only)
-    from harnessforge.pool import http as hf_http  # noqa: E402
+    from src.infra.pool import http as hf_http  # noqa: E402  (msl_pool put the repo root on sys.path)
     CFG = msl_pool.read_spec(POOL_SPEC)
     SGLANG_URL = API_KEY = ADMIN_KEY = ""
 else:

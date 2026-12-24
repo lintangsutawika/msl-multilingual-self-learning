@@ -452,3 +452,56 @@ def test_gate_waits_for_go_and_times_out(tmp_path):
     with pytest.raises(G.GateError, match="0/8"):
         G.wait_ready(FakeClient(RC.service_run_config(rc), counts=(0,)), tmp_path, "platoon", 0, 8, poll=0,
                      timeout=-1, log=lambda m: None, sleep=lambda s: None)
+
+
+def test_autostop_tears_down_when_its_trainer_ends(env):
+    ops = FakeOps()
+    x = ctx(env, ops)
+    S.up_all(x)
+    job = x.st.trainer_job
+    ops.jobs[job]["state"] = "F"
+    calls = len(ops.calls)
+    S.autostop(ctx(env, ops))
+    assert ("qdel",) in [c[:1] for c in ops.calls[calls:]] or any(c[0] == "qdel" for c in ops.calls[calls:])
+
+
+def test_autostop_of_a_replaced_trainer_exits_without_teardown(env):
+    """`down trainer` + `up` replaced the watched trainer job: the old watcher must not tear the new run down."""
+    ops = FakeOps()
+    x = ctx(env, ops)
+    S.up_all(x)
+    old_watcher = ctx(env, ops)                 # started for the first trainer job
+    first = old_watcher.st.trainer_job
+    ops.jobs[first]["state"] = "F"              # the first trainer ended ...
+    st = x.sf.load()
+    st.trainer_job = "999"                      # ... and the run now has another one
+    ops.jobs["999"] = {"name": "trainer-t1", "state": "R", "script": "backend.pbs", "env": {}}
+    x.sf.save(st)
+    calls = len(ops.calls)
+    S.autostop(old_watcher)
+    assert not any(c[0] == "qdel" for c in ops.calls[calls:])
+    assert ops.jobs["999"]["state"] == "R"
+
+
+def test_down_trainer_clears_the_job_so_its_watcher_exits(env):
+    ops = FakeOps()
+    x = ctx(env, ops)
+    S.up_all(x)
+    watcher = ctx(env, ops)
+    S.down_trainer(ctx(env, ops))
+    assert ctx(env, ops).st.trainer_job == ""
+    calls = len(ops.calls)
+    S.autostop(watcher)                         # its job ended, but the run no longer names it: no teardown
+    assert not any(c[0] == "qdel" for c in ops.calls[calls:])
+
+
+def test_down_all_survives_an_unreachable_experience_service(env):
+    ops = FakeOps()
+    x = ctx(env, ops)
+    S.up_all(x)
+
+    def gone(*a, **k):
+        raise ConnectionRefusedError("service gone")
+    ops.exp_metrics = gone
+    S.down_all(ctx(env, ops), services=True)
+    assert ("pool", "stop") in [c[:2] for c in ops.calls]     # the teardown went on to the pool

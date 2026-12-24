@@ -6,7 +6,7 @@ import pytest
 import msl_lend
 import msl_pool as mp
 from fake_engines import make_pool, refresh_nodes
-from harnessforge.pool.sglang import PoolError
+from src.infra.pool.pool import PoolError
 
 
 @pytest.fixture

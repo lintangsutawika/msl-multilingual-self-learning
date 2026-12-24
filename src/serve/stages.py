@@ -242,7 +242,7 @@ def engine_env(L: C.Launch, st: State) -> dict:
         t = rc["trainer"]
         env.update(KL_COEF=str(t["kl_coef"]), LR=str(t["lr"]), NUM_ROLLOUT=str(t["steps"]),
                    GLOBAL_BATCH_SIZE=str(t["batch_groups"]), ROLLOUT_BATCH_SIZE=str(t["batch_groups"]), ALGORITHM_GATE="1",
-                   FRONTEND_CMD=f"{L.exp_py} -m src.experience.frontend --run-dir $TRAINER_DIR/backend "
+                   FRONTEND_CMD=f"{L.trainer_py} -m src.experience.frontend --run-dir $TRAINER_DIR/backend "
                                 f"--config {st.resolved_config}")
     return env
 
@@ -507,7 +507,12 @@ def down_trainer(x: Ctx) -> None:
     if st.trainer_job:
         x.log(f"trainer job {st.trainer_job}: qdel" + ("" if ops.qdel(st.trainer_job) else " (not running)"))
         _gone(x, st.trainer_job, L.wait_s("TRAINER_STOP_WAIT", 600))
+    stopped_job = st.trainer_job
     _leftovers(x, lambda n: n == L.trainer_run, {st.trainer_job})
+    if stopped_job:
+        # the run has no trainer job now: an auto-stop watcher of that job exits instead of tearing the run down
+        st.trainer_job = ""
+        x.sf.save(st)
     if L.trainer_kind == "platoon" and L.pool_spec:
         p = ops.pool(L.pool_spec, "unlend", "--to", L.backend_run_id, "--run-dir", str(L.trainer_dir))
         x.log("unlend: nodes back to the pool (full FT: base reloaded + verified; LoRA: adapters unloaded; a no-op "
@@ -522,8 +527,11 @@ def down_experience(x: Ctx, services: bool = False) -> None:
     L, st, ops = x.L, x.st, x.ops
     if L.experience and st.exp_store:
         out = L.rollout_dir / "experience-metrics.json"
-        if ops.exp_metrics(st.exp_store, L.rollout_run, out):
-            x.log(f"experience metrics: {out}")
+        try:
+            if ops.exp_metrics(st.exp_store, L.rollout_run, out):
+                x.log(f"experience metrics: {out}")
+        except Exception as e:  # noqa: BLE001 - a service already gone must not stop the teardown
+            x.log(f"experience metrics not written (service unreachable: {type(e).__name__}); continuing the teardown")
     if services:
         if st.experience_job:
             x.log(f"experience service job {st.experience_job}: qdel" + ("" if ops.qdel(st.experience_job) else
@@ -572,15 +580,23 @@ def up_all(x: Ctx) -> None:
 
 
 def autostop(x: Ctx) -> None:
-    """Wait until PBS says the trainer job ended (an unreachable PBS is not an ending), then down all --services."""
+    """Wait until PBS says the trainer job ended (an unreachable PBS is not an ending), then down all --services.
+    Only for the trainer job it was started for: if the run's state names another trainer job (the trainer was taken
+    down and started again: `down trainer` + `up`, which spawns a watcher of its own) this watcher exits without
+    touching anything, so it never tears down the run that replaced its trainer."""
+    watched = x.st.trainer_job
     while True:
-        s = x.ops.job_state(x.st.trainer_job)
+        current = x.sf.load().trainer_job if x.sf.exists() else watched
+        if current != watched:
+            x.log(f"trainer job {watched} replaced by {current or 'none'}: this auto-stop watcher exits (no teardown)")
+            return
+        s = x.ops.job_state(watched)
         if s in ENDED_STATES:
             break
         if s == "?":
             x.log("qstat failed: PBS unreachable? not treating it as the trainer ending")
         x.ops.sleep(float(x.L.get("AUTOSTOP_POLL", "300")))
-    x.log(f"trainer {x.st.trainer_job} ended: down all --services")
+    x.log(f"trainer {watched} ended: down all --services")
     down_all(x, services=True)
 
 
