@@ -26,7 +26,7 @@ credit:
     directions_file: /groups/gai51740/aci18914wh/msl/base/metric_directions_dojo_v2.json
 trainer:
   steps: 20
-  batch_experiences: 49
+  batch_experiences: 35
   lr: 1.0e-05
   kl_coef: 0.0
   max_staleness: 6
