@@ -480,10 +480,12 @@ disk-delta dtype cast, finding 4); **one SGLang for pool and trainer: 1.0.1** (`
 | weights (S4/S5) | `src/infra/weights/{sink,pusher,records,stream,host_apply}` | done; parity replays of both smokes match |
 | mainline flavour | `BACKEND_MILES=mainline` (backend.py / backend.pbs / serve) | done; `msl-kl` flavour unchanged and still the default |
 | trainer image | `miles-dev-202612110843.sif` + `~/hf-dev/train/extra-site-mainline` (tinker 0.40.1 + pyqwest) | the image ships no tinker SDK |
-| miles-tinker | detached worktree `~/hf-dev/train/miles-tinker-msl-kl-<commit>`, pinned by commit in backend.py | `bd695fc99` = `45a8974f2` (pushed) + 3 local fixes (push pending) |
+| miles-tinker | detached worktree `~/hf-dev/train/miles-tinker-msl-kl-<commit>`, pinned by commit in backend.py | `bd695fc99` = `45a8974f2` + 3 fixes (findings 4, 7, 9); pushed to `msl-kl` (fast-forward) |
 | trainer algorithm | `~/hf-dev/train/platoon-msl-main-venv` (platoon 0.7.2 + tinker 0.40.1) + `docs/port/platoon-0.7-msl.patch` | mainline accepts only tinker 0.40.1 clients |
 | pool image | training-stack specs (`labsel*-plat`, `9b-lendtest`, `q36-lend`) on miles-dev; `POOL_SIF` overrides | eval specs keep `miles.sif` until decided |
-| fleet (S2), removal (S7) | | after the GPU smokes |
+| host-local weight work (S7) | `src/infra/weights/agent_channel.py` + the node agent (`weights` feature) | done; adapters staged per host, deltas applied by the agents (no `/pull_weights`), host-local dir removed at unlend |
+| fleet (S2) | `src/infra/fleet` (+ `src/sandbox/fleet_client.py`) | done; host jobs run `python -m src.infra.fleet`, `harnessforge_src` dropped from the specs |
+| removal (S7) | `third_party/harnessforge` deleted; `tests/infra/test_no_harnessforge.py` | done |
 
 ### GPU findings (each fixed and covered by a test)
 
@@ -515,8 +517,29 @@ disk-delta dtype cast, finding 4); **one SGLang for pool and trainer: 1.0.1** (`
 | exports | `hf/step_0` = v3, `step_1` = v4 | `hf/step_0..2` (adapter dirs) |
 | teardown | auto-stop: unlend (base reload verified), all jobs gone | adapters unloaded, base untouched (versions 0), all jobs gone |
 
-Open: the 35B adapter load is ~5x slower than msl-lora's 7-8 s (2.4 GB per engine from /groups, 8 engines at once,
-plus the 3D expert layout): a host-local staging of the adapter via the node agent is the S7 candidate fix.
+The 35B adapter load above was ~5x slower than msl-lora's 7-8 s (2.4 GB per engine read from /groups by 8 engines at
+once). Fixed in S7 by host-local staging through the node agents, and the 9B deltas moved to the agents too:
+
+### S7 smokes: host-local weight work by the node agents (frozen worktree, 2 rt_HF each)
+
+| | 9B full FT + KL 0.01 (`infra-smoke9f`, commit `fdf958b`) | 35B LoRA r16 (`infra-smoke35c`, commit `c357168`) |
+|---|---|---|
+| pushes | labels 0..4 on 8 engines, all ok; host pull by the agents (`pull_via agents`, no `/pull_weights`): 0.21 / 2.62 / 2.62 / 2.62 / 0.21 s; push 5.8 / 7.1 / 7.1 / 7.4 / 4.9 s | `msl@1..5` on 8 engines, all ok: 3.1 / 2.3 / 2.3 / 1.9 / 2.1 s (was 37-48 s), of which staging 1.4-1.8 s (2.56 GB copied once per host to /dev/shm) |
+| forwarder records | 822 calls, 0 unaligned | 620 calls, 0 unaligned: base (271), then `msl@1..5` (28 / 101 / 152 / 43 / 25) |
+| cleanup | unlend removed the run's /dev/shm dir (`host_local_removed` in rollout.json) | retired adapters' local copies removed; unlend removed the run's /dev/shm dir |
+| teardown | auto-stop, all jobs gone | auto-stop, all jobs gone |
+
+The 9B gate (`~/infra-work/smoke_gate.py`, written to `~/infra-work/infra-smoke9f.done` after the run ended) checks labels
+0..4, all engines ok, `pull_via agents` only, 0 unaligned calls, the host-local dir recorded as removed, and the teardown.
+A first attempt (`infra-smoke9e`) never trained: one engine on hnode416 hung twice in SGLang's prefill CUDA-graph capture
+(same GPU, 22.6 GB available), the pool readiness wait timed out; torn down, rerun as 9f.
+
+S2 checks: `tests/infra/test_fleet.py` (fake-provider host: exec / stdin / upload / download / stop through
+`fleet_client`); 1-host CPU smoke `sbh-msl-infra-s2` (real hpc-sandbox pod in 39 s, exec, relayed route); the new
+controller pings hosts still running the old daemon (same protocol).
+
+Known gaps: replaying weights into an engine that restarted mid-run (F1's stream-keyed host checkpoint is done, the
+replay is not); the eval specs stay on `miles.sif` (SGLang 0.5.20) until decided.
 
 ### Old-vs-new pool parity (for the record; job 3291579)
 
