@@ -467,3 +467,15 @@ def test_autostop_of_a_replaced_trainer_exits_without_teardown(env):
     S.autostop(old_watcher)
     assert not any(c[0] == "qdel" for c in ops.calls[calls:])
     assert ops.jobs["999"]["state"] == "R"
+
+
+def test_down_trainer_clears_the_job_so_its_watcher_exits(env):
+    ops = FakeOps()
+    x = ctx(env, ops)
+    S.up_all(x)
+    watcher = ctx(env, ops)
+    S.down_trainer(ctx(env, ops))
+    assert ctx(env, ops).st.trainer_job == ""
+    calls = len(ops.calls)
+    S.autostop(watcher)                         # its job ended, but the run no longer names it: no teardown
+    assert not any(c[0] == "qdel" for c in ops.calls[calls:])

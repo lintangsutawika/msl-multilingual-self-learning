@@ -500,7 +500,12 @@ def down_trainer(x: Ctx) -> None:
     if st.trainer_job:
         x.log(f"trainer job {st.trainer_job}: qdel" + ("" if ops.qdel(st.trainer_job) else " (not running)"))
         _gone(x, st.trainer_job, L.wait_s("TRAINER_STOP_WAIT", 600))
+    stopped_job = st.trainer_job
     _leftovers(x, lambda n: n == L.trainer_run, {st.trainer_job})
+    if stopped_job:
+        # the run has no trainer job now: an auto-stop watcher of that job exits instead of tearing the run down
+        st.trainer_job = ""
+        x.sf.save(st)
     if L.trainer_kind == "platoon" and L.pool_spec:
         p = ops.pool(L.pool_spec, "unlend", "--to", L.backend_run_id, "--run-dir", str(L.trainer_dir))
         x.log("unlend: nodes back to the pool (full FT: base reloaded + verified; LoRA: adapters unloaded; a no-op "
