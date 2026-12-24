@@ -24,9 +24,14 @@ credit:
     score_keys_dir: /groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward/tasks
     tasks_dir: /groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward/tasks
     directions_file: /groups/gai51740/aci18914wh/msl/base/metric_directions_dojo_v2.json
+# Small task groups: G = 2 (one visit of 2), B = 4 groups per step; a group closes at its first finished episode
+# (m = 1), its straggler gets 10 min.
+dispatch:
+  group_size: 2
+  waves_per_visit: 2
 trainer:
   steps: 3
-  batch_experiences: 8
+  batch_groups: 4
   lr: 1.0e-05
   kl_coef: 0.0
   max_staleness: 6
@@ -38,4 +43,5 @@ experience:
   prefetch: 2
   kinds: [experiment, selector]
   prefer_kinds: [selector]
-  ready: {min_peers: 2, window: 6, peer_timeout: 300.0}
+  ready: {min_peers: 2, window: 6, peer_timeout: 300.0, group_min_finished: 1, straggler_grace_s: 600.0,
+          group_max_s: 3600.0}

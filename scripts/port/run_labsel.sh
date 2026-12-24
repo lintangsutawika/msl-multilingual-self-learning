@@ -23,7 +23,7 @@
 # Default stack (scripts/port/launch_lab.sh, docs/port/README.md "Defaults and opt-outs"): trainer algorithm (platoon) +
 # miles-tinker Trainer on the lent pool nodes (single-key pool msl-pool-labsel1-plat.json), the external LabAgent, the
 # experience service and the run config RUN_CONFIG (default configs/runs/labsel1.yaml: `credit: lab`, per-experiment loss
-# norm, batch_experiences, steps, lr, KL; on this path the SPOOL_* / batch / NUM_ROLLOUT / LR exports below are the old
+# norm, task groups (dispatch.group_size, trainer.batch_groups), steps, lr, KL; on this path the SPOOL_* / batch / NUM_ROLLOUT / LR exports below are the old
 # path's and are NOT read by the trainer: change the run config instead). Check with
 #   scripts/port/run_labsel.sh dry-run
 # Opt-out, the old path: TRAINER_KIND=miles (alias TRAINER_BACKEND=miles) (MILES trainer + weight watcher, installed agent, forwarder spool,

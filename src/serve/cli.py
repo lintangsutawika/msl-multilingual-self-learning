@@ -46,7 +46,11 @@ def describe(L: C.Launch) -> list[str]:
                 c = RC.load(L.run_config)
                 t, opt = c["trainer"], c["credit"]["options"]
                 lines.append(f"  credit: {c['credit']['estimator']} ({RC.estimator_ref(c)})")
-                lines.append(f"  trainer: steps {t['steps']}, batch_experiences {t['batch_experiences']}, lr {t['lr']}, "
+                d = c["dispatch"]
+                lines.append(f"  groups: group_size {d['group_size']} ({RC.visits_per_group(c, L.env)} visits x "
+                             f"{RC.visit_parallel(c, L.env)}), waves_per_visit {d['waves_per_visit']}, ready "
+                             f"{RC.group_options(c) or 'per experience (lab_peers)'}")
+                lines.append(f"  trainer: steps {t['steps']}, batch_groups {t['batch_groups']}, lr {t['lr']}, "
                              f"kl_coef {t['kl_coef']}, max_staleness {t['max_staleness']}, loss_norm {t['loss_norm']}, "
                              f"version_shift {t['version_shift']}, max_tokens {t['max_tokens']}, "
                              f"min_ready {RC.min_ready(c)}")

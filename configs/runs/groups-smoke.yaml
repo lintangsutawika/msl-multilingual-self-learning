@@ -1,0 +1,45 @@
+# The task-groups GPU smoke (scripts/port/run_groups_smoke.sh; docs/agents/EXPERIENCE_AND_CREDIT.md §3.11): G = 2 (one
+# deep visit of 2 per task), B = 4 groups per step, 3 steps; a group closes at its first finished episode (m = 1) and
+# its other member gets 5 min, then is cancelled; hard cap 40 min. Credit as labsel-smoke (selectors first).
+name: groups-smoke
+credit:
+  estimator: lab
+  options:
+    alpha: 0.5
+    frontier_ref: topk
+    frontier_k: 5
+    normalize: true
+    window: 6
+    min_peers: 2
+    peer_timeout: 300.0
+    fallback_n: 8
+    reward_split: val
+    validate: true
+    noval_r: -0.1
+    auto_submit_factor: 1.0
+    frontier_bonus: 0.0
+    selector: true
+    sel_weight: 1.0
+    sel_nonom: -0.1
+    score_keys_dir: /groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward/tasks
+    tasks_dir: /groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward/tasks
+    directions_file: /groups/gai51740/aci18914wh/msl/base/metric_directions_dojo_v2.json
+dispatch:
+  group_size: 2
+  waves_per_visit: 2
+trainer:
+  steps: 3
+  batch_groups: 4
+  lr: 2.0e-06
+  kl_coef: 0.01
+  max_staleness: 6
+  max_tokens: 131072
+  loss_norm: experiment
+  version_shift: -1
+  wandb_name: 9b-groups-smoke
+experience:
+  prefetch: 2
+  kinds: [experiment, selector]
+  prefer_kinds: [selector]
+  ready: {min_peers: 2, window: 6, peer_timeout: 300.0, group_min_finished: 1, straggler_grace_s: 300.0,
+          group_max_s: 2400.0}

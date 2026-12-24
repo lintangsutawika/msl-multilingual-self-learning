@@ -28,8 +28,11 @@ def platoon_config(run_dir: Path, url: str, rc: dict) -> dict:
     cfg = spool_config(run_dir, url)    # the Trainer-facing settings (model, renderer, loss, optimizer shape)
     t, x = rc["trainer"], rc["experience"]
     tr = cfg["train"]
-    tr.update(batch_size=t["batch_experiences"], max_training_steps=t["steps"], max_staleness=t["max_staleness"],
-              max_concurrent_rollouts=t["batch_experiences"], sample_timeout_seconds=t["sample_timeout_s"])
+    # batch_size counts platoon groups = claimed units (a task group's ready members, or an ungrouped experience);
+    # workflow_config.group_size stays 1: one draw claims one unit, whose members the service gives
+    tr.update(batch_size=t["batch_groups"], max_training_steps=t["steps"], max_staleness=t["max_staleness"],
+              max_concurrent_rollouts=t["batch_groups"], sample_timeout_seconds=t["sample_timeout_s"])
+    tr["workflow_config"]["group_size"] = 1
     tr["optimizer"]["learning_rate"] = t["lr"]
     tr["workflow_config"]["rollout_isolation"] = "inprocess"   # no rollout workers: draws are claims
     if t["checkpoint_every"]:  # full checkpoints are the consumption points (a 9B save is ~120 GB)
@@ -87,7 +90,7 @@ def main(argv=None) -> int:
     path = run_dir / "platoon-train.json"
     path.write_text(json.dumps(cfg, indent=1) + "\n")
     print(f"[experience frontend] {path}: {cfg['train']['max_training_steps']} steps x {cfg['train']['batch_size']} "
-          f"experiences, credit {cfg['environments'][0]['credit']}, service {rc['experience']['url']} run "
+          f"groups (G={rc['dispatch']['group_size']}), credit {cfg['environments'][0]['credit']}, service {rc['experience']['url']} run "
           f"{rc['experience']['run']} (config {a.config})", flush=True)
     if a.dry_run:
         return 0

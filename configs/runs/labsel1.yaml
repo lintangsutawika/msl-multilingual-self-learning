@@ -25,10 +25,15 @@ credit:
     score_keys_dir: /groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward/tasks
     tasks_dir: /groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward/tasks
     directions_file: /groups/gai51740/aci18914wh/msl/base/metric_directions_dojo_v2.json
+# Task groups (docs/agents/EXPERIENCE_AND_CREDIT.md §0, §3.11): G = 4 episodes per group (2 deep lab visits x 2
+# parallel experiments per active task, each slot running its experiments back to back; group n = wave n), B = 32
+# groups per step (128 episodes). Today's one-experience batches: dispatch.group_size 1, trainer.batch_groups 35.
+dispatch:
+  group_size: 4
+  waves_per_visit: 2
 trainer:
   steps: 100
-  # 35 experiences ~= 128 segments (C4 measured ~3.7 segments per experiment), the same data per step as accum1.
-  batch_experiences: 35
+  batch_groups: 32
   lr: 2.0e-06
   kl_coef: 0.01
   max_staleness: 6
@@ -39,4 +44,7 @@ trainer:
 experience:
   prefetch: 4
   kinds: [experiment, selector]
-  ready: {min_peers: 2, window: 6, peer_timeout: 10800.0}
+  # ungrouped experiences (selectors): lab_peers as before; groups: close at 3 of 4 finished, then 30 min for the
+  # rest (stragglers are cancelled), hard cap 3 h (the 150-min episode cap + margin)
+  ready: {min_peers: 2, window: 6, peer_timeout: 10800.0, group_min_finished: 3, straggler_grace_s: 1800.0,
+          group_max_s: 10800.0}

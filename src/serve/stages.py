@@ -241,7 +241,7 @@ def engine_env(L: C.Launch, st: State) -> dict:
         rc = RC.load(st.resolved_config)
         t = rc["trainer"]
         env.update(KL_COEF=str(t["kl_coef"]), LR=str(t["lr"]), NUM_ROLLOUT=str(t["steps"]),
-                   GLOBAL_BATCH_SIZE=str(t["batch_experiences"]), ROLLOUT_BATCH_SIZE=str(t["batch_experiences"]), ALGORITHM_GATE="1",
+                   GLOBAL_BATCH_SIZE=str(t["batch_groups"]), ROLLOUT_BATCH_SIZE=str(t["batch_groups"]), ALGORITHM_GATE="1",
                    FRONTEND_CMD=f"{L.exp_py} -m src.experience.frontend --run-dir $TRAINER_DIR/backend "
                                 f"--config {st.resolved_config}")
     return env
@@ -397,6 +397,10 @@ def client_env(L: C.Launch, st: State, run: str, exp: dict) -> dict:
     if exp:
         env.update(DISPATCH_EXPERIENCE_URL=exp["url"], DISPATCH_EXPERIENCE_RUN=exp["run"],
                    DISPATCH_EXPERIENCE_TOKEN_FILE=exp["token_file"], DISPATCH_EXPERIENCE_LAB_ENV=exp["lab_env"])
+        if st.resolved_config:   # task groups (dispatch.group_size, waves per visit, visit parallelism) from the config
+            from src.experience import runconfig as RC
+
+            env.update(RC.dispatch_env(RC.load(st.resolved_config), L.env))
     return env
 
 
