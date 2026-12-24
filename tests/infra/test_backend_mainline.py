@@ -137,4 +137,4 @@ def test_mainline_pins_miles_commit(tmp_path, monkeypatch):
     (repo / "f").write_text("y")
     with pytest.raises(SystemExit, match="local changes"):
         backend.check_miles_pin(str(repo), head)
-    assert backend.MAINLINE["miles_commit"].startswith("45a8974f2")
+    assert backend.MAINLINE["miles_commit"].startswith("7b4d70fee")
