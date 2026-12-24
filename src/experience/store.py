@@ -45,6 +45,7 @@ STATUSES = ("scored", "invalid", "error", "timeout", "cancelled")
 KINDS = ("experiment", "selector", "episode")
 READY_POLICIES = ("immediate", "lab_peers")
 CLAIM_STATUSES = ("claimed", "consumed")
+EPISODE_KEYS = ("group", "wave", "slot", "visit")   # what an agent says of its episode's place (informational)
 DEFAULT_LEASE_S = 1800.0
 _SAFE = re.compile(r"[^A-Za-z0-9_.-]")
 
@@ -58,6 +59,8 @@ RUN_DEFAULTS = {
     "kinds": list(KINDS),
     "clock": "server",           # "client": take / peers accept a client 'now' (replays only)
     "codec": None,               # payload codec: zstd | zlib (None: zstd when importable)
+    "group_options": {},         # task groups (src/experience/groups.py GroupRule): size, min_finished,
+                                 # straggler_grace_s, max_s; {} = no groups (every experience is its own unit)
 }
 
 SCHEMA = """
@@ -77,6 +80,14 @@ CREATE TABLE IF NOT EXISTS claims (run TEXT, consumer TEXT, exp TEXT, status TEX
 CREATE TABLE IF NOT EXISTS lessons (id TEXT PRIMARY KEY, scope TEXT, meta TEXT, created_at REAL);
 CREATE TABLE IF NOT EXISTS credit_log (run TEXT, consumer TEXT, exp TEXT, rec TEXT, at REAL,
     PRIMARY KEY (run, consumer, exp));
+CREATE TABLE IF NOT EXISTS groups (run TEXT, grp TEXT, task TEXT, size INTEGER, opened_at REAL, meta TEXT,
+    state TEXT DEFAULT 'open', closed_at REAL, reason TEXT, kept INTEGER, deadline REAL, final INTEGER DEFAULT 0,
+    PRIMARY KEY (run, grp));
+CREATE INDEX IF NOT EXISTS grp_final ON groups (run, final);
+CREATE TABLE IF NOT EXISTS group_members (run TEXT, grp TEXT, exp TEXT, wave INTEGER, slot INTEGER, visit INTEGER,
+    state TEXT DEFAULT 'running', launched_at REAL, ended_at REAL, exit INTEGER, straggled_at REAL, cancelled_at REAL,
+    PRIMARY KEY (run, exp));
+CREATE INDEX IF NOT EXISTS gm_grp ON group_members (run, grp);
 """
 
 
@@ -164,6 +175,8 @@ class SqliteStore(Storage):
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(experiences)")}
         if "attempt" not in cols:  # stores made before attempts
             self.db.execute("ALTER TABLE experiences ADD COLUMN attempt TEXT")
+        if "episode" not in cols:  # stores made before task groups: the agent's own group / wave / slot / visit
+            self.db.execute("ALTER TABLE experiences ADD COLUMN episode TEXT")
         self.db.execute("BEGIN IMMEDIATE")  # take the exclusive lock now: a second service on this store fails here
         self.db.execute("COMMIT")
         self._run_cache: dict[str, dict] = {}
@@ -304,10 +317,11 @@ class SqliteStore(Storage):
                 self._reset(run, exp, new)  # a rerun (harbor job resume) of an attempt that never got an outcome
                 return {"created": False, "reset": True}
             with self._tx() as db:
+                ep = {k: meta[k] for k in EPISODE_KEYS if meta.get(k) is not None} or None
                 db.execute("INSERT INTO experiences (run, exp, task, kind, t, record_ids, agent, status, opened_at, "
-                           "attempt) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                           "attempt, episode) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                            (run, exp, meta.get("task"), kind, meta.get("t"), _j(meta.get("record_ids") or []),
-                            meta.get("agent"), "ingested", time.time(), meta.get("attempt")))
+                            meta.get("agent"), "ingested", time.time(), meta.get("attempt"), _j(ep)))
             self._peer_cache.pop((run, meta.get("task")), None)
             return {"created": True}
 
@@ -461,14 +475,34 @@ class SqliteStore(Storage):
                 out.append(step)
         return out
 
-    def _view_row(self, row) -> dict:
-        return {"run": row["run"], "exp": row["exp"], "task": row["task"], "kind": row["kind"], "t": row["t"],
-                "record_ids": _uj(row["record_ids"]), "agent": row["agent"], "status": row["status"],
-                "n_steps": row["n_steps"], "first_ts": row["first_ts"], "end": _uj(row["end_json"]),
-                "outcome": _uj(row["outcome"]), "ready_at": row["ready_at"]}
+    def _view_row(self, row, member: dict | None = None) -> dict:
+        v = {"run": row["run"], "exp": row["exp"], "task": row["task"], "kind": row["kind"], "t": row["t"],
+             "record_ids": _uj(row["record_ids"]), "agent": row["agent"], "status": row["status"],
+             "n_steps": row["n_steps"], "first_ts": row["first_ts"], "end": _uj(row["end_json"]),
+             "outcome": _uj(row["outcome"]), "ready_at": row["ready_at"]}
+        # task groups: only for a member (or an episode that says where it belongs), so ungrouped views are as before
+        ep = _uj(row["episode"]) if "episode" in row.keys() else None
+        if member is not None:
+            v["group"] = member
+        elif ep:
+            v["group"] = {"grp": ep.get("group"), "wave": ep.get("wave"), "slot": ep.get("slot"),
+                          "visit": ep.get("visit"), "state": None}
+        return v
+
+    def _members(self, run: str, exps=None) -> dict[str, dict]:
+        """exp -> its group membership {grp, wave, slot, visit, state, launched_at} (the dispatcher's registration)."""
+        q, a = ("SELECT exp, grp, wave, slot, visit, state, launched_at FROM group_members WHERE run=?", [run])
+        if exps is not None:
+            exps = list(exps)
+            if not exps:
+                return {}
+            q += f" AND exp IN ({','.join('?' * len(exps))})"
+            a += exps
+        return {r[0]: dict(zip(("grp", "wave", "slot", "visit", "state", "launched_at"), r[1:]))
+                for r in self.db.execute(q, a).fetchall()}
 
     def view(self, run: str, exp: str, tokens: bool = False, facts: bool = True) -> dict:
-        v = self._view_row(self._row(run, exp))
+        v = self._view_row(self._row(run, exp), self._members(run, [exp]).get(exp))
         if not facts and v["outcome"]:
             v["outcome"] = {k: x for k, x in v["outcome"].items() if k != "facts"}
         if tokens:
@@ -488,7 +522,8 @@ class SqliteStore(Storage):
         cur = self.db.cursor()
         cur.row_factory = sqlite3.Row
         rows = cur.execute(q + " ORDER BY first_ts", a).fetchall()
-        out = [self._view_row(r) for r in rows]
+        mem = self._members(run) if self._has_groups(run) else {}
+        out = [self._view_row(r, mem.get(r["exp"])) for r in rows]
         if not facts:
             for v in out:
                 if v["outcome"]:
@@ -504,8 +539,9 @@ class SqliteStore(Storage):
             key = (r, task)
             if key not in self._peer_cache:
                 self._peer_cache[key] = [(r, x, t, f) for x, t, f in self.db.execute(
-                    "SELECT exp, t, finished_at FROM experiences WHERE run=? AND task=? AND kind='experiment' "
-                    "AND outcome_status='scored'", (r, task)).fetchall()]
+                    "SELECT exp, t, finished_at FROM experiences e WHERE run=? AND task=? AND kind='experiment' "
+                    "AND outcome_status='scored' AND NOT EXISTS (SELECT 1 FROM group_members g WHERE g.run=e.run "
+                    "AND g.exp=e.exp AND g.state IN ('straggler','cancelled'))", (r, task)).fetchall()]
             out += self._peer_cache[key]
         return out
 
@@ -532,35 +568,74 @@ class SqliteStore(Storage):
 
     def ready(self, run: str, consumer: str, policy_version=None, now=None, kinds=None,
               prefer_kinds=None) -> list[str]:
-        """Experiences this consumer may claim now, oldest first call first: a scored outcome, steps without a capture
-        gap, not claimed by it, not wholly stale, and the run's ready policy. Marks ready_at the first time."""
+        """Units this consumer may claim now, oldest first call first (their keys: an ungrouped experience's key is its
+        id). An ungrouped experience: a scored outcome, steps without a capture gap, not claimed by it, not wholly
+        stale, and the run's ready policy. A task group (groups.py): closed, not dropped; its unit is its trainable
+        finished members not yet claimed. Marks ready_at the first time."""
+        return [u["key"] for u in self.ready_units(run, consumer, policy_version, now, kinds, prefer_kinds)]
+
+    def _has_groups(self, run: str) -> bool:
+        return self.db.execute("SELECT 1 FROM groups WHERE run=? LIMIT 1", (run,)).fetchone() is not None
+
+    def ready_units(self, run: str, consumer: str, policy_version=None, now=None, kinds=None,
+                    prefer_kinds=None) -> list[dict]:
+        """[{key, kind, exps, group}] (ready()'s units)."""
         now = time.time() if now is None else now
         cfg = self.run(run)["config"]
         kinds = list(kinds or cfg["kinds"])
+        grouped = self._has_groups(run)
+        if grouped:
+            self.tick_groups(run, now)
         rows = self.db.execute(
-            f"SELECT exp, task, kind, t, finished_at, max_wv, ready_at FROM experiences e WHERE run=? "
+            f"SELECT exp, task, kind, t, finished_at, max_wv, ready_at, first_ts FROM experiences e WHERE run=? "
             f"AND outcome_status='scored' AND end_json IS NOT NULL AND capture_gap=0 AND n_steps>0 AND finished_at<=? "
             f"AND kind IN ({','.join('?' * len(kinds))}) AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.run=e.run "
-            f"AND c.consumer=? AND c.exp=e.exp AND (c.status='consumed' OR c.lease_until>?)) ORDER BY first_ts, exp",
+            f"AND c.consumer=? AND c.exp=e.exp AND (c.status='consumed' OR c.lease_until>?)) "
+            + ("AND NOT EXISTS (SELECT 1 FROM group_members g WHERE g.run=e.run AND g.exp=e.exp) " if grouped else "")
+            + "ORDER BY first_ts, exp",
             (run, now, *kinds, consumer, time.time())).fetchall()
         out, mark = [], []
-        for exp, task, kind, t, fin, max_wv, ready_at in rows:
+        for exp, task, kind, t, fin, max_wv, ready_at, first_ts in rows:
             if self._stale(cfg, max_wv, policy_version):
                 continue
             if cfg["ready_policy"] == "lab_peers" and kind == "experiment" and not self._lab_ready(run, exp, task, t,
                                                                                                    fin, now):
                 continue
-            out.append((kind, exp))
+            out.append({"key": exp, "kind": kind, "exps": [exp], "group": None, "_ts": first_ts or 0.0})
             if ready_at is None:
                 mark.append(exp)
+        if grouped and "experiment" in kinds:
+            units: dict[str, dict] = {}
+            for grp, exp, first_ts, max_wv, ready_at in self.db.execute(
+                    "SELECT g.grp, m.exp, e.first_ts, e.max_wv, e.ready_at FROM groups g JOIN group_members m ON "
+                    "m.run=g.run AND m.grp=g.grp JOIN experiences e ON e.run=m.run AND e.exp=m.exp WHERE g.run=? AND "
+                    "g.state='closed' AND m.state IN ('running','ended') AND e.kind='experiment' AND "
+                    "e.outcome_status='scored' AND e.end_json IS NOT NULL AND e.capture_gap=0 AND e.n_steps>0 AND "
+                    "e.finished_at<=? AND (g.deadline IS NULL OR e.finished_at<=g.deadline) AND NOT EXISTS (SELECT 1 "
+                    "FROM claims c WHERE c.run=e.run AND c.consumer=? AND c.exp=e.exp AND (c.status='consumed' OR "
+                    "c.lease_until>?)) ORDER BY g.grp, m.exp", (run, now, consumer, time.time())).fetchall():
+                if self._stale(cfg, max_wv, policy_version):
+                    continue
+                u = units.setdefault(grp, {"kind": "experiment", "exps": [], "group": grp, "_ts": first_ts or 0.0})
+                u["exps"].append(exp)
+                u["_ts"] = min(u["_ts"], first_ts or 0.0)
+                if ready_at is None:
+                    mark.append(exp)
+            for grp, u in units.items():
+                u["key"] = f"{grp}/{u['exps'][0]}"
+                out.append(u)
+            if units:
+                out.sort(key=lambda u: (u["_ts"], u["key"]))
         if mark:
             with self._tx() as db:
                 db.executemany("UPDATE experiences SET ready_at=?, status='ready' WHERE run=? AND exp=? AND ready_at IS NULL",
                                [(now, run, x) for x in mark])
         prefer = list(prefer_kinds or ())
         if prefer:  # e.g. selectors first: a short smoke trains them (stable: oldest first within a rank)
-            out.sort(key=lambda ke: prefer.index(ke[0]) if ke[0] in prefer else len(prefer))
-        return [x for _, x in out]
+            out.sort(key=lambda u: prefer.index(u["kind"]) if u["kind"] in prefer else len(prefer))
+        for u in out:
+            u.pop("_ts", None)
+        return out
 
     def _clock(self, run: str, now) -> float:
         if now is not None and self.run(run)["config"]["clock"] != "client":
@@ -570,8 +645,9 @@ class SqliteStore(Storage):
     def take(self, run: str, consumer: str, n: int = 1, policy_version=None, kinds=None, now=None,
              exps: list[str] | None = None, tokens: bool = False, lease_s: float = DEFAULT_LEASE_S,
              prefer_kinds=None) -> list[dict]:
-        """Claim up to n ready experiences (or exactly the listed ones: replays) for this consumer: a lease of lease_s
-        seconds (wall clock), one live claim per experience. Returns manifests (manifest())."""
+        """Claim up to n ready units (or exactly the listed experiences: replays) for this consumer: a lease of lease_s
+        seconds (wall clock), one live claim per experience. Returns one manifest per unit: an ungrouped experience's
+        manifest() as before, or a group unit's group_manifest() (its members' manifests)."""
         with self.lock:
             now = self._clock(run, now)
             if policy_version is not None:
@@ -579,7 +655,7 @@ class SqliteStore(Storage):
                 if pv is None or policy_version > pv:
                     self.set_version(run, policy_version)
             if exps is None:
-                pick = self.ready(run, consumer, policy_version, now, kinds, prefer_kinds)[: max(0, int(n))]
+                units = self.ready_units(run, consumer, policy_version, now, kinds, prefer_kinds)[: max(0, int(n))]
             else:
                 bad = [x for x in exps if not self.db.execute("SELECT 1 FROM experiences WHERE run=? AND exp=?",
                                                               (run, x)).fetchone()
@@ -588,7 +664,8 @@ class SqliteStore(Storage):
                                           (run, consumer, x, time.time())).fetchone()]
                 if bad:
                     raise Conflict(f"cannot claim {bad[:5]}: unknown or claimed")
-                pick = list(exps)
+                units = [{"key": x, "exps": [x], "group": None} for x in exps]
+            pick = [x for u in units for x in u["exps"]]
             until = time.time() + float(lease_s)
             with self._tx() as db:
                 db.executemany(
@@ -597,7 +674,13 @@ class SqliteStore(Storage):
                     "taken_at=excluded.taken_at, policy_version=excluded.policy_version, "
                     "lease_until=excluded.lease_until, at=excluded.at, n_claims=n_claims+1",
                     [(run, consumer, x, "claimed", now, policy_version, until, time.time()) for x in pick])
-            return [self.manifest(run, x, tokens=tokens) | {"taken_at": now} for x in pick]
+            out = []
+            for u in units:
+                if u["group"] is None:
+                    out.append(self.manifest(run, u["exps"][0], tokens=tokens) | {"taken_at": now})
+                else:
+                    out.append(self.group_manifest(run, u["group"], u["exps"], u["key"], tokens) | {"taken_at": now})
+            return out
 
     def manifest(self, run: str, exp: str, tokens: bool = False) -> dict:
         """What a claim hands the frontend: the experience's ids, task, kind, t, versions, outcome summary (status,
@@ -614,6 +697,163 @@ class SqliteStore(Storage):
         if tokens:
             v["steps"] = self.read_steps(run, exp)
         return v
+
+    def group_manifest(self, run: str, grp: str, exps: list[str], key: str, tokens: bool = False) -> dict:
+        """A group unit's claim: {unit, group, task, kind 'group', members: [manifest()], group_info: group_view()}."""
+        g = self.group_view(run, grp)
+        return {"unit": key, "exp": key, "group": grp, "task": g["task"], "kind": "group",
+                "members": [self.manifest(run, x, tokens=tokens) for x in exps], "group_info": g}
+
+    # ---- task groups (src/experience/groups.py): registration by the dispatcher, the rule, the cancel list ---------
+    def _rule(self, run: str, size: int | None = None):
+        from .groups import GroupRule
+
+        o = dict(self.run(run)["config"].get("group_options") or {})
+        if size is not None:
+            o["size"] = int(size)
+        return GroupRule.of(o)
+
+    def register_group(self, run: str, grp: str, task: str, size: int | None = None, opened_at: float | None = None,
+                       meta: dict | None = None) -> dict:
+        """Open a task group (idempotent by id). size defaults to the run's group_options.size; a different size for
+        an existing group is a conflict."""
+        with self.lock:
+            self.run(run)
+            if not grp or _SAFE.search(grp):
+                raise StoreError(f"group id {grp!r}: letters, digits, _ . - only")
+            rule = self._rule(run, size)
+            row = self.db.execute("SELECT task, size FROM groups WHERE run=? AND grp=?", (run, grp)).fetchone()
+            if row is not None:
+                if (row[0], row[1]) != (task, rule.size):
+                    raise Conflict(f"group {grp} exists as ({row[0]}, size {row[1]})")
+                return {"created": False}
+            with self._tx() as db:
+                db.execute("INSERT INTO groups (run, grp, task, size, opened_at, meta) VALUES (?,?,?,?,?,?)",
+                           (run, grp, task, rule.size, time.time() if opened_at is None else float(opened_at),
+                            _j(meta or {})))
+            return {"created": True}
+
+    def add_member(self, run: str, grp: str, exp: str, wave: int | None = None, slot: int | None = None,
+                   visit: int | None = None, launched_at: float | None = None, state: str = "running") -> dict:
+        """A slot's episode joins its wave's group (state running), or a slot skips the wave (state skipped: it
+        reached the wave after the group had closed). Idempotent by exp."""
+        if state not in ("running", "skipped"):
+            raise StoreError(f"member state {state!r}: running | skipped")
+        with self.lock:
+            g = self.db.execute("SELECT size FROM groups WHERE run=? AND grp=?", (run, grp)).fetchone()
+            if g is None:
+                raise NotFound(f"no group {grp} in run {run}")
+            old = self.db.execute("SELECT grp FROM group_members WHERE run=? AND exp=?", (run, exp)).fetchone()
+            if old is not None:
+                if old[0] != grp:
+                    raise Conflict(f"{exp} is a member of {old[0]}")
+                return {"created": False}
+            n = self.db.execute("SELECT COUNT(*) FROM group_members WHERE run=? AND grp=?", (run, grp)).fetchone()[0]
+            if n >= g[0]:
+                raise Conflict(f"group {grp} has its {g[0]} members already")
+            with self._tx() as db:
+                db.execute("INSERT INTO group_members (run, grp, exp, wave, slot, visit, state, launched_at, ended_at) "
+                           "VALUES (?,?,?,?,?,?,?,?,?)",
+                           (run, grp, exp, wave, slot, visit, state, time.time() if launched_at is None else launched_at,
+                            None if state == "running" else (time.time() if launched_at is None else launched_at)))
+            self.changed.notify_all()
+            return {"created": True}
+
+    def member_ended(self, run: str, exp: str, at: float | None = None, exit_code: int | None = None) -> dict:
+        """The dispatcher saw the member's trial exit (an outcome may follow, or never come)."""
+        with self.lock:
+            with self._tx() as db:
+                n = db.execute("UPDATE group_members SET ended_at=COALESCE(ended_at, ?), exit=COALESCE(exit, ?), "
+                               "state=CASE WHEN state='running' THEN 'ended' ELSE state END WHERE run=? AND exp=?",
+                               (time.time() if at is None else at, exit_code, run, exp)).rowcount
+            self.changed.notify_all()
+            return {"n": n}
+
+    def member_cancelled(self, run: str, exp: str, at: float | None = None) -> dict:
+        """The dispatcher cancelled a straggler's trial (its sandbox is freed, its records retracted)."""
+        with self.lock:
+            with self._tx() as db:
+                n = db.execute("UPDATE group_members SET state='cancelled', cancelled_at=? WHERE run=? AND exp=? AND "
+                               "state='straggler'", (time.time() if at is None else at, run, exp)).rowcount
+            return {"n": n}
+
+    def tick_groups(self, run: str, now: float | None = None) -> list[str]:
+        """Apply the rule to every group that is not final: close / drop, mark stragglers. Returns the stragglers
+        marked now."""
+        from .groups import Member, evaluate
+
+        now = time.time() if now is None else now
+        marked: list[str] = []
+        with self.lock:
+            groups = self.db.execute("SELECT grp, task, size, opened_at FROM groups WHERE run=? AND final=0",
+                                     (run,)).fetchall()
+            for grp, task, size, opened_at in groups:
+                rows = self.db.execute(
+                    "SELECT m.exp, m.state, m.ended_at, m.launched_at, e.finished_at, e.outcome_status, e.end_json, "
+                    "e.capture_gap, e.n_steps, e.kind FROM group_members m LEFT JOIN experiences e ON e.run=m.run AND "
+                    "e.exp=m.exp WHERE m.run=? AND m.grp=? ORDER BY m.exp", (run, grp)).fetchall()
+                members = [Member(exp, st, fin, ost == "scored" and end is not None and not gap and (ns or 0) > 0
+                                  and (kind or "experiment") == "experiment", ended, launched)
+                           for exp, st, ended, launched, fin, ost, end, gap, ns, kind in rows]
+                v = evaluate(self._rule(run, size), opened_at, members, now)
+                if v.state == "open":
+                    continue
+                # final (never looked at again): every member over and every straggler's cancel acknowledged
+                final = len(members) >= size and not v.stragglers and all(
+                    m.state in ("ended", "skipped", "cancelled") or (m.state == "running" and m.finished_at is not None)
+                    for m in members)
+                with self._tx() as db:
+                    db.execute("UPDATE groups SET state=?, closed_at=?, reason=?, kept=?, deadline=?, final=? WHERE "
+                               "run=? AND grp=?", (v.state, v.closed_at, v.reason, v.kept, v.deadline,
+                                                   int(final), run, grp))
+                    for x in v.stragglers:
+                        db.execute("UPDATE group_members SET state='straggler', straggled_at=? WHERE run=? AND exp=? "
+                                   "AND state='running'", (now, run, x))
+                if v.stragglers:
+                    marked += v.stragglers
+                    self._peer_cache.pop((run, task), None)
+            return marked
+
+    def group_actions(self, run: str, now: float | None = None) -> dict:
+        """The dispatcher's poll: the stragglers to cancel (marked, not yet acknowledged) and the open groups (a slot
+        skips a wave whose group is no longer open)."""
+        with self.lock:
+            self.tick_groups(run, now)
+            cancel = [x for (x,) in self.db.execute("SELECT exp FROM group_members WHERE run=? AND state='straggler' "
+                                                    "ORDER BY exp", (run,)).fetchall()]
+            open_ = [g for (g,) in self.db.execute("SELECT grp FROM groups WHERE run=? AND state='open' ORDER BY grp",
+                                                   (run,)).fetchall()]
+            return {"cancel": cancel, "open": open_}
+
+    def group_view(self, run: str, grp: str) -> dict:
+        row = self.db.execute("SELECT task, size, opened_at, meta, state, closed_at, reason, kept, deadline, final FROM "
+                              "groups WHERE run=? AND grp=?", (run, grp)).fetchone()
+        if row is None:
+            raise NotFound(f"no group {grp} in run {run}")
+        task, size, opened_at, meta, state, closed_at, reason, kept, deadline, final = row
+        members = []
+        for exp, wave, slot, visit, st, launched, ended, straggled, cancelled, fin, ost, kind, first_ts in \
+                self.db.execute("SELECT m.exp, m.wave, m.slot, m.visit, m.state, m.launched_at, m.ended_at, "
+                                "m.straggled_at, m.cancelled_at, e.finished_at, e.outcome_status, e.kind, e.first_ts "
+                                "FROM group_members m LEFT JOIN experiences e ON e.run=m.run AND e.exp=m.exp WHERE "
+                                "m.run=? AND m.grp=? ORDER BY m.slot, m.exp", (run, grp)).fetchall():
+            members.append({"exp": exp, "wave": wave, "slot": slot, "visit": visit, "state": st,
+                            "launched_at": launched, "ended_at": ended, "straggled_at": straggled,
+                            "cancelled_at": cancelled, "finished_at": fin, "status": ost, "kind": kind,
+                            "first_ts": first_ts})
+        starts = [m["launched_at"] for m in members if m["launched_at"] is not None and m["state"] != "skipped"]
+        return {"grp": grp, "task": task, "size": size, "opened_at": opened_at, "meta": _uj(meta), "state": state,
+                "closed_at": closed_at, "reason": reason, "kept": kept, "deadline": deadline, "final": bool(final),
+                "fill_s": None if closed_at is None else closed_at - opened_at,
+                "start_spread_s": (max(starts) - min(starts)) if starts else None, "members": members,
+                "rule": self._rule(run, size).as_dict()}
+
+    def groups(self, run: str, task: str | None = None) -> list[dict]:
+        q, a = "SELECT grp FROM groups WHERE run=?", [run]
+        if task is not None:
+            q += " AND task=?"
+            a.append(task)
+        return [self.group_view(run, g) for (g,) in self.db.execute(q + " ORDER BY opened_at, grp", a).fetchall()]
 
     def renew(self, run: str, consumer: str, lease_s: float = DEFAULT_LEASE_S) -> int:
         """Extend every live lease of this consumer (its heartbeat)."""
