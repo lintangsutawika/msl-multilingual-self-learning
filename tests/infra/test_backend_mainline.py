@@ -97,9 +97,10 @@ def test_mainline_kl_flags_and_no_extra_site(tmp_path, monkeypatch):
     i = new.index("--tinker-kl-coef")
     assert new[i + 1] == "0.01" and new[new.index("--tinker-kl-type") + 1] == "low_var_kl"
     argv = container_argv(run, node_local="/local/J")
-    assert "/home/aci18914wh/hf-dev/train/extra-site" not in " ".join(argv)    # mainline image's own tinker SDK
+    xs = str(Path.home() / "hf-dev/train/extra-site-mainline")       # tinker==0.40.1 (the miles-dev image has none)
+    assert "/home/aci18914wh/hf-dev/train/extra-site:" not in " ".join(argv)
     pp = next(a for a in argv if a.startswith("PYTHONPATH="))
-    assert pp == f"PYTHONPATH=/root/miles:/root/Megatron-LM:{REPO}"
+    assert pp == f"PYTHONPATH=/root/miles:/root/Megatron-LM:{xs}:{REPO}"
 
 
 def test_mainline_needs_a_sink(tmp_path, monkeypatch):

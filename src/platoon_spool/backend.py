@@ -68,7 +68,7 @@ LORA_DEFAULTS = {
 MAINLINE = {
     "miles_src": str(HOME / "hf-dev/train/miles-tinker-main-kl"),
     "sif": "/groups/gai51740/aci18914wh/sif/miles-dev-202612110843.sif",
-    "extra_site": "",
+    "extra_site": str(HOME / "hf-dev/train/extra-site-mainline"),   # tinker==0.40.1 + pyqwest (the image has none)
     "megatron_model_type": "qwen3.5-9B",
     "lora_megatron_model_type": "qwen3.6-35B-A3B_lora",
     "lora_targets": ["attn", "mlp"],
