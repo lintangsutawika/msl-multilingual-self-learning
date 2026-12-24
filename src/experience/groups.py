@@ -3,28 +3,31 @@
 Terms (used everywhere: code, configs, docs, logs):
     episode     one agent trajectory: an experiment, or a selector run
     group       the episodes of ONE task produced together: wave n of the task's G slots (continuous visits)
-    group size  G (dispatch.group_size): the slots a task runs while it is active, ceil(G / K) lab visits of K parallel
-                experiments each (deep: K = 2)
+    group size  G (dispatch.group_size): the slots a task runs while it is active, ceil(G / K) concurrent lab visits of
+                K = LAB_PARALLEL parallel experiments each (the deep preset: K = 2)
     batch       B groups per training step (trainer.batch_groups; platoon's train.batch_size counts groups)
 
-Waves. Each slot runs its experiments one after another (it reads the task's shared lab record as today); the n-th
-experiment of each slot forms group n of the task's visit. Slots are not synchronized: groups overlap in time, with no
+Waves. Each slot of a visit keeps starting experiments, one after another, until the visit's lab budget ends (the
+preset's run time / steps budget, as in the lab), each reading the task's shared lab record as today; group n is the
+n-th experiment of each of the task's G slots (a wave). Slots are not synchronized: groups overlap in time, with no
 barrier between waves.
 
 The rule (facts only: it counts finished episodes and reads clocks; credit is the estimator's):
     1. A group CLOSES once m = group_min_finished of its G experiments have finished trainable (scored outcome, steps
        captured without a gap), or once every member has ended (none can finish any more), or at opened_at +
        group_max_s (the hard cap), whichever comes first.
-    2. At close it is READY if it holds at least min(2, m) trainable finished members, else it is DROPPED (never
-       handed out). Its ready unit is those members; a member that finishes later (within the grace) is handed out
-       later as a further unit of the same group.
+    2. At close it is KEPT if it holds at least min(2, m) trainable finished members (for the cap: "close with what
+       finished, provided at least 2 did"), else it is DROPPED (never handed out).
     3. From the close on, the members still running get straggler_grace_s; any still running then is a STRAGGLER: the
        dispatcher cancels its trial (sandbox freed), retracts any record it wrote into the task's lab record, and its
        slot moves on to its next wave. A straggler is never trained, never a peer.
-    4. A slot that reaches wave n only after group n has closed skips it (a SKIPPED member counts as ended).
+    4. A kept group is READY, as ONE claim of all its trainable finished members, at close + grace, or earlier once
+       every member has ended (B groups per step then hold about B x G episodes).
+    5. A slot that reaches wave n only after group n has closed skips it, and a slot whose visit's lab budget has ended
+       skips the waves it will never run (a SKIPPED member counts as ended).
 
-Members are experiments. Selector runs (one per visit, as today) are not group members: each is its own
-single-member unit with its own advantage rule (docs §3.11 "Selectors").
+Members are experiments. Selector runs (one per visit, as today) are not group members: each is claimed on its own,
+with its own advantage rule (docs §3.11 "Selectors").
 """
 from __future__ import annotations
 
@@ -82,6 +85,7 @@ class Verdict:
     closed_at: float | None = None
     reason: str | None = None           # min_finished | all_ended | max_s
     deadline: float | None = None       # closed_at + grace: the running members are stragglers from then on
+    ready_at: float | None = None       # a kept group's hand-out time: min(deadline, when every member has ended)
     stragglers: list[str] = field(default_factory=list)   # members to cancel now
     kept: int = 0                       # trainable finished members at close
 
@@ -115,8 +119,13 @@ def evaluate(rule: GroupRule, opened_at: float, members: list[Member], now: floa
     kept = sum(1 for t in fin if t <= t_close)
     state = "closed" if kept >= rule.min_keep else "dropped"
     deadline = t_close + rule.straggler_grace_s
+    ready_at = None
+    if state == "closed":
+        ready_at = deadline
+        if len(members) >= rule.size and all(d is not None for d in done):
+            ready_at = min(deadline, max(t_close, max(done)))
     stragglers = []
     if now >= deadline:  # running past the deadline (an outcome stamped after it counts as running then)
         stragglers = [m.exp for m in members if m.state == "running" and m.ended_at is None
                       and (m.finished_at is None or m.finished_at > deadline)]
-    return Verdict(state, t_close, reason, deadline, stragglers, kept)
+    return Verdict(state, t_close, reason, deadline, ready_at=ready_at, stragglers=stragglers, kept=kept)

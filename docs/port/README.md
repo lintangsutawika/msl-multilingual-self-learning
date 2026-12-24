@@ -34,13 +34,16 @@ forwarder, the weight watcher, the dispatcher and every hpc-sandbox pod. That ca
 ## Terms: episode, group, group size, batch
 
 (docs/agents/EXPERIENCE_AND_CREDIT.md §0, §3.11.) An **episode** is one agent trajectory (an experiment or a selector
-run). A **group** is the episodes of ONE task produced together: an active task runs G slots (⌈G / K⌉ lab visits of K
-parallel experiments, deep K = 2), each slot running its experiments back to back, and group n is the n-th experiment of
-every slot (a wave). **Group size** G = `dispatch.group_size` (4). A **batch** is B = `trainer.batch_groups` (32) groups
-per step (platoon's `train.batch_size` counts groups), so 128 episodes. A group closes at m = `ready.group_min_finished`
-(3) of G finished; the rest get `ready.straggler_grace_s` (1800 s), then are cancelled (sandbox freed, record retracted,
-never trained, never a peer); hard cap `ready.group_max_s` (10800 s: close with what finished if ≥ 2, else drop).
-`trainer.batch_experiences: N` (deprecated) = G 1, B N, today's behaviour. Smoke: `scripts/port/run_groups_smoke.sh`.
+run). A **group** is the episodes of ONE task produced together: an active task runs ⌈G / K⌉ concurrent lab visits of
+K = `LAB_PARALLEL` experiments (training defaults to lab v2 deep, `LAB_PRESET=deep`: K = 2), each visit's slots
+starting experiments back to back for the visit's lab budget (`LAB_TOTAL_SECONDS` / `LAB_TOTAL_STEPS`), and group n is
+the n-th experiment of every slot (a wave). **Group size** G = `dispatch.group_size` (4). A **batch** is
+B = `trainer.batch_groups` (32) groups per step (platoon's `train.batch_size` counts groups), ≈ 128 episodes. A group
+closes at m = `ready.group_min_finished` (3) of G finished; the rest get `ready.straggler_grace_s` (1800 s), then are
+cancelled (sandbox freed, record retracted, never trained, never a peer); hard cap `ready.group_max_s` (10800 s: close
+with what finished if ≥ 2, else drop). A kept group is claimed once, whole, at close + grace (or once every member has
+ended). The baseline is leave-one-out. `trainer.batch_experiences: N` (deprecated) = G 1, B N, today's behaviour.
+Smoke: `scripts/port/run_groups_smoke.sh`.
 
 ## Defaults and opt-outs
 

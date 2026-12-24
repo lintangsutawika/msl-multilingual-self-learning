@@ -28,8 +28,8 @@ def platoon_config(run_dir: Path, url: str, rc: dict) -> dict:
     cfg = spool_config(run_dir, url)    # the Trainer-facing settings (model, renderer, loss, optimizer shape)
     t, x = rc["trainer"], rc["experience"]
     tr = cfg["train"]
-    # batch_size counts platoon groups = claimed units (a task group's ready members, or an ungrouped experience);
-    # workflow_config.group_size stays 1: one draw claims one unit, whose members the service gives
+    # batch_size counts groups: a task group (its members, claimed at once), or an ungrouped experience;
+    # workflow_config.group_size stays 1: one draw claims one group, whose members the service gives
     tr.update(batch_size=t["batch_groups"], max_training_steps=t["steps"], max_staleness=t["max_staleness"],
               max_concurrent_rollouts=t["batch_groups"], sample_timeout_seconds=t["sample_timeout_s"])
     tr["workflow_config"]["group_size"] = 1

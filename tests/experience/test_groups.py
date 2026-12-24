@@ -1,6 +1,7 @@
 """Task groups in the experience service (src/experience/groups.py, store.py): the readiness rule (m of G, grace, hard
-cap, drop), stragglers (named, acknowledged, never ready, never peers), late members, units handed out whole, the
-metrics, and that a run without groups is handed out exactly as before (G = 1 parity)."""
+cap, drop), each group held until close + grace or until every member ended and then claimed once, whole; stragglers
+(named, acknowledged, never claimed, never peers); the metrics; and that a run without groups is handed out exactly as
+before (G = 1 parity)."""
 import sys
 from pathlib import Path
 
@@ -26,14 +27,15 @@ def test_closes_at_m_of_g_then_grace_then_stragglers():
     assert evaluate(RULE, 0.0, ms, 25).state == "open"           # 2 of 4
     ms[2] = M("c", 30)
     v = evaluate(RULE, 0.0, ms, 31)
-    assert (v.state, v.closed_at, v.reason, v.kept, v.deadline, v.stragglers) == ("closed", 30, "min_finished", 3,
-                                                                                  130, [])
+    assert (v.state, v.closed_at, v.reason, v.kept, v.deadline, v.stragglers, v.ready_at) == (
+        "closed", 30, "min_finished", 3, 130, [], 130)                # held until close + grace (d still runs)
     assert evaluate(RULE, 0.0, ms, 129.9).stragglers == []        # within the grace
     assert evaluate(RULE, 0.0, ms, 130).stragglers == ["d"]       # past it
     ms[3] = M("d", 140)                                           # an outcome stamped after the deadline
     assert evaluate(RULE, 0.0, ms, 150).stragglers == ["d"]
-    ms[3] = M("d", 120)                                           # within the grace: a late member, not a straggler
-    assert evaluate(RULE, 0.0, ms, 150).stragglers == []
+    ms[3] = M("d", 120)                                           # within the grace: a member, ready once all ended
+    v = evaluate(RULE, 0.0, ms, 150)
+    assert v.stragglers == [] and v.ready_at == 120
 
 
 def test_close_time_is_the_facts_not_the_clock():
@@ -109,7 +111,7 @@ def group(c, grp, members, task="T", opened=0.0):
         c.add_member(grp, x, wave=0, slot=i, visit=i // 2, launched_at=opened + i)
 
 
-def test_group_unit_lifecycle(st):
+def test_group_lifecycle(st):
     s, c = st
     group(c, "T__g0", ["a", "b", "c", "d"])
     ingest(c, "a", fin=10, ts=1)
@@ -118,14 +120,14 @@ def test_group_unit_lifecycle(st):
     ingest(c, "d", ts=4)
     assert c.take("w", 5, now=25) == []                           # open: 2 of 4
     c.outcome("c", {"status": "scored", "finished_at": 30, "reward": 0.1, "facts": {}})
-    got = c.take("w", 5, now=31)
-    assert len(got) == 1 and got[0]["kind"] == "group" and got[0]["group"] == "T__g0"
+    assert c.take("w", 5, now=31) == []                           # closed, held until close + grace (130)
+    got = c.take("w", 5, now=131)
+    assert len(got) == 1 and got[0]["kind"] == "group" and got[0]["group"] == got[0]["exp"] == "T__g0"
     assert [m["exp"] for m in got[0]["members"]] == ["a", "b", "c"]
     g = got[0]["group_info"]
     assert (g["state"], g["kept"], g["reason"], g["fill_s"], g["start_spread_s"]) == ("closed", 3, "min_finished", 30,
                                                                                       3.0)
     assert [m["wave"] for m in g["members"]] == [0, 0, 0, 0] and [m["slot"] for m in g["members"]] == [0, 1, 2, 3]
-    assert c.group_actions(now=100) == {"cancel": [], "open": []}
     # d past the grace (deadline 130): a straggler, named to the dispatcher until acknowledged
     assert c.group_actions(now=131)["cancel"] == ["d"]
     assert s.view("r", "d")["group"]["state"] == "straggler"
@@ -140,18 +142,20 @@ def test_group_unit_lifecycle(st):
     assert m["size_at_close"] == {"3": 1} and m["fill_s"]["p50"] == 30
 
 
-def test_late_member_is_a_further_unit(st):
+def test_held_whole_until_every_member_ended(st):
+    """A member finishing within the grace is in the same, single claim: one claim per group (B groups ~ B x G)."""
     s, c = st
     group(c, "T__g0", ["a", "b", "c", "d"])
     for i, x in enumerate("abc"):
         ingest(c, x, fin=10 * (i + 1), ts=i + 1)
     ingest(c, "d", ts=4)
-    first = c.take("w", 5, now=31)
-    assert [m["exp"] for m in first[0]["members"]] == ["a", "b", "c"]
+    assert c.take("w", 5, now=31) == []
     c.outcome("d", {"status": "scored", "finished_at": 100, "reward": 0.2, "facts": {}})   # within the grace (130)
-    late = c.take("w", 5, now=101)
-    assert len(late) == 1 and [m["exp"] for m in late[0]["members"]] == ["d"] and late[0]["group"] == "T__g0"
-    assert late[0]["unit"] != first[0]["unit"]
+    got = c.take("w", 5, now=101)                                  # every member ended: ready before the deadline
+    assert len(got) == 1 and [m["exp"] for m in got[0]["members"]] == ["a", "b", "c", "d"]
+    assert c.take("w", 5, now=1000) == []                          # claimed once
+    s.release("r", "w")                                            # a restarted trainer: the whole group again
+    assert [m["exp"] for m in c.take("w", 5, now=1001)[0]["members"]] == ["a", "b", "c", "d"]
 
 
 def test_dropped_group_is_never_handed_out(st):

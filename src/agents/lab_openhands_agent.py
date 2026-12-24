@@ -74,8 +74,7 @@ HELPER = "/installed-agent/lab_sandbox.py"
 # file editor anyway), not the image's python3 (3.9 in some task images). MSL_LAB_PURE=1: no OpenHands import.
 HELPER_PY = "/opt/openhands-sdk-venv/bin/python"
 LOGS = "/logs/agent"
-PRESETS = {"wide": {"LAB_PARALLEL": "4", "LAB_EXP_MAX_SECONDS": "3600", "LAB_EXP_MAX_ITER": "200"},
-           "deep": {"LAB_PARALLEL": "2", "LAB_EXP_MAX_SECONDS": "9000", "LAB_EXP_MAX_ITER": "500"}}
+from .lab_presets import PRESETS  # noqa: E402  (wide / deep; one table for the agent, dispatcher and launcher)
 PLAIN_KEYS = ("CONDENSER_MAX_EVENTS", "CONDENSER_KEEP_FIRST", "TERMINAL_MAX_TIMEOUT", "LLM_TIMEOUT", "LLM_TEMPERATURE",
               "MAX_ITERATIONS")
 ZERO_IS_DEFAULT = ("LLM_TIMEOUT", "CONDENSER_MAX_EVENTS", "TERMINAL_MAX_TIMEOUT", "MAX_ITERATIONS", "LLM_TEMPERATURE")

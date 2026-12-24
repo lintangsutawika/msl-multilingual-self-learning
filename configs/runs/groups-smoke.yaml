@@ -26,7 +26,6 @@ credit:
     directions_file: /groups/gai51740/aci18914wh/msl/base/metric_directions_dojo_v2.json
 dispatch:
   group_size: 2
-  waves_per_visit: 2
 trainer:
   steps: 3
   batch_groups: 4

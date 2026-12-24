@@ -60,7 +60,7 @@ RUN_DEFAULTS = {
     "clock": "server",           # "client": take / peers accept a client 'now' (replays only)
     "codec": None,               # payload codec: zstd | zlib (None: zstd when importable)
     "group_options": {},         # task groups (src/experience/groups.py GroupRule): size, min_finished,
-                                 # straggler_grace_s, max_s; {} = no groups (every experience is its own unit)
+                                 # straggler_grace_s, max_s; {} = no groups (every experience is claimed on its own)
 }
 
 SCHEMA = """
@@ -81,7 +81,8 @@ CREATE TABLE IF NOT EXISTS lessons (id TEXT PRIMARY KEY, scope TEXT, meta TEXT, 
 CREATE TABLE IF NOT EXISTS credit_log (run TEXT, consumer TEXT, exp TEXT, rec TEXT, at REAL,
     PRIMARY KEY (run, consumer, exp));
 CREATE TABLE IF NOT EXISTS groups (run TEXT, grp TEXT, task TEXT, size INTEGER, opened_at REAL, meta TEXT,
-    state TEXT DEFAULT 'open', closed_at REAL, reason TEXT, kept INTEGER, deadline REAL, final INTEGER DEFAULT 0,
+    state TEXT DEFAULT 'open', closed_at REAL, reason TEXT, kept INTEGER, deadline REAL, ready_at REAL,
+    final INTEGER DEFAULT 0,
     PRIMARY KEY (run, grp));
 CREATE INDEX IF NOT EXISTS grp_final ON groups (run, final);
 CREATE TABLE IF NOT EXISTS group_members (run TEXT, grp TEXT, exp TEXT, wave INTEGER, slot INTEGER, visit INTEGER,
@@ -175,6 +176,9 @@ class SqliteStore(Storage):
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(experiences)")}
         if "attempt" not in cols:  # stores made before attempts
             self.db.execute("ALTER TABLE experiences ADD COLUMN attempt TEXT")
+        gcols = {r[1] for r in self.db.execute("PRAGMA table_info(groups)")}
+        if "ready_at" not in gcols:  # stores made before groups were held until close + grace
+            self.db.execute("ALTER TABLE groups ADD COLUMN ready_at REAL")
         if "episode" not in cols:  # stores made before task groups: the agent's own group / wave / slot / visit
             self.db.execute("ALTER TABLE experiences ADD COLUMN episode TEXT")
         self.db.execute("BEGIN IMMEDIATE")  # take the exclusive lock now: a second service on this store fails here
@@ -568,18 +572,19 @@ class SqliteStore(Storage):
 
     def ready(self, run: str, consumer: str, policy_version=None, now=None, kinds=None,
               prefer_kinds=None) -> list[str]:
-        """Units this consumer may claim now, oldest first call first (their keys: an ungrouped experience's key is its
-        id). An ungrouped experience: a scored outcome, steps without a capture gap, not claimed by it, not wholly
-        stale, and the run's ready policy. A task group (groups.py): closed, not dropped; its unit is its trainable
-        finished members not yet claimed. Marks ready_at the first time."""
-        return [u["key"] for u in self.ready_units(run, consumer, policy_version, now, kinds, prefer_kinds)]
+        """What this consumer may claim now, oldest first call first, by key: an ungrouped experience (its id) or a task
+        group (its id). An ungrouped experience: a scored outcome, steps without a capture gap, not claimed by it, not
+        wholly stale, and the run's ready policy. A task group (groups.py): kept and held until its ready time (close
+        + grace, or every member ended), claimed once as all its trainable finished members. Marks ready_at the first
+        time."""
+        return [u["key"] for u in self.ready_claims(run, consumer, policy_version, now, kinds, prefer_kinds)]
 
     def _has_groups(self, run: str) -> bool:
         return self.db.execute("SELECT 1 FROM groups WHERE run=? LIMIT 1", (run,)).fetchone() is not None
 
-    def ready_units(self, run: str, consumer: str, policy_version=None, now=None, kinds=None,
+    def ready_claims(self, run: str, consumer: str, policy_version=None, now=None, kinds=None,
                     prefer_kinds=None) -> list[dict]:
-        """[{key, kind, exps, group}] (ready()'s units)."""
+        """[{key, kind, exps, group}]: what ready() lists, each claimed as one (an experience, or a whole group)."""
         now = time.time() if now is None else now
         cfg = self.run(run)["config"]
         kinds = list(kinds or cfg["kinds"])
@@ -605,26 +610,27 @@ class SqliteStore(Storage):
             if ready_at is None:
                 mark.append(exp)
         if grouped and "experiment" in kinds:
-            units: dict[str, dict] = {}
+            ready_groups: dict[str, dict] = {}
             for grp, exp, first_ts, max_wv, ready_at in self.db.execute(
                     "SELECT g.grp, m.exp, e.first_ts, e.max_wv, e.ready_at FROM groups g JOIN group_members m ON "
                     "m.run=g.run AND m.grp=g.grp JOIN experiences e ON e.run=m.run AND e.exp=m.exp WHERE g.run=? AND "
-                    "g.state='closed' AND m.state IN ('running','ended') AND e.kind='experiment' AND "
+                    "g.state='closed' AND g.ready_at<=? AND m.state IN ('running','ended') AND e.kind='experiment' AND "
                     "e.outcome_status='scored' AND e.end_json IS NOT NULL AND e.capture_gap=0 AND e.n_steps>0 AND "
-                    "e.finished_at<=? AND (g.deadline IS NULL OR e.finished_at<=g.deadline) AND NOT EXISTS (SELECT 1 "
-                    "FROM claims c WHERE c.run=e.run AND c.consumer=? AND c.exp=e.exp AND (c.status='consumed' OR "
-                    "c.lease_until>?)) ORDER BY g.grp, m.exp", (run, now, consumer, time.time())).fetchall():
+                    "e.finished_at<=g.deadline AND NOT EXISTS (SELECT 1 FROM group_members m2 JOIN claims c ON "
+                    "c.run=m2.run AND c.exp=m2.exp WHERE m2.run=g.run AND m2.grp=g.grp AND c.consumer=? AND "
+                    "(c.status='consumed' OR c.lease_until>?)) ORDER BY g.grp, m.exp",
+                    (run, now, consumer, time.time())).fetchall():
                 if self._stale(cfg, max_wv, policy_version):
                     continue
-                u = units.setdefault(grp, {"kind": "experiment", "exps": [], "group": grp, "_ts": first_ts or 0.0})
+                u = ready_groups.setdefault(grp, {"kind": "experiment", "exps": [], "group": grp, "_ts": first_ts or 0.0})
                 u["exps"].append(exp)
                 u["_ts"] = min(u["_ts"], first_ts or 0.0)
                 if ready_at is None:
                     mark.append(exp)
-            for grp, u in units.items():
-                u["key"] = f"{grp}/{u['exps'][0]}"
+            for grp, u in ready_groups.items():   # one claim per group (its lease expiring returns all of it)
+                u["key"] = grp
                 out.append(u)
-            if units:
+            if ready_groups:
                 out.sort(key=lambda u: (u["_ts"], u["key"]))
         if mark:
             with self._tx() as db:
@@ -645,9 +651,9 @@ class SqliteStore(Storage):
     def take(self, run: str, consumer: str, n: int = 1, policy_version=None, kinds=None, now=None,
              exps: list[str] | None = None, tokens: bool = False, lease_s: float = DEFAULT_LEASE_S,
              prefer_kinds=None) -> list[dict]:
-        """Claim up to n ready units (or exactly the listed experiences: replays) for this consumer: a lease of lease_s
-        seconds (wall clock), one live claim per experience. Returns one manifest per unit: an ungrouped experience's
-        manifest() as before, or a group unit's group_manifest() (its members' manifests)."""
+        """Claim up to n of what is ready (or exactly the listed experiences: replays) for this consumer: a lease of
+        lease_s seconds (wall clock), one live claim per experience. Returns one manifest per claim: an ungrouped
+        experience's manifest() as before, or a task group's group_manifest() (its members' manifests)."""
         with self.lock:
             now = self._clock(run, now)
             if policy_version is not None:
@@ -655,7 +661,7 @@ class SqliteStore(Storage):
                 if pv is None or policy_version > pv:
                     self.set_version(run, policy_version)
             if exps is None:
-                units = self.ready_units(run, consumer, policy_version, now, kinds, prefer_kinds)[: max(0, int(n))]
+                ready = self.ready_claims(run, consumer, policy_version, now, kinds, prefer_kinds)[: max(0, int(n))]
             else:
                 bad = [x for x in exps if not self.db.execute("SELECT 1 FROM experiences WHERE run=? AND exp=?",
                                                               (run, x)).fetchone()
@@ -664,8 +670,8 @@ class SqliteStore(Storage):
                                           (run, consumer, x, time.time())).fetchone()]
                 if bad:
                     raise Conflict(f"cannot claim {bad[:5]}: unknown or claimed")
-                units = [{"key": x, "exps": [x], "group": None} for x in exps]
-            pick = [x for u in units for x in u["exps"]]
+                ready = [{"key": x, "exps": [x], "group": None} for x in exps]
+            pick = [x for u in ready for x in u["exps"]]
             until = time.time() + float(lease_s)
             with self._tx() as db:
                 db.executemany(
@@ -675,11 +681,11 @@ class SqliteStore(Storage):
                     "lease_until=excluded.lease_until, at=excluded.at, n_claims=n_claims+1",
                     [(run, consumer, x, "claimed", now, policy_version, until, time.time()) for x in pick])
             out = []
-            for u in units:
+            for u in ready:
                 if u["group"] is None:
                     out.append(self.manifest(run, u["exps"][0], tokens=tokens) | {"taken_at": now})
                 else:
-                    out.append(self.group_manifest(run, u["group"], u["exps"], u["key"], tokens) | {"taken_at": now})
+                    out.append(self.group_manifest(run, u["group"], u["exps"], tokens) | {"taken_at": now})
             return out
 
     def manifest(self, run: str, exp: str, tokens: bool = False) -> dict:
@@ -698,10 +704,10 @@ class SqliteStore(Storage):
             v["steps"] = self.read_steps(run, exp)
         return v
 
-    def group_manifest(self, run: str, grp: str, exps: list[str], key: str, tokens: bool = False) -> dict:
-        """A group unit's claim: {unit, group, task, kind 'group', members: [manifest()], group_info: group_view()}."""
+    def group_manifest(self, run: str, grp: str, exps: list[str], tokens: bool = False) -> dict:
+        """A task group's claim: {exp: its id, group, task, kind 'group', members: [manifest()], group_info}."""
         g = self.group_view(run, grp)
-        return {"unit": key, "exp": key, "group": grp, "task": g["task"], "kind": "group",
+        return {"exp": grp, "group": grp, "task": g["task"], "kind": "group",
                 "members": [self.manifest(run, x, tokens=tokens) for x in exps], "group_info": g}
 
     # ---- task groups (src/experience/groups.py): registration by the dispatcher, the rule, the cancel list ---------
@@ -803,9 +809,9 @@ class SqliteStore(Storage):
                     m.state in ("ended", "skipped", "cancelled") or (m.state == "running" and m.finished_at is not None)
                     for m in members)
                 with self._tx() as db:
-                    db.execute("UPDATE groups SET state=?, closed_at=?, reason=?, kept=?, deadline=?, final=? WHERE "
-                               "run=? AND grp=?", (v.state, v.closed_at, v.reason, v.kept, v.deadline,
-                                                   int(final), run, grp))
+                    db.execute("UPDATE groups SET state=?, closed_at=?, reason=?, kept=?, deadline=?, ready_at=?, final=? "
+                               "WHERE run=? AND grp=?", (v.state, v.closed_at, v.reason, v.kept, v.deadline,
+                                                         v.ready_at, int(final), run, grp))
                     for x in v.stragglers:
                         db.execute("UPDATE group_members SET state='straggler', straggled_at=? WHERE run=? AND exp=? "
                                    "AND state='running'", (now, run, x))
@@ -826,11 +832,11 @@ class SqliteStore(Storage):
             return {"cancel": cancel, "open": open_}
 
     def group_view(self, run: str, grp: str) -> dict:
-        row = self.db.execute("SELECT task, size, opened_at, meta, state, closed_at, reason, kept, deadline, final FROM "
-                              "groups WHERE run=? AND grp=?", (run, grp)).fetchone()
+        row = self.db.execute("SELECT task, size, opened_at, meta, state, closed_at, reason, kept, deadline, final, "
+                              "ready_at FROM groups WHERE run=? AND grp=?", (run, grp)).fetchone()
         if row is None:
             raise NotFound(f"no group {grp} in run {run}")
-        task, size, opened_at, meta, state, closed_at, reason, kept, deadline, final = row
+        task, size, opened_at, meta, state, closed_at, reason, kept, deadline, final, ready_at = row
         members = []
         for exp, wave, slot, visit, st, launched, ended, straggled, cancelled, fin, ost, kind, first_ts in \
                 self.db.execute("SELECT m.exp, m.wave, m.slot, m.visit, m.state, m.launched_at, m.ended_at, "
@@ -843,7 +849,8 @@ class SqliteStore(Storage):
                             "first_ts": first_ts})
         starts = [m["launched_at"] for m in members if m["launched_at"] is not None and m["state"] != "skipped"]
         return {"grp": grp, "task": task, "size": size, "opened_at": opened_at, "meta": _uj(meta), "state": state,
-                "closed_at": closed_at, "reason": reason, "kept": kept, "deadline": deadline, "final": bool(final),
+                "closed_at": closed_at, "reason": reason, "kept": kept, "deadline": deadline, "ready_at": ready_at,
+                "final": bool(final),
                 "fill_s": None if closed_at is None else closed_at - opened_at,
                 "start_spread_s": (max(starts) - min(starts)) if starts else None, "members": members,
                 "rule": self._rule(run, size).as_dict()}

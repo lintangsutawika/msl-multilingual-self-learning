@@ -1,7 +1,8 @@
 """Task groups on the dispatcher (src/rollout/task_groups.py, src/rollout/dispatch.py): continuous visits with
 position-based waves (G slots per active task, group n = the n-th experiment of each slot), the member arguments, the
 record retraction of a straggler, and end to end against a live experience service with a fake harbor: groups form,
-a straggler is cancelled (its trial stopped, its record retracted, its slot moved on), a closed wave is skipped."""
+a straggler is cancelled (its trial stopped, its record retracted, its slot moved on), a closed wave is skipped; a
+visit runs for its lab budget (the lab's plan_next), slots starting experiments back to back."""
 import importlib
 import json
 import os
@@ -21,53 +22,61 @@ sys.path.insert(0, str(REPO))
 from src.rollout.task_groups import GroupScheduler  # noqa: E402
 
 
+BUDGET = {"parallel": 2, "total_seconds": 1000.0, "total_steps": 100, "exp_seconds": 300.0, "exp_iter": 40,
+          "min_start_seconds": 100.0, "min_start_steps": 10, "stagger": 0.0}
+
+
+def sched(tasks, inflight, G=4, K=2, **kw):
+    return GroupScheduler(tasks, inflight=inflight, group_size=G, visit_parallel=K, budget={**BUDGET, **kw},
+                          rng=random.Random(0), clock=lambda: "1224000000")
+
+
 def test_slots_waves_and_group_ids():
-    s = GroupScheduler(["a", "b", "c"], inflight=8, group_size=4, visit_parallel=2, waves=2, rng=random.Random(0),
-                       clock=lambda: "1224000000")
+    s = sched(["a", "b", "c"], 8)
     assert (s.V, s.n_active) == (2, 2)
-    free = s.free_slots()
-    assert len(free) == 8 and {x.task for x in free} == set(s.active)
-    t = free[0].task
-    slots = [x for x in free if x.task == t]
-    assert [x.visit for x in slots] == [0, 0, 1, 1]
-    mem = [s.start(x, f"{t}__x{i}") for i, x in enumerate(slots)]
+    free = s.free_slots(0.0)
+    assert len(free) == 8 and {x.task for x, _ in free} == set(s.active)
+    t = free[0][0].task
+    slots = [(x, p) for x, p in free if x.task == t]
+    assert [x.visit for x, _ in slots] == [0, 0, 1, 1] and all(p == (40, 300.0) for _, p in slots)
+    mem = [s.start(x, f"{t}__x{i}", p) for i, (x, p) in enumerate(slots)]
     assert {m["group"] for m in mem} == {f"{t}__{s.active[t].epoch}w0"} and s.active[t].epoch.startswith("1224000000v")
-    assert [(m["wave"], m["slot"], m["visit"]) for m in mem] == [(0, 0, 0), (0, 1, 0), (0, 2, 1), (0, 3, 1)]
+    assert [(m["wave"], m["slot"], m["visit"], m["exp_max_iter"]) for m in mem] == [(0, 0, 0, 40), (0, 1, 0, 40),
+                                                                                    (0, 2, 1, 40), (0, 3, 1, 40)]
     # slots are not synchronized: slot 0 moves on to wave 1 at once, the others are still in wave 0
-    s.ended(f"{t}__x0")
-    nxt = [x for x in s.free_slots() if x.task == t]
-    assert [(x.index, x.wave) for x in nxt] == [(0, 1)]
-    assert s.start(nxt[0], f"{t}__x4")["group"].endswith("w1")
+    s.ended(f"{t}__x0", calls=25)
+    nxt = [(x, p) for x, p in s.free_slots(50.0) if x.task == t]
+    assert [(x.index, x.wave) for x, _ in nxt] == [(0, 1)]
+    assert nxt[0][1] == (35, 300.0)       # the visit's steps: 100 - 25 used - 40 reserved by slot 1
+    assert s.start(nxt[0][0], f"{t}__x4", nxt[0][1])["group"].endswith("w1")
 
 
-def test_visits_retire_for_selectors_and_tasks_rotate():
-    s = GroupScheduler(["a", "b"], inflight=4, group_size=4, visit_parallel=2, waves=1, rng=random.Random(1),
-                       clock=lambda: "1")
-    t = next(iter(s.free_slots())).task
-    trials = {}
-    for x in [x for x in s.free_slots() if x.task == t]:
-        trials[x.index] = f"{t}__{x.index}"
-        s.start(x, trials[x.index])
-    s.ended(trials[0])
-    assert s.pop_retired() == []                 # visit 0 has slot 1 still running
-    s.ended(trials[1])
-    assert s.pop_retired() == [(t, [trials[0], trials[1]])]   # one selector for visit 0
-    s.ended(trials[2])
-    s.ended(trials[3])
-    assert s.pop_retired() == [(t, [trials[2], trials[3]])]
-    assert t not in s.active                     # all slots done: the next task takes its place
-    s.free_slots()
-    assert len(s.active) == 1
+def test_a_visit_runs_for_its_lab_budget_then_its_selector():
+    s = sched(["a", "b"], 2, G=2, K=2, total_seconds=1000.0)
+    (x0, p0), (x1, p1) = s.free_slots(0.0)
+    t = x0.task
+    s.start(x0, "e0", p0), s.start(x1, "e1", p1)
+    s.ended("e0", 5)
+    (y, py), = s.free_slots(500.0)
+    assert py == (min(40, 100 - 5 - 40), 300.0)
+    s.start(y, "e2", py)
+    s.ended("e1", 5)
+    # 950 s in: less than min_start_seconds left: slot 1 is done; its later waves are skipped once registered
+    assert s.free_slots(950.0) == [] and x1.done
+    assert ("%s__%sw1" % (t, s.active[t].epoch), x1, 1) in s.pop_skips()
+    assert s.pop_retired() == []          # slot 0 still runs
+    s.ended("e2", 5)
+    assert s.free_slots(960.0) == [] and s.pop_retired() == [(t, ["e0", "e2", "e1"])]   # one selector for the visit
+    assert t not in s.active or s.active[t].epoch != "1224000000v1"   # the next task takes its place
 
 
 def test_skip_moves_the_slot_on():
-    s = GroupScheduler(["a"], inflight=2, group_size=2, visit_parallel=2, waves=3, rng=random.Random(0),
-                       clock=lambda: "1")
-    x = s.free_slots()[0]
+    s = sched(["a"], 2, G=2, K=2)
+    x, p = s.free_slots(0.0)[0]
     g0 = s.group_id(x)
     assert s.skip(x) == g0 and x.wave == 1 and s.group_id(x).endswith("w1")
     with pytest.raises(ValueError):
-        GroupScheduler(["a"], 2, 1, 2, 1)
+        GroupScheduler(["a"], 2, 1, 2, BUDGET)
 
 
 def test_external_cmd_carries_the_member(monkeypatch, tmp_path):
@@ -78,10 +87,14 @@ def test_external_cmd_carries_the_member(monkeypatch, tmp_path):
     a = type("A", (), {"model": "m", "condenser_max_events": 0, "terminal_max_timeout": 0, "llm_timeout": 0,
                        "agent_timeout_multiplier": 0, "jobs_dir": tmp_path, "run_dir": tmp_path})()
     ep = {"RELAY_URL": "http://r"}
-    cmd = d.external_cmd("T", "T__1x1", ep, a, False, tmp_path, {}, [], {"group": "T__1v1w0", "wave": 0, "slot": 1,
-                                                                        "visit": 0})
+    penv = {"LAB_EXP_MAX_SECONDS": "9000", "LAB_EXP_MAX_ITER": "500"}
+    cmd = d.external_cmd("T", "T__1x1", ep, a, False, tmp_path, penv, [],
+                         {"group": "T__1v1w0", "wave": 0, "slot": 1, "visit": 0, "exp_max_iter": 120,
+                          "exp_max_seconds": 4000})
     s = " ".join(cmd)
-    assert "--ak group=T__1v1w0 --ak wave=0 --ak slot=1 --ak visit=0" in s
+    assert "--ak group=T__1v1w0 --ak wave=0 --ak slot=1 --ak visit=0 --ak exp_max_iter=120 --ak exp_max_seconds=4000" in s
+    assert "exp_max_seconds=9000" not in s     # the visit's cut budget replaces the preset's
+    assert "exp_max_seconds=9000" in " ".join(d.external_cmd("T", "T__1x1", ep, a, False, tmp_path, penv, []))
     assert "group=" not in " ".join(d.external_cmd("T", "T__1x1", ep, a, False, tmp_path, {}, []))
 
 
@@ -184,7 +197,9 @@ def test_dispatcher_cancels_stragglers_end_to_end(tmp_path):
     (tasks / "T" / "environment" / "public").mkdir(parents=True)
     (tasks / "T" / "task.toml").write_text("[metadata]\n")
     env = {**os.environ, "DISPATCH_LAB": "1", "DISPATCH_AGENT_KIND": "external", "DISPATCH_LAB_RECORD": "1",
-           "DISPATCH_GROUP_SIZE": "2", "DISPATCH_VISIT_PARALLEL": "2", "DISPATCH_GROUP_WAVES": "2",
+           "DISPATCH_GROUP_SIZE": "2", "LAB_PRESET": "deep", "LAB_TOTAL_SECONDS": "40", "LAB_TOTAL_STEPS": "1000",
+           "LAB_MIN_START_SECONDS": "1", "LAB_MIN_START_STEPS": "1", "LAB_EXP_MAX_SECONDS": "60",
+           "LAB_EXP_MAX_ITER": "10",
            "DISPATCH_EXPERIENCE_URL": f"http://127.0.0.1:{port}", "DISPATCH_EXPERIENCE_RUN": "r",
            "DISPATCH_EXPERIENCE_TOKEN_FILE": str(tokf), "MSL_EXT_VENV": str(tmp_path / "ext"), "FAKE_PLAN": str(plan),
            "SAIL_API_KEY": "x", "MSL_DOTENV": str(tmp_path / "none.env"), "DISPATCH_TICK": "0.5",

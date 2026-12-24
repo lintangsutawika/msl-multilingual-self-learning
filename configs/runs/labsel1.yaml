@@ -30,7 +30,6 @@ credit:
 # groups per step (128 episodes). Today's one-experience batches: dispatch.group_size 1, trainer.batch_groups 35.
 dispatch:
   group_size: 4
-  waves_per_visit: 2
 trainer:
   steps: 100
   batch_groups: 32

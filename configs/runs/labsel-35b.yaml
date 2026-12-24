@@ -26,7 +26,6 @@ credit:
     directions_file: /groups/gai51740/aci18914wh/msl/base/metric_directions_dojo_v2.json
 dispatch:
   group_size: 4          # task groups: 2 deep visits x 2 (docs/agents/EXPERIENCE_AND_CREDIT.md §0)
-  waves_per_visit: 2
 trainer:
   steps: 20
   batch_groups: 32       # B groups per step = 128 episodes

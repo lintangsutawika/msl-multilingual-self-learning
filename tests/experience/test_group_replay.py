@@ -4,9 +4,10 @@
    every experience the advantage and case the run's credit log recorded, at the recorded clock (878 of 879; the one
    other differs identically on main: a live-cache artefact of the recording, see the test).
 2. Regrouped by task (G = 4, m = 3): the run's experiments, grouped in start order per task into waves of 4, ingested
-   into a scratch store (client clock) and replayed over their finish times: groups close per the rule, units are handed
-   out whole, stragglers are never handed out and never peers, and each member's credit is the group baseline (group
-   mean over its finished members as of the take, + the lifelong peers within the window)."""
+   into a scratch store (client clock) and replayed over their finish times: groups close per the rule, each is
+   claimed once, whole (held until close + grace or every member ended), stragglers are never claimed and never peers,
+   and each member's credit is the leave-one-out group baseline (the group's other finished members as of the take,
+   + the lifelong peers within the window; never itself)."""
 import shutil
 import sys
 from pathlib import Path
@@ -110,12 +111,12 @@ def test_regrouped_by_task(c4, tmp_path):
     clocks = sorted({v["outcome"]["finished_at"] for v in exps} | {v["outcome"]["finished_at"] + 1801 for v in exps})
     from src.lab_credit.estimator import NotCreditable
 
-    units, credited, failed = [], {}, []
+    claims, credited, failed = [], {}, []
     for now in clocks:
         for u in c.take("platoon", 1000, now=now, kinds=["experiment"], policy_version=0):
             if u.get("kind") != "group":
                 continue
-            units.append((now, u))
+            claims.append((now, u))
             src.set_clock(now)
             for m in u["members"]:
                 try:
@@ -125,29 +126,30 @@ def test_regrouped_by_task(c4, tmp_path):
     c.group_actions(now=clocks[-1] + 86400)
     gv = {g["grp"]: g for g in c.groups()}
     strag = {m["exp"] for g in gv.values() for m in g["members"] if m["state"] == "straggler"}
-    handed = [m["exp"] for _, u in units for m in u["members"]]
+    handed = [m["exp"] for _, u in claims for m in u["members"]]
     assert len(credited) > 10 and len(handed) == len(set(handed))                      # each member handed out once
     assert not strag & set(handed)                              # stragglers never trained ...
     assert all(not strag & set(a["peers"]) for _, _, a in credited.values())   # ... and never peers
-    first = {}
-    for now, u in units:
-        first.setdefault(u["group"], (now, u))
-    for gid, (now, u) in first.items():
-        g = gv[gid]
-        assert g["state"] == "closed" and len(u["members"]) >= 2
+    assert len({u["group"] for _, u in claims}) == len(claims)   # one claim per group
+    for now, u in claims:
+        g = gv[u["group"]]
+        assert g["state"] == "closed" and len(u["members"]) >= 2 and now >= g["ready_at"]
         fin = sorted(m["finished_at"] for m in g["members"] if m["status"] == "scored")
         if g["reason"] == "min_finished":
             assert g["closed_at"] == fin[2] and len(u["members"]) >= 3
+        assert g["ready_at"] == min(g["deadline"], max(fin[-1], g["closed_at"])) or len(fin) < 4
     for exp, (a, case, audit) in credited.items():
-        assert case in ("group", "group+lifelong") and exp in audit["group_members"]
-        assert set(audit["peers"]) == set(audit["group_members"]) | set(audit["lifelong"])
+        assert case in ("group", "group+lifelong", "group-fallback") and exp not in audit["peers"]   # leave-one-out
+        if case != "group-fallback":
+            assert set(audit["peers"]) == set(audit["group_members"]) | set(audit["lifelong"])
     closed = [g for g in gv.values() if g["state"] == "closed"]
     dropped = [g for g in gv.values() if g["state"] == "dropped"]
     fill = sorted(g["fill_s"] for g in closed)
     print(f"C4 arm B regrouped by task (G=4, m=3): {len(gv)} groups, {len(closed)} closed, {len(dropped)} dropped, "
-          f"{len(strag)} stragglers, {len(units)} units, {len(credited)} members credited ({len(failed)} not "
+          f"{len(strag)} stragglers, {len(claims)} claims, {len(credited)} members credited ({len(failed)} not "
           f"creditable); fill p50 "
           f"{fill[len(fill) // 2] / 60:.0f} min; close reasons "
           f"{ {r: sum(g['reason'] == r for g in gv.values()) for r in ('min_finished', 'all_ended', 'max_s')} }; "
-          f"cases { {k: sum(v[1] == k for v in credited.values()) for k in ('group', 'group+lifelong')} }")
+          f"cases { {k: sum(v[1] == k for v in credited.values()) for k in ('group', 'group+lifelong', 'group-fallback')} }; "
+          f"members per claim { {n: sum(len(u['members']) == n for _, u in claims) for n in (2, 3, 4)} }")
     s.close()

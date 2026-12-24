@@ -31,7 +31,7 @@ class FixedCredit:
     async def assign(self, group) -> None:
         members = list(getattr(group, "members", None) or [])
         if members and any(getattr(getattr(m, "result", None), "experience_group", None) for m in members):
-            for m in members:   # a task group unit: each member's experience its own advantage
+            for m in members:   # a task group: each member's experience its own advantage
                 exp = getattr(m.result, "experience_id", None) or group.task_id
                 a = self.table.get(exp, self.options.default)
                 if a is None:

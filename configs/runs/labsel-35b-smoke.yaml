@@ -28,7 +28,6 @@ credit:
 # (m = 1), its straggler gets 10 min.
 dispatch:
   group_size: 2
-  waves_per_visit: 2
 trainer:
   steps: 3
   batch_groups: 4

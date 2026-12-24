@@ -38,29 +38,25 @@ def gsetup(tmp_path):
 def test_a_draw_claims_the_whole_group(gsetup):
     s, c, tmp, t0 = gsetup
     convs = {"a": conversation(1, wv0=3), "b": conversation(2, wv0=3), "c": conversation(3, wv0=3)}
-    ingest(c, "a", convs["a"], fin=t0 + 10)
-    ingest(c, "b", convs["b"], fin=t0 + 20)
+    for i, x in enumerate("abc"):     # closes at b (m = 2); held until every member ended (c), then one claim
+        ingest(c, x, convs[x], fin=t0 + 10 * (i + 1))
     adv = {"a": 0.5, "b": -0.25, "c": 1.0}
     wf = make_wf(c, tmp, version=3)
     wf.entry_credit = {None: FixedCredit(options={"advantages": adv})}
     out = asyncio.run(wf.arun_episode({"task_id": "draw"}))
     g = out.credit.group
-    assert g.task_id.startswith("T__v1w0/") and len(g.members) == 2
-    assert [m.result.experience_id for m in g.members] == ["a", "b"]
+    assert g.task_id == "T__v1w0" and len(g.members) == 3
+    assert [m.result.experience_id for m in g.members] == ["a", "b", "c"]
     assert {m.result.experience_group for m in g.members} == {"T__v1w0"}
     rows = sorted(json.dumps(datum_to_dict(d), sort_keys=True) for d in out)
-    want = sorted(json.dumps(r, sort_keys=True) for x in ("a", "b") for r in reference(convs[x], adv[x], 3))
-    assert rows == want and len(want) > 2       # the same rows as each experience alone
+    want = sorted(json.dumps(r, sort_keys=True) for x in "abc" for r in reference(convs[x], adv[x], 3))
+    assert rows == want and len(want) > 3       # the same rows as each experience alone
     settle_credit(out)
-    assert {"a", "b"} <= wf.settled
+    assert {"a", "b", "c"} <= wf.settled
     ck = tmp / "checkpoints.jsonl"
     _checkpoint(wf, ck)
     wf.scan_checkpoints({})
-    assert s.claim("r", "platoon", "a")["status"] == s.claim("r", "platoon", "b")["status"] == "consumed"
-    # c finishes later (within the grace): a further unit of the same group
-    ingest(c, "c", convs["c"], fin=t0 + 30)
-    out2 = asyncio.run(wf.arun_episode({"task_id": "draw"}))
-    assert [m.result.experience_id for m in out2.credit.group.members] == ["c"]
+    assert all(s.claim("r", "platoon", x)["status"] == "consumed" for x in "abc")
     lines = [json.loads(x) for x in (tmp / "experience_pipeline.jsonl").read_text().splitlines()]
     assert lines[0]["kind"] == "group" and lines[0]["group"] == "T__v1w0" and lines[0]["group_kept"] == 2
-    assert [m["slot"] for m in lines[0]["members"]] == [0, 1] and lines[0]["group_start_spread_s"] == 2.0
+    assert [m["slot"] for m in lines[0]["members"]] == [0, 1, 2] and lines[0]["group_start_spread_s"] == 2.0

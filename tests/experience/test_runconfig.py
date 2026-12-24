@@ -159,8 +159,11 @@ def test_group_keys_defaults_and_deprecation(tmp_path):
     assert RC.service_run_config(c)["group_options"] == RC.group_options(c)
     assert RC.min_ready(c) == 32 and RC.visit_parallel(c, {}) == 2 and RC.visits_per_group(c, {}) == 2
     assert RC.visit_parallel(c, {"LAB_PRESET": "wide"}) == 4 and RC.visits_per_group(c, {"LAB_PARALLEL": "3"}) == 2
-    assert RC.dispatch_env(c, {}) == {"DISPATCH_GROUP_SIZE": "4", "DISPATCH_GROUP_WAVES": "2",
-                                      "DISPATCH_VISIT_PARALLEL": "2"}
+    assert RC.dispatch_env(c, {}) == {"DISPATCH_GROUP_SIZE": "4"}
+    lab = RC.lab_settings({"LAB_CPUS": "2", "LAB_THREADS": "2"})   # training: lab v2 deep unless LAB_PRESET says
+    assert (lab["LAB_PRESET"], lab["LAB_PARALLEL"], lab["LAB_EXP_MAX_SECONDS"], lab["LAB_EXP_MAX_ITER"],
+            lab["LAB_THREADS"]) == ("deep", "2", "9000", "500", "2")
+    assert RC.lab_settings({"LAB_EXP_MAX_SECONDS": "600"})["LAB_EXP_MAX_SECONDS"] == "600"   # explicit wins
     f.write_text("name: x\ntrainer: {batch_experiences: 35}\n")
     with pytest.warns(DeprecationWarning, match="batch_experiences"):
         c = RC.load(f)
@@ -169,7 +172,7 @@ def test_group_keys_defaults_and_deprecation(tmp_path):
     f.write_text("name: x\ndispatch: {group_size: 4}\ntrainer: {batch_experiences: 35}\n")
     with pytest.raises(RC.RunConfigError, match="batch_experiences"):
         RC.load(f)
-    for bad in ("dispatch: {group_size: 0}", "experience: {ready: {group_min_finished: 5}}",
+    for bad in ("dispatch: {group_size: 0}", "dispatch: {waves_per_visit: 2}", "experience: {ready: {group_min_finished: 5}}",
                 "trainer: {batch_groups: 0}", "dispatch: {group_size: 2}\nexperience: {ready: {group_max_s: 0}}"):
         f.write_text(f"name: x\n{bad}\n")
         with pytest.raises(RC.RunConfigError):
