@@ -89,6 +89,8 @@ CREATE TABLE IF NOT EXISTS group_members (run TEXT, grp TEXT, exp TEXT, wave INT
     state TEXT DEFAULT 'running', launched_at REAL, ended_at REAL, exit INTEGER, straggled_at REAL, cancelled_at REAL,
     PRIMARY KEY (run, exp));
 CREATE INDEX IF NOT EXISTS gm_grp ON group_members (run, grp);
+CREATE INDEX IF NOT EXISTS grp_ready ON groups (run, state, ready_at);
+CREATE TABLE IF NOT EXISTS group_claims (run TEXT, consumer TEXT, grp TEXT, rep TEXT, PRIMARY KEY (run, consumer, grp));
 """
 
 
@@ -611,15 +613,25 @@ class SqliteStore(Storage):
                 mark.append(exp)
         if grouped and "experiment" in kinds:
             ready_groups: dict[str, dict] = {}
-            for grp, exp, first_ts, max_wv, ready_at in self.db.execute(
-                    "SELECT g.grp, m.exp, e.first_ts, e.max_wv, e.ready_at FROM groups g JOIN group_members m ON "
-                    "m.run=g.run AND m.grp=g.grp JOIN experiences e ON e.run=m.run AND e.exp=m.exp WHERE g.run=? AND "
-                    "g.state='closed' AND g.ready_at<=? AND m.state IN ('running','ended') AND e.kind='experiment' AND "
-                    "e.outcome_status='scored' AND e.end_json IS NOT NULL AND e.capture_gap=0 AND e.n_steps>0 AND "
-                    "e.finished_at<=g.deadline AND NOT EXISTS (SELECT 1 FROM group_members m2 JOIN claims c ON "
-                    "c.run=m2.run AND c.exp=m2.exp WHERE m2.run=g.run AND m2.grp=g.grp AND c.consumer=? AND "
-                    "(c.status='consumed' OR c.lease_until>?)) ORDER BY g.grp, m.exp",
-                    (run, now, consumer, time.time())).fetchall():
+            # a group is claimed whole, so one member (group_claims.rep, written at take) carries the group's claim:
+            # taken, renewed, released and consumed together. Two primary-key lookups per closed group, whatever
+            # its size and however many claims the run holds.
+            cands = [g for (g,) in self.db.execute(
+                "SELECT g.grp FROM groups g WHERE g.run=? AND g.state='closed' AND g.ready_at<=? AND NOT EXISTS "
+                "(SELECT 1 FROM group_claims gc JOIN claims c ON c.run=gc.run AND c.consumer=gc.consumer AND "
+                "c.exp=gc.rep WHERE gc.run=g.run AND gc.consumer=? AND gc.grp=g.grp AND (c.status='consumed' OR "
+                "c.lease_until>?))", (run, now, consumer, time.time())).fetchall()]
+            rows = []
+            for i in range(0, len(cands), 500):
+                part = cands[i:i + 500]
+                rows += self.db.execute(
+                    "SELECT m.grp, m.exp, e.first_ts, e.max_wv, e.ready_at FROM group_members m JOIN groups g ON "
+                    "g.run=m.run AND g.grp=m.grp JOIN experiences e ON e.run=m.run AND e.exp=m.exp WHERE m.run=? AND "
+                    f"m.grp IN ({','.join('?' * len(part))}) AND m.state IN ('running','ended') AND "
+                    "e.kind='experiment' AND e.outcome_status='scored' AND e.end_json IS NOT NULL AND "
+                    "e.capture_gap=0 AND e.n_steps>0 AND e.finished_at<=g.deadline ORDER BY m.grp, m.exp",
+                    (run, *part)).fetchall()
+            for grp, exp, first_ts, max_wv, ready_at in rows:
                 if self._stale(cfg, max_wv, policy_version):
                     continue
                 u = ready_groups.setdefault(grp, {"kind": "experiment", "exps": [], "group": grp, "_ts": first_ts or 0.0})
@@ -680,6 +692,8 @@ class SqliteStore(Storage):
                     "taken_at=excluded.taken_at, policy_version=excluded.policy_version, "
                     "lease_until=excluded.lease_until, at=excluded.at, n_claims=n_claims+1",
                     [(run, consumer, x, "claimed", now, policy_version, until, time.time()) for x in pick])
+                db.executemany("INSERT OR REPLACE INTO group_claims (run, consumer, grp, rep) VALUES (?,?,?,?)",
+                               [(run, consumer, u["group"], u["exps"][0]) for u in ready if u.get("group")])
             out = []
             for u in ready:
                 if u["group"] is None:
