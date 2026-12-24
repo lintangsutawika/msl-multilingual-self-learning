@@ -1,8 +1,8 @@
-"""Probe 2 (rt_HF): harnessforge-litegpu PodSingularityProvider(gpu=nv, shm_mb) + gpu.discover/HIDE_SCRIPT/pin."""
+"""Probe 2 (rt_HF): src.infra.fleet PodSingularityProvider(gpu=nv, shm_mb) + gpu.discover/HIDE_SCRIPT/pin."""
 import asyncio, os, time, json
 from platoon.sandbox.base import SandboxSpec
-from harnessforge.evals.pods import PodSingularityProvider
-from harnessforge.sandboxhost import gpu as G
+from src.infra.fleet.pods import PodSingularityProvider
+from src.infra.fleet import gpu as G
 
 IMG = "/groups/gai51740/aci18914wh/msl/hpc-sandbox-images/prepared/f74d0ad3d4fd6dd8.sif"
 

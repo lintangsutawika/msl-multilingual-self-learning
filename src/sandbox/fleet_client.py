@@ -1,11 +1,10 @@
-"""MSL client of a harnessforge sandbox-host fleet: start hpc-sandbox pods on rt_HC "sandbox host" jobs.
+"""MSL client of its sandbox-host fleet (src.infra.fleet): start hpc-sandbox pods on rt_HC "sandbox host" jobs.
 
-harnessforge's own client (`harnessforge.sandboxhost.provider.RemotePodProvider`) is a platoon sandbox provider and
-imports platoon, which our harbor venv does not have. This module is the minimum of it that HpcSandboxEnvironment
-needs, speaking the same wire protocol: it imports the protocol (`wire`), the socket helpers (`net`) and the fleet
-state reader (`fleet.FleetDir`) from the harnessforge checkout named by the fleet spec's `harnessforge_src`, so client
-and hosts always run the same protocol code. Vendored from harnessforge `sandboxhost/provider.py` (rpc, UpstreamRelay,
-host choice, keepalive, RemoteSandbox); kept close to it on purpose.
+The fleet's full client (harnessforge's RemotePodProvider, not carried over) is a platoon sandbox provider and imports
+platoon, which our harbor venv does not have. This module is the minimum of it that HpcSandboxEnvironment needs,
+speaking the same wire protocol: it imports the protocol (`wire`), the socket helpers (`net`) and the fleet state reader
+(`fleet.FleetDir`) from src.infra.fleet (stdlib only), which the hosts run too, so client and hosts always share the
+protocol code. From that provider (rpc, UpstreamRelay, host choice, keepalive, RemoteSandbox); kept close to it.
 
     client = FleetClient.for_spec("/path/fleet.json")       # one per process and fleet
     sb = await client.start(spec_dict, options)             # a RemoteSandbox on the host with the most free slots
@@ -47,7 +46,7 @@ DEAD_FOR_S = 60.0
 RENEW_S = 60.0
 PLACE_POLL_S = (2.0, 5.0)
 HOSTS_CACHE_S = 3.0
-#: options a host applies on top of its own (harnessforge daemon.FORWARDED_OPTIONS, subset we use)
+#: options a host applies on top of its own (src.infra.fleet daemon.FORWARDED_OPTIONS, subset we use)
 FORWARDED = ("fakeroot", "allow_network_none", "pod_users", "default_timeout_s", "start_timeout_s",
              "output_limit_bytes", "image_cache", "stage_images")
 
@@ -70,12 +69,12 @@ def _load_spec(path: str | os.PathLike) -> dict[str, Any]:
     return spec
 
 
-def _import_harnessforge(spec: dict[str, Any]):
-    """harnessforge's wire, net and fleet modules, from the checkout the fleet's hosts run."""
-    src = os.path.expanduser(os.path.expandvars(str(spec.get("harnessforge_src") or "")))
-    if src and src not in sys.path:
-        sys.path.append(src)  # appended: never shadows anything of ours
-    from harnessforge.sandboxhost import fleet, net, wire  # noqa: PLC0415
+def _import_fleet(spec: dict[str, Any]):
+    """The fleet's wire, net and fleet modules: this repo's src.infra.fleet, which the hosts run too."""
+    repo = str(Path(__file__).resolve().parents[2])
+    if repo not in sys.path:
+        sys.path.append(repo)  # appended: never shadows anything of ours
+    from src.infra.fleet import fleet, net, wire  # noqa: PLC0415
     return fleet, net, wire
 
 
@@ -104,7 +103,7 @@ class Host:
 
 class UpstreamRelay:
     """Token-guarded TCP listener connecting each authenticated connection to the unix socket its key names
-    (harnessforge provider.UpstreamRelay)."""
+    (the provider's UpstreamRelay)."""
 
     def __init__(self, client: "FleetClient") -> None:
         self.c = client
@@ -165,7 +164,7 @@ class FleetClient:
 
     def __init__(self, spec_path: str) -> None:
         self.spec = _load_spec(spec_path)
-        self.fleetmod, self.net, self.wire = _import_harnessforge(self.spec)
+        self.fleetmod, self.net, self.wire = _import_fleet(self.spec)
         root = Path(os.path.expanduser(os.path.expandvars(str(self.spec.get("state_root") or self.fleetmod.DEFAULT_ROOT))))
         self.fd = self.fleetmod.FleetDir(root / self.spec["fleet_id"])
         self.token = self.wire.read_token(self.fd.token_file)
@@ -183,7 +182,7 @@ class FleetClient:
     def lost_types(self) -> tuple[type, ...]:
         return (type(self.wire.lost_error("x")), HostUnreachable)
 
-    # ---------------------------------------------------------------- rpc (harnessforge provider.rpc)
+    # ---------------------------------------------------------------- rpc (src.infra.fleet.rpc)
     async def rpc(self, addr: tuple[str, int], header: dict[str, Any], payload: bytes | Path | None = None, *,
                   ack: bool = False, connect_timeout: float = CONNECT_TIMEOUT_S,
                   heartbeat_timeout: float = HEARTBEAT_TIMEOUT_S) -> tuple[dict[str, Any], bytes | Path | None]:

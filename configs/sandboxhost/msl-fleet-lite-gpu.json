@@ -1,12 +1,11 @@
 {
- "_comment": "GPU sandbox fleet for MLE-bench Lite (scripts/port/eval_lite.sh): rt_HF hosts, 8 sandboxes per host, each pinned to ONE H200 (nvidia-container-cli via NVIDIA_VISIBLE_DEVICES) + 20 NUMA-local CPUs (affinity) + /dev/shm 64 GB; memory = task.toml memory_mb (watchdog). Needs the harnessforge copy with harnessforge.sandboxhost.gpu (gpu_pinning, provider_options gpu/shm_mb). umask 022 required.",
+ "_comment": "GPU sandbox fleet for MLE-bench Lite (scripts/port/eval_lite.sh): rt_HF hosts, 8 sandboxes per host, each pinned to ONE H200 (nvidia-container-cli via NVIDIA_VISIBLE_DEVICES) + 20 NUMA-local CPUs (affinity) + /dev/shm 64 GB; memory = task.toml memory_mb (watchdog). Uses src.infra.fleet.gpu (gpu_pinning, provider_options gpu/shm_mb). umask 022 required.",
  "fleet_id": "sbh-lite-gpu",
  "state_root": "~/hf-dev/sandboxhosts/state",
  "hosts": 1,
  "slots_per_host": 8,
  "lease_s": 900,
  "python": "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python",
- "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-litegpu/src",
  "provider_options": {
   "image_cache": "/groups/gai51740/aci18914wh/msl/hpc-sandbox-images/cache",
   "max_starting": 8,

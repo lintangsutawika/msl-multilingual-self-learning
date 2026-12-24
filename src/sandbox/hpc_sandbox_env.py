@@ -63,8 +63,8 @@ hpc_toolchain.
 Env: HPC_SANDBOX_* as hpc-sandbox documents (e.g. HPC_SANDBOX_IMAGE_CACHE); HPCSB_IMAGE_MAP, HPCSB_TOOLCHAIN,
 HPCSB_TOOLCHAIN_STAGE, HPCSB_MAX_STARTING, HPCSB_START_SLOT_DIR.
 
-Remote pods (MSL port; docs/port/sandbox-fleet.md): HPCSB_FLEET_SPEC=<fleet.json> places pods on a harnessforge
-sandbox-host fleet (rt_HC jobs running `python -m harnessforge.sandboxhost serve`; client in src.sandbox.fleet_client)
+Remote pods (MSL port; docs/port/sandbox-fleet.md): HPCSB_FLEET_SPEC=<fleet.json> places pods on an MSL (src.infra.fleet)
+sandbox-host fleet (rt_HC jobs running `python -m src.infra.fleet serve`; client in src.sandbox.fleet_client)
 instead of this node. HPCSB_LOCAL_SLOTS=<n> (default 0) keeps up to n pods of this batch job on this node (a node-wide
 flock count, held for the pod's life); the rest go to the fleet. Everything else is the same trial: prepared images
 (read in place from /groups, not staged), replayed build steps and COPYs (uploaded), CMD/ENTRYPOINT, the sudo bridge,
