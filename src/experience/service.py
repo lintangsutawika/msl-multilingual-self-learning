@@ -100,6 +100,15 @@ def create_app(store: Store) -> FastAPI:
         auth(run, authorization)
         return {"credited": store.credited(run, consumer, exp)}
 
+    @app.get("/v1/runs/{run}/ready")
+    def ready_count(run: str, consumer: str, policy_version: int | None = None,
+                    authorization: str | None = Header(None)) -> dict:
+        """How many experiences `consumer` could claim now (the trainer algorithm's start threshold; read-only for
+        claims: it only marks first-ready times, as take does)."""
+        auth(run, authorization)
+        return {"ready": len(store.ready(run, consumer, policy_version=policy_version)),
+                "policy_version": store.run_view(run)["policy_version"]}
+
     @app.get("/v1/runs/{run}/metrics")
     def metrics(run: str, authorization: str | None = Header(None)) -> dict:
         auth(run, authorization)

@@ -10,6 +10,8 @@
 #         high: phase-1 reward declined, grad_norm ~100). 3 inference nodes (24 TP1 engines) + 1 trainer node.
 #   scripts/port/run_q36lab3.sh start | status | stop [--drain] [--services] | restart-trainer
 # Smoke: scripts/port/run_q36lab3_smoke.sh (same settings, small pool/fleet/batches).
+# The old MILES LoRA path (merged-weight sync; this pool has no --enable-lora engines, so the default stack refuses it).
+# The 35B on the default stack: scripts/port/run_labsel35_smoke.sh (LoRA lend pool). Run this one with TRAINER_KIND=miles (alias TRAINER_BACKEND=miles), e.g. TRAINER_KIND=miles scripts/port/run_q36lab3.sh start
 cd "$(dirname "$0")/../.." || exit 1
 M=/groups/gai51740/aci18914wh/msl/base/hf/Qwen3.6-35B-A3B
 export NAME=${NAME:-q36-lab3} POOL_SPEC=${POOL_SPEC:-$PWD/configs/pool/msl-pool-q36-lab3.json} HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-$PWD/configs/sandboxhost/msl-fleet-q36-lab3.json}

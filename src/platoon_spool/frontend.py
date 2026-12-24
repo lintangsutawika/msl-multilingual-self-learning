@@ -1,4 +1,5 @@
-"""The platoon FRONTEND of TRAINER_BACKEND=platoon: platoon's rl trainer on MSL's spool (SpoolWorkflow), against the
+"""DEPRECATED (the EXPERIENCE=0 platoon path; the default frontend is src/experience/frontend.py; docs/port/README.md
+"Defaults and opt-outs"). The platoon FRONTEND of TRAINER_BACKEND=platoon: platoon's rl trainer on MSL's spool (SpoolWorkflow), against the
 miles-tinker backend (src/platoon_spool/backend.py). Run by scripts/port/backend.pbs on the backend's node, with the
 platoon venv's python (docs/port/platoon-loss-weights.patch and platoon-server-metrics.patch applied):
 
@@ -32,6 +33,10 @@ def platoon_config(run_dir: Path, url: str) -> dict:
     steps = int(env("NUM_ROLLOUT", "100"))
     name = env("WANDB_EXP_NAME", run_dir.parent.name)
     max_tok = int(run["gateway"]["max_tokens_per_datum"])
+    # LoRA backend (the 35B): the client asks for the backend's adapter rank (the gateway's per-slot maximum; alpha is
+    # the gateway's --lora-alpha). Full fine-tuning ignores the request.
+    lora = run["gateway"].get("train_mode") == "lora"
+    rank = int(run["gateway"]["lora"]["rank"]) if lora else 32
     return {
         "log_path": str(run_dir / "platoon"),
         "tinker_base_url": url,
@@ -39,7 +44,7 @@ def platoon_config(run_dir: Path, url: str) -> dict:
             "model_name": run["model"]["name"],
             "renderer_name": "chat_template",
             "renderer_kwargs": {"tool_call_parser": "qwen3_coder"},
-            "lora_rank": 32,                       # the client's request; the backend trains in full mode
+            "lora_rank": rank,                     # full mode: ignored by the backend
             "batch_size": batch,
             "max_training_steps": steps,
             "num_minibatches": 1,

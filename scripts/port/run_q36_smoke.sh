@@ -7,6 +7,8 @@
 # Weight sync: merged HF export (MILES --save-hf) + update_weights_from_disk, the existing pool path. A LoRA pool spec
 # (configs/pool/msl-pool-q36-lora.json) switches to adapter hot-loading (MILES_SAVE_HF= empty: adapter-only publish).
 #   scripts/port/run_q36_smoke.sh start | status | stop [--drain] [--services]
+# The old MILES LoRA path (merged-weight sync; this pool has no --enable-lora engines, so the default stack refuses it).
+# The 35B on the default stack: scripts/port/run_labsel35_smoke.sh (LoRA lend pool). Run this one with TRAINER_KIND=miles (alias TRAINER_BACKEND=miles), e.g. TRAINER_KIND=miles scripts/port/run_q36_smoke.sh start
 cd "$(dirname "$0")/../.." || exit 1
 M=/groups/gai51740/aci18914wh/msl/base/hf/Qwen3.6-35B-A3B
 export NAME=${NAME:-q36-smoke} POOL_SPEC=${POOL_SPEC:-$PWD/configs/pool/msl-pool-q36.json} HPCSB_FLEET_SPEC=${HPCSB_FLEET_SPEC:-$PWD/configs/sandboxhost/msl-fleet-q36.json}

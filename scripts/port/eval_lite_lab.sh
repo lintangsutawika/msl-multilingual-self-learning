@@ -26,6 +26,11 @@
 # LAB_AUTO_SUBMIT=1 (best validated file submitted for an experiment that did not submit), LAB_TIME_WARN_SECONDS=600,
 # LAB_EXP_GRACE_SECONDS=300 (watchdog), LAB_ISOLATE=1 (PID namespace per experiment), LAB_KEEP_MAX_MB=2000,
 # LAB_SEL_TOP_M=8, LAB_SEL_MAX_ITER=40, LAB_SEL_TAGSETS=0, LAB_TEST_KILLALL (testing: e.g. exp02).
+# Agent (docs/port/README.md "Defaults and opt-outs"): DISPATCH_AGENT_KIND=external (default: the external Harbor LabAgent,
+# src/agents/lab_openhands_agent.py, mode lab, from MSL_EXT_VENV) with token capture off (DISPATCH_EXT_TOKENS=off) and no
+# forwarder spool (CAPTURE=0); DISPATCH_EXT_TOKENS=on / CAPTURE=1 when asked for. DISPATCH_AGENT_KIND=installed: the
+# in-sandbox lab runner (the old default; CAPTURE then defaults to 1 as before).
+# DRY_RUN=1: print the resolved settings and exit (no task variant, no spec files, no qsub).
 # Score: python3 ~/wbq/lab/litescore.py <eval name>   (LAB_SELECTOR=1: one row for the selector's final answer, one for
 # the best-validation pick, "[bestval]")
 set -euo pipefail
@@ -39,6 +44,8 @@ if [ "$CKPT" != base ]; then [ -f "$CKPT/config.json" ] || { echo "no HF checkpo
 if qstat -u "$USER" -f 2>/dev/null | grep -q "Job_Name = evlb-$NAME\$"; then echo "an eval job evlb-$NAME is already queued/running"; exit 1; fi
 RUN_DIR=/groups/gai51740/aci18914wh/msl/runs/$NAME
 [ -d "$RUN_DIR/trials" ] && { echo "$RUN_DIR/trials exists: pick a new eval name"; exit 1; }
+# shellcheck source=scripts/port/lab_eval_agent.sh
+. scripts/port/lab_eval_agent.sh   # AGENT_KIND, EXT_TOKENS, CAPTURE (+ checks)
 
 case "${LAB_PRESET:-wide}" in
   wide) P_PAR=4; P_EXP_S=3600; P_ITER=200 ;;
@@ -47,6 +54,14 @@ case "${LAB_PRESET:-wide}" in
 esac
 PAR=${LAB_PARALLEL:-$P_PAR}; EXP_S=${LAB_EXP_MAX_SECONDS:-$P_EXP_S}; ITER=${LAB_EXP_MAX_ITER:-$P_ITER}; CMDMIN=${CMD_MINUTES:-30}
 THREADS=${LAB_THREADS:-$(( 20 / PAR ))}
+if [ "${DRY_RUN:-0}" = 1 ]; then
+  echo "eval_lite_lab dry-run: eval $NAME, ckpt $CKPT v$VER, $RUNS runs per task"
+  lab_eval_agent_print
+  echo "  preset ${LAB_PRESET:-wide}: parallel $PAR, ${EXP_S}s / $ITER steps per experiment, $THREADS threads"
+  echo "  POOL_TEMPLATE=${POOL_TEMPLATE:-configs/pool/msl-pool-9b-eval.json} FLEET_TEMPLATE=${FLEET_TEMPLATE:-configs/sandboxhost/msl-fleet-lite-gpu.json}"
+  echo "  EVAL_WALLTIME=${EVAL_WALLTIME:-(computed from the waves)} IN_FLIGHT=${IN_FLIGHT:-all}"
+  exit 0
+fi
 TOTAL_S=${LAB_TOTAL_SECONDS:-41400}; STEPS=${LAB_TOTAL_STEPS:-3000}; VCAP=${LAB_VALIDATE_CAP:-5}
 SEL=${LAB_SELECTOR:-1}; SEL_S=${LAB_SEL_MAX_SECONDS:-900}; SEL_IT=${LAB_SEL_MAX_ITER:-40}; SEL_M=${LAB_SEL_TOP_M:-8}
 AUTO=${LAB_AUTO_SUBMIT:-1}; WARN_S=${LAB_TIME_WARN_SECONDS:-600}; GRACE_S=${LAB_EXP_GRACE_SECONDS:-300}; ISO=${LAB_ISOLATE:-1}; KEEP_MB=${LAB_KEEP_MAX_MB:-2000}
@@ -118,10 +133,12 @@ continuous lab: up to $PAR experiments at once sharing the sandbox (1 GPU), ${EX
   terminal cap $(( CMDMIN * 60 ))s, llm timeout ${LLM_TO}s (0 = 60), condenser 120, 16-char dirs, $THREADS threads per experiment, ${LAB_NUDGES:-2} not-submitted nudges per experiment
   v2 (preset ${LAB_PRESET:-wide}): auto-submit $AUTO, time warning ${WARN_S}s, watchdog grace ${GRACE_S}s, isolation $ISO, keep cap ${KEEP_MB} MB${LAB_TEST_KILLALL:+, TEST broad kill in $LAB_TEST_KILLALL}
 sandboxes: fleet $SPEC/fleet.json ($HOSTS rt_HF hosts x $SLOTS, 1 GPU + 20 CPUs + 220 GB each), $INFLIGHT in flight; walltime $WALL
+agent: $(lab_eval_agent_line)
 EOT
 cat "$SPEC/protocol.txt"
 
 env SANDBOX=hpcsb DISPATCH_LAB=1 DISPATCH_LAB_RECORD=0 DISPATCH_LAB_SCHED=0 LAB_FINAL=best \
+  DISPATCH_AGENT_KIND="$AGENT_KIND" DISPATCH_EXT_TOKENS="$EXT_TOKENS" CAPTURE="$CAPTURE" \
   DISPATCH_ENV_BUILD_MULT="${DISPATCH_ENV_BUILD_MULT:-12}" LAB_CONTINUOUS=1 LAB_SELECTOR="$SEL" LAB_SEL_MAX_SECONDS="$SEL_S" LAB_SEL_MAX_ITER="$SEL_IT" LAB_SEL_TOP_M="$SEL_M" LAB_SEL_NUDGES="${LAB_SEL_NUDGES:-2}" LAB_NUDGES="${LAB_NUDGES:-2}" LAB_PARALLEL="$PAR" LAB_TOTAL_SECONDS="$TOTAL_S" LAB_TOTAL_STEPS="$STEPS" LAB_THREADS="$THREADS" \
   LAB_AUTO_SUBMIT="$AUTO" LAB_TIME_WARN_SECONDS="$WARN_S" LAB_EXP_GRACE_SECONDS="$GRACE_S" LAB_ISOLATE="$ISO" LAB_KEEP_MAX_MB="$KEEP_MB" \
   LAB_SEL_TAGSETS="${LAB_SEL_TAGSETS:-0}" LAB_TEST_KILLALL="${LAB_TEST_KILLALL:-}" \

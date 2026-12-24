@@ -36,8 +36,8 @@ Env:
                       on, src/agents/capture.py) gets them back with logprobs and metadata.msl = {weight_version,
                       weight_version_end, source, floor, upstream, lora_path}: the version this forwarder decided
                       (what the spool records). A request that does not ask gets today's response (ids stripped,
-                      logprobs only if it asked for them). With CAPTURE_DIR set (the shadow spool, kept until C4
-                      passes) the spool record of an asking request is keyed by the response id, so the harness's
+                      logprobs only if it asked for them). With CAPTURE_DIR set (the shadow spool: off by default
+                      on the experience path, deprecated) the spool record of an asking request is keyed by the response id, so the harness's
                       trajectories and the spool join call by call.
     UPSTREAM_HEALTH_PATH (optional, local mode) e.g. /health: the forwarder's own /health then also checks the
                       upstream (cached 5 s) and reports bridge_connected=false while it is down, so the dispatcher
@@ -68,6 +68,9 @@ Inference pool (docs/port/inference-pool.md). Default: one local SGLang at VLLM_
     and leaves "0"), so SGLang reports k in each response's metadata and the record carries it
     (weight_version_source "engine"). A lent engine that restarted serves the base as "0" until the backend replays
     its deltas. The version-file fallback (floor) stays at the pool's version (0): conservative.
+    LoRA pools: the backend never changes the lent engines' base; it loads each adapter version and names the newest
+    one all of them hold in the run's adapter record (lent entry "adapter_record"). Calls to lent engines name that
+    adapter (lora_path) and record its version (weight_version_source "adapter"), docs/port/lora-lending.md.
     Admin routes (SGLang's ADMIN_OPTIONAL endpoints: weight updates, pause, flush, ...) are never forwarded (403),
     whatever the key setup: with a single-key pool ("msl": {"single_key": true}) the injected key would unlock them.
 
@@ -131,8 +134,44 @@ if POOL_SPEC:
 # LoRA pool (spec "msl": {"lora": true}, see src/pool/msl_pool.py): every chat call names the newest adapter that all
 # engines have loaded (<pool>/adapter.json, written by the weight watcher) via SGLang's lora_path, and its record
 # carries that adapter's version (weight_version_source "adapter"): exact, since the request names its weights.
+#
+# Engines LENT to this forwarder's run (FWD_INCLUDE_LENT_TO) in a LoRA pool (docs/port/lora-lending.md) take the
+# run's adapters instead: the backend (miles-tinker, disk-lora sync) has every lent engine load each version, then
+# writes <trainer run>/adapters/current.json {"name", "version", "path"}; lend puts that path on the lent entries as
+# "adapter_record". A call routed to a lent engine names that adapter and records its version (source "adapter");
+# before the backend's first push there is no record and the call runs on the base (the engine's version, 0).
 _POOL_LORA = bool(POOL_SPEC and (_spec.get("msl") or {}).get("lora"))
 _adapter = {"t": 0.0, "rec": None}
+_run_adapter = {"t": 0.0, "rec": None, "path": None}
+
+
+def _run_adapter_record() -> dict | None:
+    """The newest adapter every engine lent to this run holds (the backend's current.json), cached 3 s."""
+    now = time.monotonic()
+    if now - _run_adapter["t"] > 3.0:
+        _run_adapter["t"] = now
+        path = _up.get("adapter_record")
+        try:
+            rec = json.loads(Path(path).read_text()) if path else None
+            if rec is not None and not (isinstance(rec.get("name"), str) and str(rec.get("version", "")).isdigit()):
+                raise ValueError(f"malformed record {rec}")
+            if rec != _run_adapter["rec"] and rec is not None:
+                log(f"run adapter -> {rec.get('name')} (v{rec.get('version')})")
+            _run_adapter["rec"] = rec
+        except FileNotFoundError:
+            _run_adapter["rec"] = None
+        except Exception as e:
+            log(f"run adapter record {path} unreadable ({e}); keeping {(_run_adapter['rec'] or {}).get('name')}")
+    return _run_adapter["rec"]
+
+
+def _call_adapter(base: str) -> dict | None:
+    """The adapter a chat call to engine `base` names: the run's (lent engine) or the pool's (adapter.json)."""
+    if not _POOL_LORA:
+        return None
+    if base in _up.get("lent_engines", ()):
+        return _run_adapter_record()
+    return _pool_adapter()
 
 
 def _pool_adapter() -> dict | None:
@@ -185,7 +224,7 @@ def _is_admin_route(path: str) -> bool:
     return any(p == r or p.startswith(r if r.endswith("/") else r + "/") for r in _ADMIN_ROUTES)
 
 
-_up = {"url": "", "key": "", "t": 0.0, "engines": []}
+_up = {"url": "", "key": "", "t": 0.0, "engines": [], "lent_engines": set(), "adapter_record": None}
 _sticky: dict[str, list] = {}       # trial -> [engine url, last use (monotonic)]
 _inflight: dict[str, int] = {}      # engine url -> calls in flight through this forwarder
 _bad: dict[str, float] = {}         # engine url -> monotonic time until which it is skipped
@@ -193,12 +232,17 @@ _bad: dict[str, float] = {}         # engine url -> monotonic time until which i
 
 def _pool_engines() -> list[str]:
     """Ready engines of fresh, ready nodes (same rule as harnessforge PoolDir.engine_urls): the unlent ones
-    (FWD_INCLUDE_UNLENT) plus those lent to FWD_INCLUDE_LENT_TO with "forward" set."""
+    (FWD_INCLUDE_UNLENT) plus those lent to FWD_INCLUDE_LENT_TO with "forward" set (also noted in
+    _up["lent_engines"], with their run's adapter record in _up["adapter_record"])."""
     try:
         lent = {str(k): v for k, v in (json.loads((_POOL_DIR / "pool.json").read_text()).get("lent") or {}).items()}
     except Exception:
         lent = None   # unreadable mid-write: treat every node as lent to someone else this round
     urls, now = [], time.time()
+    mine: set[str] = set()
+    for ln in (lent or {}).values():
+        if FWD_INCLUDE_LENT_TO and ln.get("to") == FWD_INCLUDE_LENT_TO and ln.get("adapter_record"):
+            _up["adapter_record"] = ln["adapter_record"]
     for f in sorted((_POOL_DIR / "nodes").glob("*.json")):
         try:
             n = json.loads(f.read_text())
@@ -213,7 +257,12 @@ def _pool_engines() -> list[str]:
             use = bool(FWD_INCLUDE_LENT_TO) and ln.get("to") == FWD_INCLUDE_LENT_TO and ln.get("forward") is True
         if not use or n.get("status") != "ready" or now - n.get("updated_at", now) > _NODE_MAX_AGE:
             continue
-        urls += [e["url"].rstrip("/") for e in n.get("engines", []) if e.get("ready")]
+        node_urls = [e["url"].rstrip("/") for e in n.get("engines", []) if e.get("ready")]
+        urls += node_urls
+        if ln is not None:
+            mine.update(node_urls)
+    if lent is not None:
+        _up["lent_engines"] = mine
     return urls
 
 
@@ -728,7 +777,7 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
                 req = json.loads(frame["body"])
                 _apply_request_defaults(req)
                 cap_added = _cap_tokens(req)
-                _adp = _pool_adapter()
+                _adp = _call_adapter(_base)
                 if _adp:
                     req["lora_path"] = _adp["name"]
                 if (EPISODE_BUDGET > 0 or TRIAL_MAX_STEPS > 0 or TRIAL_MAX_SECONDS > 0) and trial != "_untagged":
@@ -763,6 +812,21 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
             r = await client.request(frame["method"], url, content=content, headers=headers)
         finally:
             _inflight[_base] -= 1
+        if _adp and r.status_code == 400 and "never been loaded" in r.text and POOL_SPEC:
+            # LoRA: this engine lacks the named adapter (restarted after the backend's last push; the backend reloads
+            # its resident adapters at its next command): skip it for 60 s, move the trial, retry once elsewhere
+            _bad[_base] = time.monotonic() + 60.0
+            _sticky.pop(trial, None)
+            new_base = _upstream_base(trial)
+            if new_base != _base:
+                log(f"engine {_base} lacks adapter {_adp['name']}; retrying trial={trial} on {new_base}")
+                url = new_base + url[len(_base):]
+                _base = new_base
+                _inflight[_base] = _inflight.get(_base, 0) + 1
+                try:
+                    r = await client.request(frame["method"], url, content=content, headers=headers)
+                finally:
+                    _inflight[_base] -= 1
         if cap_added and r.status_code == 400 and "context length" in r.text:
             # SGLang rejects prompt + max_tokens beyond the context; this close to the limit
             # the remaining room is already below the cap, so send the call without it.
@@ -782,7 +846,7 @@ async def handle(ws, send_lock: asyncio.Lock, frame: dict, client: httpx.AsyncCl
                     ev = _engine_version(resp)
                     extra = {"weight_version_source": "engine" if ev is not None else "floor",
                              "weight_version_floor": [v_start, v_end], "upstream": _base}
-                    if _adp:  # LoRA pool: the engine reports the base (0); the adapter named in the request counts
+                    if _adp:  # LoRA: the engine reports the base (0); the adapter named in the request counts
                         ev = int(_adp["version"])
                         extra.update(weight_version_source="adapter", lora_path=_adp["name"])
                     if ev is not None:

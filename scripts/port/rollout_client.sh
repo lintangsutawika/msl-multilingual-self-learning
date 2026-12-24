@@ -19,7 +19,8 @@
 # docs/port/README.md for the measured costs). Use an rt_HF node's CPUs only if you also want many local sandboxes.
 #
 # Client defaults (override any):
-#   SERVE_LOCAL=0  SANDBOX=hpcsb  CAPTURE=1
+#   SERVE_LOCAL=0  SANDBOX=hpcsb  CAPTURE=1 (the launchers pass CAPTURE explicitly: 0 on the default stack, where the
+#                                            experience service replaces the spool; 1 on the old path)
 #   MSL_VENV / MSL_DOTENV   python env (harbor, httpx, aiohttp) and the .env with the verifier keys; default: this
 #                           checkout's .venv / .env, else those of the main checkout when this is a git worktree
 #   HPCSB_FLEET_SPEC        fleet.json (sandbox fleet on rt_HC hosts; port/sandbox). Unset: all pods on this node

@@ -144,7 +144,10 @@ LAB_SCHED = LAB and os.environ.get("DISPATCH_LAB_SCHED", "1") == "1"
 # LAB_SEL_TOP_M submitted experiments; merge_selection stores the result host-side in runs/<run>/selections/<trial>.json
 # (not an experiment record). Skipped when the record holds fewer than 2 submitted, scored experiments.
 LAB_SEL = LAB_RECORD and LAB_SCHED and os.environ.get("LAB_SELECTOR") == "1"
-# DISPATCH_AGENT_KIND=external (opt-in; docs/agents/EXTERNAL_LAB_AGENT.md): lab trials run the EXTERNAL lab agent
+# DISPATCH_AGENT_KIND=external (docs/agents/EXTERNAL_LAB_AGENT.md): lab trials run the EXTERNAL lab agent. The launchers
+# choose it by default (scripts/port/launch_lab.sh, run_labsel*.sh, eval_lite_lab.sh, eval_full.sh: docs/port/README.md
+# "Defaults and opt-outs") and always pass DISPATCH_AGENT_KIND explicitly; the dispatcher's own fallback for a bare
+# invocation stays installed (the legacy launchers eval_lab.sh / eval_lite_lab_phase.sh and direct rollout.sh use).
 # (src.agents.lab_openhands_agent:LabAgent: the loop on this node, the sandbox driven through Harbor's environment)
 # with the harbor of MSL_EXT_VENV (default ~/msl-ext-venv: harbor 0.22.0 + openhands-sdk/tools 1.62.0 + litellm 1.104+).
 # The LAB_* configuration goes as --ak (lower case, no prefix), the model key as MSL_LLM_API_KEY in harbor's

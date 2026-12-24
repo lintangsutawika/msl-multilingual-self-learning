@@ -1,0 +1,40 @@
+# The 35B (Qwen3.6-35B-A3B, LoRA) labsel run on the new default path (docs/port/lora-lending.md): the c4-B credit
+# settings with the old 35B LoRA recipe (lr 1e-5, no KL); pool configs/pool/msl-pool-q36-lend.json (lent, LoRA).
+# Rank / alpha / layout come from the backend (src/platoon_spool/backend.py LORA_DEFAULTS: r16 a32, TP2 x EP8).
+name: labsel-35b
+credit:
+  estimator: lab
+  options:
+    alpha: 0.5
+    frontier_ref: topk
+    frontier_k: 5
+    normalize: true
+    window: 6
+    min_peers: 2
+    peer_timeout: 10800.0
+    fallback_n: 8
+    reward_split: val
+    validate: true
+    noval_r: -0.1
+    auto_submit_factor: 1.0
+    frontier_bonus: 0.0
+    selector: true
+    sel_weight: 1.0
+    sel_nonom: -0.1
+    score_keys_dir: /groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward/tasks
+    tasks_dir: /groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward/tasks
+    directions_file: /groups/gai51740/aci18914wh/msl/base/metric_directions_dojo_v2.json
+trainer:
+  steps: 20
+  batch_experiences: 49
+  lr: 1.0e-05
+  kl_coef: 0.0
+  max_staleness: 6
+  max_tokens: 131072
+  loss_norm: experiment
+  version_shift: -1
+  wandb_name: 35b-labsel
+experience:
+  prefetch: 4
+  kinds: [experiment, selector]
+  ready: {min_peers: 2, window: 6, peer_timeout: 10800.0}

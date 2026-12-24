@@ -1,11 +1,20 @@
 # Experience service and credit estimators (design)
 
+**Default since `defaults/new-stack`:** `launch_lab.sh` / `run_labsel*.sh` run the experience path with no switch set
+(`TRAINER_BACKEND=platoon`, `DISPATCH_AGENT_KIND=external`, `EXPERIENCE=1`, `CAPTURE=0`), and a run config is
+required (`run_labsel.sh`: `configs/runs/labsel1.yaml`, `credit: lab`; smokes: `configs/runs/labsel-smoke.yaml`).
+Opt-out: `TRAINER_BACKEND=miles` (or `EXPERIENCE=0` for the spool path on platoon, C4 arm A). LoRA pools take the
+default path too (docs/port/lora-lending.md). Deprecated, removed later: `SpoolWorkflow`, the forwarder spool, the `SPOOL_LAB_*` environment
+(docs/port/README.md "Defaults and opt-outs").
+
 Status: design (companion to `EXTERNAL_LAB_AGENT.md` §17). E0, E2 and E3-prep are implemented on branch
 `port/experience` (§9 records what was built and measured). E1, the PeerSource `LabCredit` estimator, was built on
 `port/labcredit-est` and is merged into `port/experience`.
 Architecture: the user's page (https://claude.ai/artifact/DKCh7g6t323rtp9jZb5cdh), figures 1-5.
 
-Naming: miles-tinker = **Trainer**; platoon = **frontend**; the spool becomes the **experience service**.
+Naming: the **Trainer** is one component of two parts: the **trainer algorithm** = platoon (ExperienceWorkflow, credit
+estimators, TrainStep / stale filter, run config) and the **trainer engine** = miles-tinker (Tinker API, Megatron,
+exporter). Older code and logs call them frontend and backend. The spool becomes the **experience service**.
 
 Versions checked in source: platoon 0.6.0 (`~/hf-dev/train/platoon-msl-venv`, with our loss-weights patch), Harbor
 0.22.0 (`~/msl-ext-venv`, same version as the MSL venv). Every platoon / Harbor claim below cites the file it was read in.
@@ -44,7 +53,7 @@ Hub uploader is built this way). **No wrapper and no Harbor patch are needed** f
 | Verifier (task tests, grade.json) | rewards per split, validity, the signed validation scores | credit |
 | Agent + Harbor plugin | steps (exact tokens), the record dict, the outcome status (scored / invalid / error / ...) | reward shaping |
 | Experience service | stores and serves facts: steps, outcomes with their raw facts, claims, leases; readiness only **counts** (≥ min_peers finished peers within ±window versions, or peer_timeout) | any advantage math: it imports no `lab_credit.credit` / `estimator` / `engine` (tested) |
-| Frontend estimators (LabCredit, ContextDistill, group) | all advantage math: R(e) under the rule (split, noval_r, auto-submit factor, copy guard, frontier bonus), peer baseline, frontier, selector advantage, distillation | blocking on peers |
+| Trainer algorithm estimators (LabCredit, ContextDistill, group) | all advantage math: R(e) under the rule (split, noval_r, auto-submit factor, copy guard, frontier bonus), peer baseline, frontier, selector advantage, distillation | blocking on peers |
 
 `PeerSource` (`src/lab_credit/peers.py`) serves facts only: per experiment the record dict, grade.json (verifier rewards per
 split) and the archive's private entries, t, finished, status, kind; peers in experiment-id order; selections. The
@@ -107,7 +116,7 @@ The service stores **raw facts**, never derived rewards. R, peers and A are the 
 | `POST /v1/runs/{run}/experiences/{exp}/end` | agent | `{n_steps, ended_by}`; a count mismatch marks it `capture_gap` (untrainable, as today) |
 | `POST /v1/runs/{run}/experiences/{exp}/outcome` | Harbor plugin | `{status, reason, failure_kind, facts, selection}`; the first write wins, and a later different one is refused with 409 |
 | `POST /v1/runs/{run}/take` | ExperienceWorkflow | `{consumer, policy_version, n, kinds, prefer_kinds, wait_s, lease_s}` → up to n **manifests** (claim_many), oldest first by first-call `ts` (`prefer_kinds` ranks a kind first). Long-polls up to `wait_s`. Each claim is a **lease** |
-| `POST /v1/runs/{run}/renew`, `/release`, `/consumed` | ExperienceWorkflow | heartbeat for all of a consumer's leases; return unconsumed claims to ready (a restarted frontend); mark claims consumed (a durable checkpoint covers them) |
+| `POST /v1/runs/{run}/renew`, `/release`, `/consumed` | ExperienceWorkflow | heartbeat for all of a consumer's leases; return unconsumed claims to ready (a restarted trainer algorithm); mark claims consumed (a durable checkpoint covers them) |
 | `GET /v1/runs/{run}/credited/{exp}`, `/metrics` | estimators, launchers | the credit log; pipeline metrics (§3.9) |
 | `GET /v1/runs/{run}/experiences?task=&kind=&status=&finished_before=` | estimators, analysis | metadata + outcome facts, no tokens |
 | `GET /v1/runs/{run}/experiences/{exp}` (`?tokens=1`) | analysis, OPCD builder | one experience, tokens optional |
@@ -198,7 +207,7 @@ Behind one interface (`src/experience/store.py` `Storage`); `SqliteStore` implem
   - One writer keeps SQLite safe on `/groups`.
   - Tokens are >95% of the bytes and mostly repeated prompt prefixes, which deltas + zstd remove. A whole-experience
     read is sequential.
-  - Kept as files, not BLOBs, so the frontend can read them directly from the shared filesystem (§3.8).
+  - Kept as files, not BLOBs, so the trainer algorithm can read them directly from the shared filesystem (§3.8).
 
 ### 3.8 Platoon side: `ExperienceWorkflow` (implemented)
 - It subclasses `GroupRolloutWorkflow` and overrides `arun_episode` and `arun_episode_single`, which `members.py` names
@@ -209,7 +218,7 @@ Behind one interface (`src/experience/store.py` `Storage`); `SqliteStore` implem
     under their leases.
 - **Manifests:** a claim returns the ids, task, kind, `t`, versions, an outcome summary (status, reward, finished_at)
   and the payload file with `[seq, offset, length]` frames. Token data takes one of two paths:
-  - On `/groups`, the frontend reads the frames itself (`payload.read_frames`).
+  - On `/groups`, the trainer algorithm reads the frames itself (`payload.read_frames`).
   - Otherwise (`shared_payload: false`) it streams them through `GET .../experiences/{exp}?tokens=1`.
 - **Conversion** (`build_result`):
   - The steps are sorted by ts. Segments that today's `seg_ok` drops (unaligned, over `max_tokens`, or stale at the
@@ -226,7 +235,7 @@ Behind one interface (`src/experience/store.py` `Storage`); `SqliteStore` implem
   2. A watcher tails `checkpoints.jsonl` and marks each durable row's experiences consumed.
   3. A group that ends untrained (no settle) is added when it returns.
   4. A heartbeat renews the consumer's leases. A lease that expires returns to ready.
-  5. A restarted frontend marks the resumed checkpoint's settled set consumed (`load_state`) and releases its other old
+  5. A restarted trainer algorithm marks the resumed checkpoint's settled set consumed (`load_state`) and releases its other old
      claims before its first draw.
 
   So each experience trains once. Those after the last durable checkpoint train again only because the resume rolled
@@ -240,7 +249,7 @@ Behind one interface (`src/experience/store.py` `Storage`); `SqliteStore` implem
   - `publish_model_binding` → `PUT policy_version`, and every take carries the version. The service's stale
     pre-filter, the workflow's segment drop and platoon's `stale_filter: datum` (own versions) then all judge
     `policy_version − eff_version(min weight_version) > max_staleness` on the same numbers.
-- **Frontend → Trainer:** unchanged (Tinker `forward_backward` / `optim_step`, same node).
+- **Trainer algorithm → trainer engine:** unchanged (Tinker `forward_backward` / `optim_step`, same node).
 
 ### 3.10 Run config (stage 1, implemented): settings out of the environment
 
@@ -250,13 +259,13 @@ The new path reads one file, `configs/runs/<name>.yaml` (`src/experience/runconf
   critic_only_steps, checkpoint_every, W&B;
 - `experience`: store, run, consumer, prefetch, kinds, prefer_kinds, lease_s, ready.
 
-The launcher (`launch_lab.sh` with `EXPERIENCE=1 RUN_CONFIG=...`) fills in the service url, the run and the token
+The launcher (`launch_lab.sh`, `EXPERIENCE=1` by default, `RUN_CONFIG=...` required) fills in the service url, the run and the token
 **file path**, then writes the resolved copy to `<trainer run>/run-config.yaml` and `<rollout run>/run-config.yaml`.
 
 - `src/experience/frontend.py --config` builds the trainer settings and `credit_options` from the file alone.
 - `LabCreditEstimator` and `ExperienceWorkflow` read no `SPOOL_*` variable. `ServicePeerSource` no longer reads
   `SPOOL_NOW`; replays pin its clock with `set_clock`.
-- A `SPOOL_LAB_*` variable beside a config is refused (exit 78). The launcher strips them from the backend job.
+- A `SPOOL_LAB_*` variable beside a config is refused (exit 78). The launcher strips them from the Trainer job.
 - `options_from_env` and `runconfig.from_env` remain only as converters for old runs and the parity scripts.
 - `configs/runs/c4-B.yaml` equals `run_labsel.sh`'s environment: identical `credit_options` (tested). Rerunning the 4
   smoke parity replays with options built from it is exact on all 4.
@@ -265,25 +274,25 @@ Environment variables that remain on the new path:
 
 | Variable | Where | Why |
 |---|---|---|
-| `RUN_CONFIG`, `EXPERIENCE=1`, `TRAINER_BACKEND=platoon`, `DISPATCH_AGENT_KIND=external`, `NAME` | launcher | which run and path |
+| `RUN_CONFIG`, `NAME` (`EXPERIENCE=1`, `TRAINER_BACKEND=platoon`, `DISPATCH_AGENT_KIND=external`, `CAPTURE=0` are the defaults) | launcher | which run and path |
 | `POOL_SPEC`, `HPCSB_FLEET_SPEC`, `QUEUE`, `PROJECT`, `WALLTIME`, `AUTO_STOP`, `POOL_WAIT`, `EXPERIENCE_STORE` / `_PY` / `_WALLTIME` / `_WAIT` | launcher | services and jobs (stage 2) |
 | `LAB_*` (agent and lab knobs), `DISPATCH_*` (dispatcher) | client job | rollout side, stage 2 |
 | `DISPATCH_EXPERIENCE_URL` / `_RUN` / `_TOKEN_FILE` / `_LAB_ENV` | client job → harbor | set by the launcher from the resolved config |
 | `SPOOL_*` inside `<rollout run>/experience-lab-env.json` | Harbor plugin | outcome decisions (paths, reward split / validation for peer-eligibility); a file the launcher derives from the config; stage 2 |
-| `KL_COEF`, `NUM_ROLLOUT`, `GLOBAL_BATCH_SIZE`, `ROLLOUT_BATCH_SIZE` | backend job | set by the launcher from the config: the Trainer's KL penalty and log lines |
-| `ROLLOUT_JSON`, `TRAINER_DIR`, `BACKEND_RUN_ID`, `MSL_REPO`, `FRONTEND_CMD` | backend job | job wiring |
-| `PLATOON_EXPERIMENT_NORM` | frontend → platoon | the loss patch's switch, set by the frontend from `trainer.loss_norm` |
-| `TINKER_BASE_URL`, `TINKER_API_KEY`, `HF_HUB_OFFLINE`, `PYTHONPATH` (zstandard deps) | frontend → platoon | process wiring |
+| `KL_COEF`, `NUM_ROLLOUT`, `GLOBAL_BATCH_SIZE`, `ROLLOUT_BATCH_SIZE` | Trainer job | set by the launcher from the config: the Trainer's KL penalty and log lines |
+| `ROLLOUT_JSON`, `TRAINER_DIR`, `BACKEND_RUN_ID`, `MSL_REPO`, `FRONTEND_CMD` | Trainer job | job wiring |
+| `PLATOON_EXPERIMENT_NORM` | trainer algorithm → platoon | the loss patch's switch, set by the trainer algorithm from `trainer.loss_norm` |
+| `TINKER_BASE_URL`, `TINKER_API_KEY`, `HF_HUB_OFFLINE`, `PYTHONPATH` (zstandard deps) | trainer algorithm → platoon | process wiring |
 | `MSL_LLM_API_KEY` | agent | a secret: never in a file or on a command line |
 
 Stage 2 (after C4) moves `LAB_*` / `DISPATCH_*` into the same file and deletes the legacy `SPOOL_*` modes.
 
-### 3.9 Instrumentation (service, frontend, Trainer)
+### 3.9 Instrumentation (service, trainer algorithm, trainer engine)
 
 | Metric | Where |
 |---|---|
 | experiments finished per hour; finished → ready; ready → claimed; ready-queue length over time (sampled every 60 s); claims, re-claims | service: `GET /v1/runs/{run}/metrics` (`src/experience/metrics.py`) |
-| claim round trip; claims per round trip; staleness histogram of claimed segments; fraction dropped as stale; zero-advantage action-token share; per-group rows / tokens / verdict | frontend: `<platoon log>/experience_pipeline.jsonl` + `experience/*` stats |
+| claim round trip; claims per round trip; staleness histogram of claimed segments; fraction dropped as stale; zero-advantage action-token share; per-group rows / tokens / verdict | trainer algorithm: `<platoon log>/experience_pipeline.jsonl` + `experience/*` stats |
 | Trainer busy fraction per step = (`actor_train_time` + `kl_ref/time_s`) / wall between optimizer steps | `<trainer>/backend/tinker/perf.jsonl` |
 | weight-push pause per step on the lent engines; agent call latency during pushes vs not | `Timer update_weights start/end` in `gateway.head.log`; call `ts` / `latency_s` in the trial ATIF |
 
@@ -309,9 +318,10 @@ Two sources implement it:
   `accum_raw` → `experiment_reward` (score keys and metric directions from the run's lab env). On the E0 c3plat1
   store it gives the same (A, case) as `LabRunSource` for every experiment at 3 clocks (tested).
 
-The frontend builds `credit_options` with `options_from_env(<run lab env>, max_staleness = train.max_staleness)` and
+The trainer algorithm builds `credit_options` with `options_from_env(<run lab env>, max_staleness = train.max_staleness)` and
 `source = service_source(url, run, token_file)`. `src.credit.engine_lab:EngineLabCredit` (today's engine over the
-trial dirs, wrapped as an estimator) remains as `EXPERIENCE_CREDIT=engine`.
+trial dirs, wrapped as an estimator) remains as `credit: {estimator: engine}` in the run config (formerly
+`EXPERIENCE_CREDIT=engine`).
 
 ### 4.1 Options (`credit_options`) ↔ today's env
 
@@ -470,7 +480,7 @@ trial dirs, wrapped as an estimator) remains as `EXPERIENCE_CREDIT=engine`.
 | Store, payload codec, service, clients | `src/experience/{store,payload,service,client,metrics,admin}.py`, `scripts/experience/service.pbs` | `tests/experience/test_store.py` (10): payload exactness (zstd, zlib), idempotent + concurrent ingest (24 writers), SIGKILL durability + truncation, single-writer lock, lab ready rule = `accum_advantages` on random runs, leases (claim / expire / release / consume), HTTP auth (per-run tokens, peer_runs scoping, 0600 files) |
 | Outcomes, plugin, stream, ingest | `src/experience/{outcomes,harbor_plugin,stream,ingest}.py`; `lab_credit.engine.trial_facts` / `selector_facts` (refactor; tests/accum + labsel 124 passed); `src/agents/capture.py` (sink listeners), `lab_openhands_agent.py` (`--ak experience_*`) | `test_plugin_stream.py` (5, ext venv): stream round trip, service down never blocks, plain outcomes, backfill from the trial dir, **plugin statuses = `experiments()` / `selector_eligible()` on c3plat1** |
 | ExperienceWorkflow, estimators | `src/experience/workflow.py`, `src/credit/{fixed,engine_lab}.py` | `test_workflow.py` (3): datums = `segment_datum` (unaligned + stale drops), handshake refusal, crash + resume exactly once |
-| Frontend, launcher, dispatcher | `src/experience/frontend.py`, `launch_lab.sh EXPERIENCE=1`, `dispatch.py` `DISPATCH_EXPERIENCE_*` | `platoon config validate` ok (credit resolved) |
+| Trainer algorithm, launcher, dispatcher | `src/experience/frontend.py`, `launch_lab.sh EXPERIENCE=1`, `dispatch.py` `DISPATCH_EXPERIENCE_*` | `platoon config validate` ok (credit resolved) |
 | E0 parity | `scripts/experience/e0_parity.py` | c3plat1: 4 polls, **227/227 datums byte-equal, PASS**; accum1 (C1's polls 10, 40, 80; 16,156 outcomes ingested, 152,903 steps of the 2,404 claimed experiments): **13,385/13,385 datums byte-equal, PASS** (1 h 43 min, 130 GB RSS); store 1.6 GB |
 | E1 merge + facts-only refactor | `port/labcredit-est` → `port/experience`; one `PeerSource` (facts only), `RewardShaper` in the estimator, `ServicePeerSource`, counting readiness | E1's 4 labsel smokes rerun: **parity exact on all 4** (claim pass equal on every experience and token, as before the refactor); estimator over the service = over the run files on c3plat1; sandbox venv 168 passed, platoon venv 65 passed |
 | E1 accum1 parity on the facts-only source | `scripts/port/parity_est.py` (assign timeout off for replays: E1's own accum1 jobs 3245102/3245103 died after ~3 min on platoon's 120 s `assign_timeout_seconds` while the source built its first view of 16k trials; not OOM, not walltime) | see the table below |
@@ -481,12 +491,12 @@ trial dirs, wrapped as an estimator) remains as `EXPERIENCE_CREDIT=engine`.
 ### E3 / C4 plan (prepared, not launched)
 
 `scripts/experience/c4_arm.sh A|B start` runs 20 Trainer steps of labsel (9B, `LAB_MIXED=0`, seed 1219). Both arms
-use the same Trainer, frontend settings, tasks and credit settings; only the data path differs.
+use the same Trainer, trainer algorithm settings, tasks and credit settings; only the data path differs.
 
 | | Arm A (today) | Arm B (experience path) |
 |---|---|---|
 | Agent / tokens | installed lab agent → forwarder spool | external LabAgent → experience service (stream + Harbor plugin) |
-| Frontend | `SpoolWorkflow` + `src/lab_credit` at claim | `ExperienceWorkflow` + `LabCreditEstimator` over `ServicePeerSource` |
+| Trainer algorithm | `SpoolWorkflow` + `src/lab_credit` at claim | `ExperienceWorkflow` + `LabCreditEstimator` over `ServicePeerSource` |
 | Batch | 128 segments / step | 49 experiences / step (≈ 128 rows) |
 | GPU | pool `msl-pool-c4-A` (1 rt_HF, 8 × TP1, lent to the Trainer) + Trainer job (1 rt_HF) | the same, `msl-pool-c4-B` |
 | CPU | fleet `msl-fleet-c4-A` (4 rt_HC × 12 sandboxes) + client (1 rt_HC) | the same + the service (1 rt_HC) |
@@ -537,7 +547,7 @@ Path A is E1's today's-path output, `e1_today_{accum1,labsel}.json`. Results are
 
 Instrumentation:
 - **Service:** finished → ready p50 25 s (p90 52 s); ready → claimed p50 74 s; the ready queue peaked at 24.
-- **Frontend:** claim round trip p50 0.09 s (p90 4.1 s, long polls); 1.8 claims per round trip; 0% dropped as stale;
+- **Trainer algorithm:** claim round trip p50 0.09 s (p90 4.1 s, long polls); 1.8 claims per round trip; 0% dropped as stale;
   11.5% zero-advantage action tokens.
 - **Trainer:** busy fraction 0.83 per step.
 - **Weight pushes:** pause p50 12.1 s (max 15.9 s). Agent call latency during a push was p50 1.7 s (p90 12.3 s),
@@ -616,7 +626,7 @@ learning. As expected at lr 2e-6, 20 steps moves no reward trend beyond noise. N
 - **Trainer busy fraction:** p50 0.79 (B) vs 0.75 (A).
 - **Weight-push pause:** p50 10.5 s (B) vs 10.6 s (A). Agent call latency during a push was p50 9.3 s, against 1.1 s
   outside pushes (B, 54k calls).
-- **Arm B frontend:**
+- **Arm B trainer algorithm:**
   - claim round trip p50 9.2 s (long polls while the queue was empty);
   - finished → claimed p50 0.7 s;
   - 0% dropped as stale;

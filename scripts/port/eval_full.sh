@@ -17,6 +17,10 @@
 # FLEET_TEMPLATE (spec templates: the 9B eval pool / fleet), LLM_TIMEOUT (default: the pool template's msl.llm_timeout, else 60).
 # Qwen3.8-27B base: POOL_TEMPLATE=configs/pool/msl-pool-27b-eval.json (1 node x 8 TP1, model-card sampling, think-split
 #   chat template; see the spec _comment), e.g. POOL_TEMPLATE=configs/pool/msl-pool-27b-eval.json scripts/port/eval_full.sh full-base-27b base 0
+# Agent: DISPATCH_AGENT_KIND=external (default: the external Harbor LabAgent, one experiment per round + the final pick,
+# as the installed runner does today) with token capture off (DISPATCH_EXT_TOKENS=off) and no forwarder spool (CAPTURE=0);
+# DISPATCH_AGENT_KIND=installed: the in-sandbox lab runner (the old default; CAPTURE then defaults to 1 as before).
+# DRY_RUN=1: print the resolved settings and exit (no spec files, no qsub).
 # Output: /groups/gai51740/aci18914wh/msl/runs/<eval name>/{trials,spool,validate,spec}; score with
 #   python3 ~/wbq/lab/fullscore.py <eval name> [<eval name> ...]
 set -euo pipefail
@@ -30,6 +34,14 @@ RUN_DIR=/groups/gai51740/aci18914wh/msl/runs/$NAME
 [[ "$NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "bad eval name $NAME"; exit 2; }
 if [ "$CKPT" != base ]; then [ -f "$CKPT/config.json" ] || { echo "no HF checkpoint at $CKPT"; exit 2; }; fi
 if qstat -u "$USER" -f 2>/dev/null | grep -q "Job_Name = evf-$NAME\$"; then echo "an eval job evf-$NAME is already queued/running"; exit 1; fi
+# shellcheck source=scripts/port/lab_eval_agent.sh
+. scripts/port/lab_eval_agent.sh   # AGENT_KIND, EXT_TOKENS, CAPTURE (+ checks)
+if [ "${DRY_RUN:-0}" = 1 ]; then
+  echo "eval_full dry-run: eval $NAME, ckpt $CKPT v$VER, $ROUNDS rounds per task, tiers ${TIERS:-low,medium,high}"
+  lab_eval_agent_print
+  echo "  POOL_TEMPLATE=${POOL_TEMPLATE:-configs/pool/msl-pool-9b-eval.json} EVAL_WALLTIME=${EVAL_WALLTIME:-14:00:00}"
+  exit 0
+fi
 
 TASKS=$(python3 - "$TL/tiers.json" "${TIERS:-low,medium,high}" "${EVAL_TASKS:-}" <<'PY'
 import json, sys
@@ -70,9 +82,10 @@ tr , "\\n" <<< "$TASKS" > "$SPEC/tasks.txt"   # the scorer (fullscore.py) counts
 # LLM_TIMEOUT is set (the 27B's long thinking calls exceed 60 s; a timed-out call is retried from scratch).
 LLM_TO=${LLM_TIMEOUT:-$(python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("msl") or {}).get("llm_timeout", 0))' "$SPEC/pool.json")}
 [ "$CKPT" = base ] && CKPT_LOG="base ($(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["policy"]["path"])' "$SPEC/pool.json"))" || CKPT_LOG=$CKPT
-echo "$(date) eval $NAME: $CKPT_LOG as v$VER, $NT tasks x $ROUNDS rounds, $INFLIGHT in flight on $HOSTS hosts x $SLOTS, walltime $WALL, llm timeout ${LLM_TO}s (0 = agent default 60)"
+echo "$(date) eval $NAME: $CKPT_LOG as v$VER, $NT tasks x $ROUNDS rounds, $INFLIGHT in flight on $HOSTS hosts x $SLOTS, walltime $WALL, llm timeout ${LLM_TO}s (0 = agent default 60); agent: $(lab_eval_agent_line)"
 
 env SANDBOX=hpcsb DISPATCH_LAB=1 LAB_FINAL=best LAB_K="${LAB_K:-4}" LAB_M="${LAB_M:-4}" \
+  DISPATCH_AGENT_KIND="$AGENT_KIND" DISPATCH_EXT_TOKENS="$EXT_TOKENS" CAPTURE="$CAPTURE" \
   LAB_EXP_MAX_ITER="${LAB_EXP_MAX_ITER:-200}" LAB_EXP_MAX_SECONDS="${LAB_EXP_MAX_SECONDS:-3600}" LAB_MEMORY_MB="${LAB_MEMORY_MB:-16384}" \
   LAB_REQUIRE_HYPOTHESIS="${LAB_REQUIRE_HYPOTHESIS:-1}" LAB_DIR_CODE_LEN="${LAB_DIR_CODE_LEN:-16}" \
   LAB_DIRECTIONS="${DIRECTIONS:-$TL/metric_directions.json}" RUN_NAME="$NAME" DISPATCH_STOP_AFTER_VALIDATES=0 \

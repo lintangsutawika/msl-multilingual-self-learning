@@ -1,8 +1,8 @@
 #!/bin/bash
 # E3 / C4 A/B (docs/agents/EXPERIENCE_AND_CREDIT.md §6): 20 Trainer steps of labsel on the same Trainer (miles-tinker,
-# platoon frontend), same tasks, seed and credit settings; arms differ only in the data path:
-#   A  today: installed lab agent -> forwarder spool -> SpoolWorkflow (+ src/lab_credit at claim time)
-#   B  new:   external LabAgent -> experience service -> ExperienceWorkflow + credit estimator (EXPERIENCE_CREDIT,
+# trainer algorithm (platoon)), same tasks, seed and credit settings; arms differ only in the data path:
+#   A  old:   installed lab agent -> forwarder spool -> SpoolWorkflow (+ src/lab_credit at claim time)
+#   B  new (the default stack since defaults/new-stack): external LabAgent -> experience service -> ExperienceWorkflow + credit estimator (EXPERIENCE_CREDIT,
 #             default lab = LabCreditEstimator over the service; engine = todays engine as an estimator)
 #   scripts/experience/c4_arm.sh A|B start|status|stop [--services]
 # Batch: A trains GLOBAL_BATCH_SIZE segments per step (128, labsel's); B trains trainer.batch_experiences of
@@ -24,7 +24,8 @@ if [ "$ARM" = A ]; then
   export GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-128}" ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-128}"
 else
   # arm B's settings (credit, trainer, experience) are its run config; arm A keeps today's environment
-  export NAME="${NAME:-c4-B}" DISPATCH_AGENT_KIND=external EXPERIENCE=1 RUN_CONFIG="${RUN_CONFIG:-$PWD/configs/runs/c4-B.yaml}"
+  # (CAPTURE=1: the shadow spool arm B ran with; the default stack has it off)
+  export NAME="${NAME:-c4-B}" DISPATCH_AGENT_KIND=external EXPERIENCE=1 RUN_CONFIG="${RUN_CONFIG:-$PWD/configs/runs/c4-B.yaml}" CAPTURE="${CAPTURE:-1}"
 fi
 export WANDB_EXP_NAME="${WANDB_EXP_NAME:-9b-${NAME}-labsel-20steps}"
 exec scripts/port/run_labsel.sh "$@"

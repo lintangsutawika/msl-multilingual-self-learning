@@ -55,6 +55,10 @@ class ExperienceClient:
     def set_version(self, version: int) -> dict:
         return self._call("PUT", f"/v1/runs/{self.run}/policy_version", json={"version": int(version)})
 
+    def ready_count(self, consumer: str, policy_version: int | None = None) -> int:
+        params = {"consumer": consumer, **({"policy_version": int(policy_version)} if policy_version is not None else {})}
+        return int(self._call("GET", f"/v1/runs/{self.run}/ready", params=params)["ready"])
+
     def open(self, exp: str, **meta) -> dict:
         return self._call("POST", f"/v1/runs/{self.run}/experiences", json={"exp_id": exp, **meta})
 
@@ -126,6 +130,9 @@ class LocalClient:
     def set_version(self, version: int) -> dict:
         self.store.set_version(self.run, version)
         return self.store.run_view(self.run)
+
+    def ready_count(self, consumer: str, policy_version: int | None = None) -> int:
+        return len(self.store.ready(self.run, consumer, policy_version=policy_version))
 
     def open(self, exp: str, **meta) -> dict:
         return self.store.open_exp(self.run, exp, meta)
