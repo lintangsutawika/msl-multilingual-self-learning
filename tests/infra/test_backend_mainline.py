@@ -67,7 +67,7 @@ def _expected_from_mslkl(args: list[str], lora: bool) -> list[str]:
     j = i + 1
     while j < len(args) and not args[j].startswith("--"):
         j += 1
-    args = args[:i + 1] + [SINK] + args[j:]
+    args = args[:i + 1] + [SINK, "--rollout-num-gpus", "1"] + args[j:]
     args = _drop(args, "--rollout-external", 0)
     if not lora:
         args = _drop(args, "--ref-load")        # mainline loads the HF base (GPU-validated case full9b_no_ref_load)

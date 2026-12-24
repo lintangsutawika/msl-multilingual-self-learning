@@ -115,8 +115,13 @@ def serve_args(run: TrainerRun, *, port: int, addrs: list[str] | None = None) ->
     for k, v in sg.items():
         args += [f"--sglang-{k}", str(v)]
     # msl-kl takes a --rollout-external switch; mainline derives it from the addresses (and refuses the switch)
+    engines = run.engine_addrs() if addrs is None else addrs
     args += [*(["--rollout-external"] if g.get("rollout_external_flag", True) else []),
-             "--rollout-external-engine-addrs", *(run.engine_addrs() if addrs is None else addrs)]
+             "--rollout-external-engine-addrs", *engines]
+    if not g.get("rollout_external_flag", True):
+        # mainline sizes its (external) SGLang model group from --rollout-num-gpus, as its external-rollout e2e test
+        # passes it; msl-kl derives it from the address list and refuses another value
+        args += ["--rollout-num-gpus", str(len(engines))]
     if sync == "disk-delta":
         args += ["--update-weight-transfer-mode", "disk-delta",
                  "--update-weight-disk-dir", str(run.paths.delta_dir),
