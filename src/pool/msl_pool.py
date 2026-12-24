@@ -1,7 +1,7 @@
-"""MSL inference pool: harnessforge.pool (N batch-job nodes of SGLang TP1 engines behind one
+"""MSL inference pool: src.infra.pool (N batch-job nodes of SGLang TP1 engines behind one
 sglang-router on node 0) with MSL's API-key handling and integer weight versions.
 
-The pool code is harnessforge's, vendored unmodified in third_party/harnessforge (see SOURCE there).
+The pool code is MSL's own (src/infra/pool, from harnessforge's pool; docs/port/infra-ownership.md).
 This module only adds:
 
   * auth: fresh per-start keys in <state_root>/.keys/<pool_id>/{api_key,admin_api_key} (umask 077,
@@ -49,14 +49,13 @@ from pathlib import Path
 from typing import Any
 
 REPO = Path(__file__).resolve().parents[2]
-HF_SRC = Path(os.environ.get("HARNESSFORGE_SRC", REPO / "third_party" / "harnessforge" / "src"))
-if str(HF_SRC) not in sys.path:
-    sys.path.insert(0, str(HF_SRC))
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
 
-from harnessforge.contracts import PolicyRef  # noqa: E402
-from harnessforge.pool import SGLangPool, from_config, http as hf_http  # noqa: E402
-from harnessforge.pool.sglang import PoolError, policy_to_dict  # noqa: E402
-from harnessforge.pool.state import PoolDir  # noqa: E402
+from src.infra.contracts import PolicyRef  # noqa: E402
+from src.infra.pool import SGLangPool, from_config, http as hf_http  # noqa: E402
+from src.infra.pool.pool import PoolError, policy_to_dict  # noqa: E402
+from src.infra.pool.state import PoolDir  # noqa: E402
 
 KEYED_LAUNCH = REPO / "src" / "pool" / "keyed_launch.py"
 ADMIN_PATHS = ("/update_weights_from_disk", "/update_weights_from_tensor", "/update_weights_from_distributed",
@@ -79,7 +78,7 @@ def read_spec(path: str | Path) -> dict[str, Any]:
     if not str(cfg.get("pool_id", "")).startswith("msl-"):
         raise SystemExit(f"{path}: pool_id must start with 'msl-' (got {cfg.get('pool_id')!r})")
     if not cfg.get("state_root"):
-        raise SystemExit(f"{path}: state_root is required (MSL pools never use harnessforge's default root)")
+        raise SystemExit(f"{path}: state_root is required (MSL pools never use the pool code's default root)")
     return cfg
 
 
@@ -88,7 +87,7 @@ def pool_dir(cfg: dict[str, Any]) -> PoolDir:
 
 
 def key_dir(cfg: dict[str, Any]) -> Path:
-    """Outside the pool dir: harnessforge moves a stopped pool's dir aside on the next start()."""
+    """Outside the pool dir: the pool controller moves a stopped pool's dir aside on the next start()."""
     return Path(cfg["state_root"]).expanduser() / ".keys" / cfg["pool_id"]
 
 
@@ -110,7 +109,7 @@ _AUTH: dict[str, str] = {}
 
 
 def _install_auth(cfg: dict[str, Any]) -> None:
-    """Make harnessforge's control calls (load / status / unlend) authenticate: every request without an
+    """Make the pool controller's control calls (load / status / unlend) authenticate: every request without an
     Authorization header gets the API key, admin routes get the admin key. Patched at module level, so
     SGLangPool's http.post_json / get_json / ok calls pick it up."""
     kd = key_dir(cfg)
@@ -152,7 +151,7 @@ def _make_keys(cfg: dict[str, Any]) -> None:
 
 
 def build_config(cfg: dict[str, Any]) -> dict[str, Any]:
-    """harnessforge config dict: the spec + MSL's keyed engine/router commands (container python)."""
+    """Pool config dict (src.infra.pool.from_config): the spec + MSL's keyed engine/router commands (container python)."""
     out = dict(cfg)
     py = cfg.get("python", "python3")
     kd = str(key_dir(cfg))
@@ -162,8 +161,8 @@ def build_config(cfg: dict[str, Any]) -> dict[str, Any]:
                          "router-keyed" if msl.get("router_api_key") else "router"]
     out.pop("msl", None)
     # The miles SIFs drop the host's PYTHONPATH (their %environment rebuilds it), so the node agent would
-    # not find harnessforge; the *ENV_ prefix sets it inside the container, where it is appended to.
-    out["job_env"] = {"APPTAINERENV_PYTHONPATH": str(HF_SRC), "SINGULARITYENV_PYTHONPATH": str(HF_SRC),
+    # not find the repo (src.infra.pool.agent); the *ENV_ prefix sets it inside the container, where it is appended to.
+    out["job_env"] = {"APPTAINERENV_PYTHONPATH": str(REPO), "SINGULARITYENV_PYTHONPATH": str(REPO),
                       **(cfg.get("job_env") or {})}
     return out
 
@@ -226,7 +225,7 @@ def load(cfg: dict[str, Any], hf_dir: str, version: int, *, drain: bool = True, 
          extra_files: list[str | Path] = ()) -> dict[str, Any]:
     """Swap every engine to hf_dir as weight_version=str(version), then write the floor.
 
-    Same bookkeeping as harnessforge SGLangPool.load (pool.json records the target policy first, so an engine
+    Same bookkeeping as SGLangPool.load (pool.json records the target policy first, so an engine
     that restarts mid-swap comes up on it; each engine verified via /model_info; history entry; status
     degraded + PoolError on a partial failure). stagger=True first swaps ONE engine per node, then the rest:
     the first read pulls the checkpoint from /groups into the node's page cache and the other engines load
@@ -418,7 +417,7 @@ def start(cfg: dict[str, Any], *, wait: bool = True, from_latest: str | None = N
         raise PoolError(f"pool {cfg['pool_id']!r} already exists at {d.dir} (stop it first)")
     if _int_version(cfg["policy"]["id"]) is None:
         raise SystemExit("policy.id must be the integer weight version (base = \"0\")")
-    for b in cfg.get("binds") or []:   # the empty dir masked over the SIF's /root (see harnessforge docs)
+    for b in cfg.get("binds") or []:   # the empty dir masked over the SIF's /root (see docs/port/inference-pool.md)
         src = b.split(":", 1)[0]
         if src.endswith(".emptyroot"):
             Path(src).mkdir(parents=True, exist_ok=True)
@@ -514,7 +513,7 @@ def main(argv: list[str] | None = None) -> int:
             if a.json:
                 print(json.dumps(h, indent=1))
             else:
-                from harnessforge.pool.__main__ import _summary
+                from src.infra.pool.summary import _summary
                 print(_summary(h))
                 print(f"floor weight_version file: {floor_file(cfg)} = "
                       f"{floor_file(cfg).read_text().strip() if floor_file(cfg).exists() else '-'}")

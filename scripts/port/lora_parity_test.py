@@ -18,7 +18,7 @@ RUN = "msl-backend-lora-b"
 CTRL_PY = os.environ.get("POOL_PYTHON", "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python")
 PLATOON_PY = os.environ.get("PLATOON_PY", "/home/aci18914wh/hf-dev/train/platoon-msl-venv/bin/python")
 MILES_SRC = os.environ.get("MILES_TINKER_SRC", "/home/aci18914wh/hf-dev/train/miles-tinker-msl-lora")
-sys.path[:0] = [str(REPO / "src/pool"), str(REPO / "third_party/harnessforge/src")]
+sys.path[:0] = [str(REPO / "src/pool"), str(REPO)]
 import msl_lend  # noqa: E402
 import msl_pool as mp  # noqa: E402
 

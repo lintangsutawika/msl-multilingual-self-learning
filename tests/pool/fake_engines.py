@@ -127,7 +127,7 @@ def make_pool(tmp: Path, *, nodes: int = 2, single_key: bool = True, features=("
     """An MSL pool spec + pool dir with `nodes` nodes of one fake engine each. Returns (cfg, spec_path, engines).
     lora: a LoRA pool ("msl": {"lora": true}) whose engines report these LoRA server args."""
     import msl_pool as mp
-    from harnessforge.pool import from_config
+    from src.infra.pool import from_config
 
     base = tmp / "base-model"
     base.mkdir(parents=True, exist_ok=True)

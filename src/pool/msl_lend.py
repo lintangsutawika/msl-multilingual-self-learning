@@ -1,7 +1,7 @@
 """Lend MSL pool nodes to a trainer that drives their engines itself (the miles-tinker backend in external mode,
 TRAINER_BACKEND=platoon; docs/port/platoon-lend.md).
 
-harnessforge's SGLangPool.lend / unlend (vendored in third_party/harnessforge, node agents with the "lend" feature) do the
+SGLangPool.lend / unlend (src/infra/pool, node agents with the "lend" feature) do the
 pool side: the lent engines leave the router, load() and the weight watcher skip them, and a lent engine that dies is
 restarted by its node agent on the policy file only (never on the pool's policy), else held down. This module adds MSL's
 parts, the same steps as harnessforge.train.external.lend_for_run / unlend_for_run, with MSL's keys:
@@ -38,8 +38,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 import msl_pool as mp
-from harnessforge.pool import http as hf_http
-from harnessforge.pool.sglang import PoolError
+from src.infra.pool import http as hf_http
+from src.infra.pool.pool import PoolError
 
 UNSET_VERSIONS = ("default", None)
 
