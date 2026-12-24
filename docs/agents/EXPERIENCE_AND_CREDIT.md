@@ -19,6 +19,22 @@ exporter). Older code and logs call them frontend and backend. The spool becomes
 Versions checked in source: platoon 0.6.0 (`~/hf-dev/train/platoon-msl-venv`, with our loss-weights patch), Harbor
 0.22.0 (`~/msl-ext-venv`, same version as the MSL venv). Every platoon / Harbor claim below cites the file it was read in.
 
+## 0. Terminology (task groups, branch `feature/task-groups`)
+
+These terms are used everywhere (code, configs, docs, logs):
+
+| Term | Meaning | Config |
+|---|---|---|
+| **episode** | one agent trajectory: an experiment, or a selector run | — |
+| **group** | the episodes of ONE task produced together: wave *n* of the task's G slots (§3.11) | — |
+| **group size** G | episodes per group: the dispatcher runs G concurrent slots per active task = ⌈G / K⌉ lab visits of K parallel experiments (deep: K = 2, so G = 4 is 2 visits) | `dispatch.group_size` (4) |
+| **batch** B | groups per training step (platoon's `train.batch_size` counts groups): B = 32 × G = 4 = 128 episodes per step | `trainer.batch_groups` (32) |
+
+A group that is handed out in parts (its first ready members at close, a late member later) is one group; each part
+is one platoon group (one draw, a "unit"), so B counts units. An ungrouped experience (G = 1, every selector run) is a
+unit of one, exactly as before. `trainer.batch_experiences: N` is deprecated and reads as `dispatch.group_size: 1`,
+`trainer.batch_groups: N` (today's behaviour) with a warning; it is refused beside either new key.
+
 Three decided pieces:
 1. A separate, durable, always-on **experience service** (option (a)); platoon is one of its clients.
 2. **LabCredit** as a platoon credit estimator.
@@ -253,11 +269,13 @@ Behind one interface (`src/experience/store.py` `Storage`); `SqliteStore` implem
 
 ### 3.10 Run config (stage 1, implemented): settings out of the environment
 
-The new path reads one file, `configs/runs/<name>.yaml` (`src/experience/runconfig.py`). It has three sections:
+The new path reads one file, `configs/runs/<name>.yaml` (`src/experience/runconfig.py`). It has four sections:
+- `dispatch`: group_size (G), waves_per_visit, visit_parallel (§3.11);
 - `credit`: the estimator and its options;
-- `trainer`: steps, batch_experiences, lr, kl_coef, max_staleness, max_tokens, loss_norm, version_shift,
-  critic_only_steps, checkpoint_every, W&B;
-- `experience`: store, run, consumer, prefetch, kinds, prefer_kinds, lease_s, ready.
+- `trainer`: steps, batch_groups (B; `batch_experiences` is deprecated, §0), lr, kl_coef, max_staleness, max_tokens,
+  loss_norm, version_shift, critic_only_steps, checkpoint_every, W&B;
+- `experience`: store, run, consumer, prefetch, kinds, prefer_kinds, lease_s, ready (min_peers, window, peer_timeout;
+  group_min_finished, straggler_grace_s, group_max_s).
 
 The launcher (`launch_lab.sh`, `EXPERIENCE=1` by default, `RUN_CONFIG=...` required) fills in the service url, the run and the token
 **file path**, then writes the resolved copy to `<trainer run>/run-config.yaml` and `<rollout run>/run-config.yaml`.
@@ -286,6 +304,73 @@ Environment variables that remain on the new path:
 | `MSL_LLM_API_KEY` | agent | a secret: never in a file or on a command line |
 
 Stage 2 (after C4) moves `LAB_*` / `DISPATCH_*` into the same file and deletes the legacy `SPOOL_*` modes.
+
+### 3.11 Task groups (branch `feature/task-groups`)
+
+**Shape: continuous visits with position-based waves** (user's decision, 2026-12-23).
+- An active task runs G **slots**: ⌈G / K⌉ concurrent lab visits of K parallel experiments each (K =
+  `dispatch.visit_parallel`, else `LAB_PARALLEL`, else the preset's: deep 2, wide 4; default deep). All slots share the
+  task's lab record store (appends are locked, `src/agents/record_store.py`).
+- Each slot runs its experiments back to back: when one ends, the slot starts its next at once, reading the shared
+  record as today. Slots are not synchronized.
+- **Group n of the task = the n-th experiment of each of its G slots (a wave).** Groups overlap in time; there is no
+  barrier between waves. After `dispatch.waves_per_visit` waves (2) a slot is done; when a visit's slots are done its
+  selector runs; when all slots are done the next task takes the task's place (`src/rollout/task_groups.py`
+  `GroupScheduler`; the active set and GPU-pool oversampling as the LabScheduler's).
+- Every episode records its place: the dispatcher passes `--ak group=… wave=… slot=… visit=…` to the LabAgent, which
+  puts them in its experience stream's open (the store's `episode` column) and in its trajectories (`extra.episode`, the
+  root's `extra.lab.episode`); the dispatcher also registers each member with the service (authoritative).
+
+**Readiness (facts only; `src/experience/groups.py`, the store's `tick_groups`).** With m = `ready.group_min_finished`:
+1. A group **closes** at the first of: m of its G experiments finished trainable (scored outcome, steps captured without a
+   gap); every member ended (none can finish any more); `ready.group_max_s` after it opened (the hard cap, 10800 s = the
+   150-min episode cap + margin). The close time is computed from the facts (the m-th finish), not from when the rule ran.
+2. At close the group is **ready** if it holds ≥ min(2, m) trainable finished members (for the cap: "close with what
+   finished, provided at least 2 did"), else it is **dropped** (never handed out). Its first unit is those members; a
+   member that finishes within the grace is handed out later as a further unit of the same group.
+3. From the close, the members still running get `ready.straggler_grace_s` (1800 s). Any still running then (or whose
+   outcome is stamped after that deadline) is a **straggler**: the service names it in `GET group_actions`; the
+   dispatcher SIGTERMs its trial (`timeout` relays it: Harbor stops the sandbox), retracts any record it wrote into the
+   task's lab record (`RecordStore.retract`; the agent of a cancelled trial appends none, this covers a record appended
+   just before the cancel), acknowledges (`POST members/{exp}/cancelled`), and the slot moves on to its next wave. A
+   straggler is never handed out, never a peer (`_peer_pool`, `ServicePeerSource.peers`), and logged per task.
+4. A slot that reaches wave n after group n closed skips it (registered as a `skipped` member, which counts as ended).
+
+Ungrouped experiences (G = 1, selectors) keep the run's ready policy (`lab_peers`), so a run without groups is handed
+out exactly as before (tested: same manifests, same order; and the C4 arm B replay, §9).
+
+**Selectors** run one per visit as today and are **their own single-member units** with their own rule (`A_sel`), not
+group members (decided as the cleaner option: a selector cannot finish before the waves it judges, so attaching it to a
+closed group would only add a late unit with a different advantage rule; its readiness, claim and credit stay exactly
+today's).
+
+**API** (run token): `POST /v1/runs/{run}/groups` `{grp, task, size, opened_at, meta}`; `POST …/groups/{grp}/members`
+`{exp, wave, slot, visit, launched_at, state: running|skipped}`; `POST …/members/{exp}/ended` `{at, exit}`;
+`POST …/members/{exp}/cancelled`; `GET …/group_actions` → `{cancel: [stragglers], open: [groups]}`;
+`GET …/groups[/{grp}]` (members with wave / slot / visit / state, `fill_s`, `start_spread_s`, close reason, kept).
+`take` returns a group unit as `{unit, group, task, kind: "group", members: [manifest], group_info}`.
+
+**Trainer algorithm.** `ExperienceWorkflow` claims whole units: platoon's `workflow_config.group_size` stays 1 (one draw
+= one unit; the service gives the members), each member is converted alone (rows equal the ungrouped path's) and its
+result carries `experience_id` / `experience_group` for the estimator; settle marks every member consumed at the next
+durable checkpoint.
+
+**Credit (`LabCreditEstimator`, §4.5).** Each member's peer baseline is the group's mean over its finished members as of
+the take (itself included; stragglers never), plus, with `credit.options.lifelong_peers` (default on), the task's other
+finished experiments within ±window (today's peers, `window` = max_staleness by default) that are not of this group.
+Case `group` / `group+lifelong`. The frontier term is unchanged; selector members keep `A_sel`.
+
+**Metrics.** Service `GET metrics` → `groups`: group fill time (open → close), group size at close (members kept),
+start-time spread within a group, close reasons, dropped groups, stragglers cancelled (total and per task). Trainer
+algorithm: `experience/group/{fill_s,size_at_close,start_spread_s,stragglers,unit_members}` and
+`credit/lab/group/{baseline_members,lifelong_peers,baseline,unit_members}`; one `experience_pipeline.jsonl` line per unit
+with each member's wave / slot / visit / reward.
+
+**Config keys** (defaults): `dispatch.group_size: 4`, `dispatch.waves_per_visit: 2`, `dispatch.visit_parallel: null`,
+`trainer.batch_groups: 32`, `experience.ready.group_min_finished: 3`, `experience.ready.straggler_grace_s: 1800`,
+`experience.ready.group_max_s: 10800`, `credit.options.lifelong_peers: true`. The launcher passes the dispatcher
+`DISPATCH_GROUP_SIZE`, `DISPATCH_GROUP_WAVES`, `DISPATCH_VISIT_PARALLEL` (`runconfig.dispatch_env`) and the service run
+its `group_options` (`runconfig.service_run_config`; absent for G = 1).
 
 ### 3.9 Instrumentation (service, trainer algorithm, trainer engine)
 
@@ -342,6 +427,7 @@ trial dirs, wrapped as an estimator) remains as `credit: {estimator: engine}` in
 | `copy_guard` | implicit (`validate` on: sha or val+test equal; off: sha or test equal) | `auto` (today's); `sha` / `off` |
 | `score_keys_dir`, `directions_file` | `SCORE_KEYS_DIR`, `METRIC_DIRECTIONS` | required with `validate` |
 | `request_timeout_s` | — | 30 (`assign_timeout_seconds` = 4 × it) |
+| `lifelong_peers` | — (task groups) | true: a group member's baseline also averages the task's same-window episodes |
 
 `check(options, ctx)`:
 - validates ranges (today's `LabConfig.check`);
@@ -386,6 +472,14 @@ trial dirs, wrapped as an estimator) remains as `credit: {estimator: engine}` in
   This is the size of the claim-time vs settle-time difference. It is reported, not gated.
 - Gate: pass 1 has 0 differences; pass 2 is reported. labsel (alpha 0.5, topk 5, normalize, selector) is replayed the same way
   on `labsel-smoke1`, so the selector branch is covered.
+
+### 4.5 Task groups
+A unit of a task group (§3.11) is one CreditGroup whose members are the group's episodes (each member's result carries
+its `experience_id` and `experience_group`). `assign` credits each member: experiment → `group_advantage` (R(e) − mean R
+over the group's finished members as of the take, + lifelong peers when on; frontier and combination as in §4.2);
+selector → `A_sel`. The frozen state stays per experience (`{exp: [A, case]}`); `settle` freezes every member. The
+facts-only boundary holds: the service gives the group's membership and finish facts (`GET groups/{grp}`,
+`PeerSource.group`), the estimator does all the math. An ungrouped experience takes the unchanged §4.2 path.
 
 ## 5. OPCD as a platoon estimator (`ContextDistill`)
 
