@@ -46,7 +46,14 @@ def describe(L: C.Launch) -> list[str]:
                 c = RC.load(L.run_config)
                 t, opt = c["trainer"], c["credit"]["options"]
                 lines.append(f"  credit: {c['credit']['estimator']} ({RC.estimator_ref(c)})")
-                lines.append(f"  trainer: steps {t['steps']}, batch_experiences {t['batch_experiences']}, lr {t['lr']}, "
+                d = c["dispatch"]
+                lab = RC.lab_settings(L.env)
+                lines.append(f"  groups: group_size {d['group_size']} ({RC.visits_per_group(c, L.env)} visits x "
+                             f"{RC.visit_parallel(c, L.env)}), ready {RC.group_options(c) or 'per experience (lab_peers)'}")
+                lines.append(f"  lab: preset {lab.get('LAB_PRESET')}, experiments {lab.get('LAB_EXP_MAX_SECONDS')}s / "
+                             f"{lab.get('LAB_EXP_MAX_ITER')} steps, {lab.get('LAB_THREADS')} threads; a visit's budget "
+                             f"{lab.get('LAB_TOTAL_SECONDS') or 41400}s / {lab.get('LAB_TOTAL_STEPS') or 3000} steps")
+                lines.append(f"  trainer: steps {t['steps']}, batch_groups {t['batch_groups']}, lr {t['lr']}, "
                              f"kl_coef {t['kl_coef']}, max_staleness {t['max_staleness']}, loss_norm {t['loss_norm']}, "
                              f"version_shift {t['version_shift']}, max_tokens {t['max_tokens']}, "
                              f"min_ready {RC.min_ready(c)}")

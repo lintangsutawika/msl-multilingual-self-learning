@@ -74,8 +74,7 @@ HELPER = "/installed-agent/lab_sandbox.py"
 # file editor anyway), not the image's python3 (3.9 in some task images). MSL_LAB_PURE=1: no OpenHands import.
 HELPER_PY = "/opt/openhands-sdk-venv/bin/python"
 LOGS = "/logs/agent"
-PRESETS = {"wide": {"LAB_PARALLEL": "4", "LAB_EXP_MAX_SECONDS": "3600", "LAB_EXP_MAX_ITER": "200"},
-           "deep": {"LAB_PARALLEL": "2", "LAB_EXP_MAX_SECONDS": "9000", "LAB_EXP_MAX_ITER": "500"}}
+from .lab_presets import PRESETS  # noqa: E402  (wide / deep; one table for the agent, dispatcher and launcher)
 PLAIN_KEYS = ("CONDENSER_MAX_EVENTS", "CONDENSER_KEEP_FIRST", "TERMINAL_MAX_TIMEOUT", "LLM_TIMEOUT", "LLM_TEMPERATURE",
               "MAX_ITERATIONS")
 ZERO_IS_DEFAULT = ("LLM_TIMEOUT", "CONDENSER_MAX_EVENTS", "TERMINAL_MAX_TIMEOUT", "MAX_ITERATIONS", "LLM_TEMPERATURE")
@@ -425,7 +424,8 @@ class LabRun:
 
         st = ExperienceStream(self.agent.experience, self.session,
                               {"task": self.agent.task, "kind": kind, "t": self.agent.t,
-                               "record_ids": sorted(self.agent.snapshot_ids), "agent": "msl-lab-openhands"})
+                               "record_ids": sorted(self.agent.snapshot_ids), "agent": "msl-lab-openhands",
+                               **(self.agent.episode or {})})
         sink.listeners.append(st.on_call)
         return st
 
@@ -609,7 +609,8 @@ class LabRun:
         with self._lock:
             self.convs.append(entry)
         conv_box = {"conv": None}
-        extra = {"dir": d, "session": sess, "t": self.agent.t, "trial": self.trial}
+        extra = {"dir": d, "session": sess, "t": self.agent.t, "trial": self.trial,
+                 **({"episode": self.agent.episode} if self.agent.episode else {})}
         sink = CallSink(tag, require_ids=self.tokens,
                         on_call=lambda n: (n % CHECKPOINT_EVERY == 0) and self.write_conv(tag, "experiment", sink,
                                                                                          conv_box["conv"], extra))
@@ -893,6 +894,7 @@ class LabRun:
                "final": self.final, "selection": self.selection, "fatal": self.fatal,
                "exec": self.bridge.stats.summary(), "host": self.agent.host_usage(),
                "tito": self.tito_stats if self.tito else None,
+               "episode": self.agent.episode,   # task groups: {group, wave, slot, visit}
                "crashes": ({"total": self.crash_guard.total, "streak": self.crash_guard.streak,
                             "gave_up": self.crash_guard.give_up} if getattr(self, "crash_guard", None) else None)}
         try:
@@ -933,7 +935,8 @@ class LabAgent(BaseAgent):
     def __init__(self, logs_dir: Path, model_name: str | None = None, *args, base_url: str | None = None,
                  api_key_env: str = "MSL_LLM_API_KEY", record_store: str | None = None, session: str | None = None,
                  task: str | None = None, experience_url: str | None = None, experience_run: str | None = None,
-                 experience_token_file: str | None = None, **kwargs):
+                 experience_token_file: str | None = None, group: str | None = None, wave=None, slot=None, visit=None,
+                 **kwargs):
         base_keys = {"logger", "mcp_servers", "skills_dir", "extra_env", "load_trajectory", "environment_logs_dir"}
         base_kw = {k: kwargs.pop(k) for k in list(kwargs) if k in base_keys}
         for k in list(kwargs):  # harbor-internal kwargs we do not use
@@ -971,6 +974,11 @@ class LabAgent(BaseAgent):
         # trials/ dir and the records' `trial`, as the in-sandbox runner's URL did), else Harbor's trial dir name.
         self.session = session or Path(logs_dir).parent.name
         self.trial = self.session
+        # Task groups (docs/agents/EXPERIENCE_AND_CREDIT.md §3.11; the dispatcher's --ak group / wave / slot / visit):
+        # where this episode belongs, in its experience stream and its trajectories. None outside groups.
+        self.episode = None if not group else {
+            "group": str(group), **{k: (int(v) if v not in (None, "") else None)
+                                    for k, v in (("wave", wave), ("slot", slot), ("visit", visit))}}
         # The record store's task key: --ak task (the dispatcher's), else the task dir of Harbor's trial config (the
         # trial dir name is the task name cut to 32 characters: a plain `harbor run` would key the store by it).
         self._task_given = bool(task)

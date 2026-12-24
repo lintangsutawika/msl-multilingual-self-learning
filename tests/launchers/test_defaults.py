@@ -53,7 +53,7 @@ def test_labsel_defaults_to_the_new_stack(env):
     assert "miles-tinker engine + platoon algorithm" in out and "src.experience.frontend" in out
     if "credit: lab" in out:  # the run config parsed (EXPERIENCE_PY present)
         assert "LabCreditEstimator" in out and "loss_norm experiment" in out and "version_shift -1" in out
-        assert "batch_experiences 35" in out and "kl_coef 0.01" in out and "max_staleness 6" in out
+        assert "batch_groups 32" in out and "group_size 4 (2 visits x 2)" in out and "lab: preset deep, experiments 9000s / 500 steps, 2 threads" in out and "kl_coef 0.01" in out and "max_staleness 6" in out
     assert out.rstrip().endswith("dry-run: OK")
 
 

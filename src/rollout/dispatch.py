@@ -159,6 +159,15 @@ EXTERNAL = LAB and os.environ.get("DISPATCH_AGENT_KIND", "installed") == "extern
 EXT_VENV = Path(os.environ.get("MSL_EXT_VENV") or Path.home() / "msl-ext-venv")
 EXT_AGENT = "src.agents.lab_openhands_agent:LabAgent"
 SEL_MARK = "sel"
+# Task groups (docs/agents/EXPERIENCE_AND_CREDIT.md §3.11, src/rollout/task_groups.py): DISPATCH_GROUP_SIZE=G > 1 (the
+# launcher sets it from the run config's dispatch.group_size) replaces the LabScheduler with the GroupScheduler: each
+# active task runs G slots (ceil(G / K) lab visits of K = LAB_PARALLEL experiments, the preset's), each slot starting
+# experiments back to back while its visit's lab budget (LAB_TOTAL_SECONDS / LAB_TOTAL_STEPS, as the lab) allows;
+# group n = the n-th experiment of every slot (a wave), registered with the experience service, which closes it (m of
+# G) and names its stragglers; the dispatcher cancels those and retracts their records. Once a task's visits have
+# ended, the next task takes its place. G = 1 (or unset): today's scheduling, no groups.
+GROUP_SIZE = max(1, int(os.environ.get("DISPATCH_GROUP_SIZE") or 1))
+GROUPS = LAB_SCHED and GROUP_SIZE > 1
 
 
 def is_selector(trial: str) -> bool:
@@ -328,7 +337,8 @@ def host_grader(task: str, trial: str, tdir: Path, meta: dict, run_dir: Path, so
     return f"val={sock}@8080", f"{ep / 'pod' / 'endpoint'}:/etc/msl-validate/endpoint"
 
 
-def launch(task: str, trial: str, ep: dict, a, logs: Path, selector: bool = False) -> subprocess.Popen:
+def launch(task: str, trial: str, ep: dict, a, logs: Path, selector: bool = False,
+           member: dict | None = None) -> subprocess.Popen:
     # SAIL: the agent calls the public Modal relay. hpc-sandbox: the pod reaches the local forwarder as the upstream
     # "llm" (HPCSB_UPSTREAMS = llm=<unix socket>@<port>), so AGENT_URL is http://llm:<port>.
     base = f"{(ep['AGENT_URL'] if HPCSB else ep['RELAY_URL']).rstrip('/')}/sessions/{trial}/v1"
@@ -372,7 +382,7 @@ def launch(task: str, trial: str, ep: dict, a, logs: Path, selector: bool = Fals
         log(f"{trial}: record snapshot t={n}" + (" (selector)" if selector else ""))
     mounts = ["--mounts", json.dumps(mlist)] if mlist else []
     if EXTERNAL:
-        return launch_external(task, trial, ep, a, logs, selector, tdir, penv, env, mounts, base)
+        return launch_external(task, trial, ep, a, logs, selector, tdir, penv, env, mounts, base, member)
     cmd = [
         HARBOR, "run",
         "-p", str(tdir),
@@ -426,11 +436,15 @@ def experience_args() -> list[str]:
             "--pk", f"token_file={tok}", "--pk", "mode=lab", *(["--pk", f"lab_env={lab_env}"] if lab_env else [])]
 
 
-def external_cmd(task: str, trial: str, ep: dict, a, selector: bool, tdir: Path, penv: dict, mounts: list) -> list[str]:
-    """The `harbor run` of one external-agent lab trial (DISPATCH_AGENT_KIND=external). Pure (tests)."""
+def external_cmd(task: str, trial: str, ep: dict, a, selector: bool, tdir: Path, penv: dict, mounts: list,
+                 member: dict | None = None) -> list[str]:
+    """The `harbor run` of one external-agent lab trial (DISPATCH_AGENT_KIND=external). Pure (tests). member: a task
+    group member's {group, wave, slot, visit} (recorded in its experience stream and trajectories)."""
     cont = penv.get("LAB_CONTINUOUS") == "1"
     mode = "selector" if selector else ("lab" if cont else "experiment")
-    ak = [x for k in LAB_AE if penv.get(k) and k not in ("LAB_CONTINUOUS",)
+    # a task group member's experience budget is its visit's (cut to what the visit has left): it replaces the preset's
+    own = {"LAB_EXP_MAX_ITER", "LAB_EXP_MAX_SECONDS"} if (member or {}).get("exp_max_iter") is not None else set()
+    ak = [x for k in LAB_AE if penv.get(k) and k not in ("LAB_CONTINUOUS",) and k not in own
           for x in ("--ak", f"{k[4:].lower()}={penv[k]}")]
     tok = os.environ.get("DISPATCH_EXT_TOKENS")
     return [
@@ -451,6 +465,8 @@ def external_cmd(task: str, trial: str, ep: dict, a, selector: bool, tdir: Path,
         *(["--ak", f"terminal_max_timeout={a.terminal_max_timeout}"] if a.terminal_max_timeout else []),
         *(["--ak", f"llm_timeout={a.llm_timeout}"] if a.llm_timeout else []),
         *experience_args(),
+        *[x for k in ("group", "wave", "slot", "visit", "exp_max_iter", "exp_max_seconds")
+          if (member or {}).get(k) is not None for x in ("--ak", f"{k}={member[k]}")],
         "--override-memory-mb", str(int(penv.get("LAB_MEMORY_MB", "16384"))),
         *(["--override-cpus", penv["LAB_CPUS"]] if penv.get("LAB_CPUS") else []),
         "-e", HPCSB_ENV if HPCSB else "sail.harbor:SailboxEnvironment",
@@ -473,8 +489,8 @@ def tito_tokenizer() -> str:
         raise SystemExit("LAB_TITO=1 needs LAB_TITO_TOKENIZER (or a POOL_SPEC with policy.path)")
 
 
-def launch_external(task, trial, ep, a, logs, selector, tdir, penv, env, mounts, base) -> subprocess.Popen:
-    cmd = external_cmd(task, trial, ep, a, selector, tdir, penv, mounts)
+def launch_external(task, trial, ep, a, logs, selector, tdir, penv, env, mounts, base, member=None) -> subprocess.Popen:
+    cmd = external_cmd(task, trial, ep, a, selector, tdir, penv, mounts, member)
     env = dict(env)
     env["MSL_LLM_API_KEY"] = ep["RELAY_SECRET"]  # never on the command line
     env["VIRTUAL_ENV"] = str(EXT_VENV)
@@ -806,6 +822,33 @@ def main() -> int:
             + (f"; a selector per visit (top {os.environ.get('LAB_SEL_TOP_M') or 8}, "
                f"{os.environ.get('LAB_SEL_MAX_ITER') or 40} steps, {os.environ.get('LAB_SEL_MAX_SECONDS') or 900}s)" if LAB_SEL else ""))
 
+    gsched = link = None
+    registered: set[str] = set()          # task groups registered with the service
+    closed_groups: set[str] = set()       # groups registered before a poll that the poll no longer lists as open
+    member_of: dict[str, dict] = {}       # trial -> its {group, wave, slot, visit}
+    cancelling: dict[str, float] = {}     # straggler trial -> when it was sent SIGTERM
+    stragglers: set[str] = set()
+    if GROUPS:
+        if not EXTERNAL or not os.environ.get("DISPATCH_EXPERIENCE_URL"):
+            log("DISPATCH_GROUP_SIZE > 1 needs the external agent (DISPATCH_AGENT_KIND=external) and the experience "
+                "service (DISPATCH_EXPERIENCE_URL): the service closes the groups and names their stragglers")
+            return 1
+        from src.agents.lab_presets import preset_env
+        from src.rollout.task_groups import GroupScheduler, ServiceLink, lab_budget, retract_records
+        lab_env = preset_env(os.environ, None if os.environ.get("LAB_PRESET") else "deep")
+        k_par = int(lab_env["LAB_PARALLEL"])
+        budget = lab_budget(dict(os.environ))
+        frac = float(os.environ.get("LAB_GPU_TASK_FRAC", "0.4"))
+        gsched = GroupScheduler(tasks, a.max_concurrent, GROUP_SIZE, k_par, budget, gpu_tasks=pools.gpu_tasks,
+                                gpu_frac=frac if pools.gpu_tasks and frac > 0 else None)
+        link = ServiceLink(os.environ["DISPATCH_EXPERIENCE_URL"], os.environ["DISPATCH_EXPERIENCE_RUN"],
+                           os.environ["DISPATCH_EXPERIENCE_TOKEN_FILE"])
+        sched = None
+        log(f"task groups: G={GROUP_SIZE} slots per active task = {gsched.V} visit(s) x {k_par} parallel (preset "
+            f"{lab_env.get('LAB_PRESET')}); {gsched.n_active} active tasks ({a.max_concurrent} in flight); a visit's lab "
+            f"budget {budget['total_seconds']:.0f}s / {budget['total_steps']} steps, experiments up to "
+            f"{budget['exp_seconds']:.0f}s / {budget['exp_iter']} steps; group n = the n-th experiment of each slot"
+            + ("; a selector per visit" if LAB_SEL else ""))
     selq = SelectorQueue()  # tasks whose visit ended -> one selector trial once the visit's experiments finished
     n_sel = [0]
 
@@ -897,17 +940,39 @@ def main() -> int:
         held = time.time() < hold_until
         # Pick this batch first (accum-perf: the launches then run concurrently, DISPATCH_LAUNCH_THREADS); picks of the
         # batch count toward each pool's cap and each task's in-flight count. Selectors (labsel) go first when due.
-        picks: list[tuple[str, str, bool]] = []  # (task, trial, selector)
+        if link is not None:   # task groups: the service's open groups and the stragglers to cancel
+            try:
+                known = set(registered)           # registered before this poll: a group registered later is open
+                act = link.group_actions()
+                closed_groups |= known - set(act.get("open") or [])
+                for x in act.get("cancel") or []:
+                    if x in running and x not in cancelling:
+                        if running[x].poll() is None:
+                            running[x].send_signal(signal.SIGTERM)  # `timeout` relays it: harbor stops the sandbox
+                        cancelling[x] = time.time()
+                        stragglers.add(x)
+                        log(f"straggler {x} (group {(member_of.get(x) or {}).get('group')}): cancelling its trial")
+                    elif x not in running and x not in stragglers:   # it had exited already: acknowledge
+                        stragglers.add(x)
+                        retract_records(a.run_dir / "records", x.split("__")[0], x, log)
+                        link.member_cancelled(x, time.time())
+            except Exception as e:  # noqa: BLE001 - the next tick polls again
+                log(f"group actions: {type(e).__name__}: {e}")
+            for x, t0 in list(cancelling.items()):
+                if x in running and running[x].poll() is None and time.time() - t0 > grace + 240:
+                    log(f"straggler {x}: still running {time.time() - t0:.0f}s after SIGTERM: kill")
+                    running[x].kill()
+        picks: list[tuple[str, str, bool, dict | None]] = []  # (task, trial, selector, group member)
         while not paused and not held and not exhausted and len(running) + len(picks) < a.max_concurrent:
             if batch and len(picks) >= batch:
                 break
-            sel = False
-            if sched is not None:
+            sel, member = False, None
+            if sched is not None or gsched is not None:
                 ri = running_in()
-                for tk0, _tr0, s0 in picks:
+                for tk0, _tr0, s0, *_ in picks:
                     ri[pools.pool(tk0, s0)] += 1
                 if LAB_SEL:
-                    ret = sched.pop_retired()
+                    ret = (sched or gsched).pop_retired()
                     for tk, trs in ret:
                         log(f"selector for {tk}: waiting for its visit's {len(trs)} experiment(s) to finish")
                     selq.add(ret)
@@ -919,9 +984,40 @@ def main() -> int:
                         continue
                     n_sel[0] += 1
                     nxt, sel = (tk, f"{tk}__{datetime.now().strftime('%m%d%H%M%S')}{SEL_MARK}{n_sel[0]}"), True
+                elif gsched is not None:   # task groups: the next free slot's wave
+                    slot = plan = None
+                    for s0, p0 in gsched.free_slots(time.time(), ok=lambda t: pools.room(pools.pool(t), ri)):
+                        gid = gsched.group_id(s0)
+                        if gid in closed_groups:
+                            gsched.skip(s0)   # its wave's group closed before this slot got there
+                            try:
+                                link.add_member(gid, f"{gid}.skip{s0.index}", s0.wave - 1, s0.index, s0.visit,
+                                                time.time(), state="skipped")
+                            except Exception as e:  # noqa: BLE001
+                                log(f"group {gid}: skip of slot {s0.index} not registered: {e}")
+                            log(f"slot {s0.task}/{s0.index} skips wave {s0.wave - 1} (group {gid} closed)")
+                            continue
+                        slot, plan = s0, p0
+                        break
+                    if slot is None:
+                        break
+                    tk = slot.task
+                    n_lab[0] += 1
+                    nxt = (tk, f"{tk}__{datetime.now().strftime('%m%d%H%M%S')}x{n_lab[0]}")
+                    member = gsched.start(slot, nxt[1], plan)
+                    t_reg = time.time()
+                    try:
+                        if member["group"] not in registered:
+                            link.register_group(member["group"], tk, GROUP_SIZE, t_reg,
+                                                {"visits": gsched.V, "lab_parallel": gsched.K, "wave": member["wave"]})
+                            registered.add(member["group"])
+                        link.add_member(member["group"], nxt[1], member["wave"], member["slot"], member["visit"], t_reg)
+                    except Exception as e:  # noqa: BLE001 - the trial still runs; the service sees it ungrouped
+                        log(f"GROUP REGISTRATION FAILED {nxt[1]} -> {member['group']}: {type(e).__name__}: {e}")
+                    member_of[nxt[1]] = member
                 else:
                     ibt = inflight_by_task()
-                    for tk0, _tr0, s0 in picks:
+                    for tk0, _tr0, s0, *_ in picks:
                         if not s0:
                             ibt[tk0] = ibt.get(tk0, 0) + 1
                     tk = sched.pick(ibt, time.time(), ok=lambda t: pools.room(pools.pool(t), ri))
@@ -935,14 +1031,20 @@ def main() -> int:
             if nxt is None:
                 exhausted = True
                 break
-            picks.append((nxt[0], nxt[1], sel))
+            picks.append((nxt[0], nxt[1], sel, member))
             if a.fast_fail_run and fast_fails >= a.fast_fail_run:
                 break
+        if gsched is not None:   # slots whose visit's budget ended skip the later waves (a group never waits for them)
+            for gid, s0, w in gsched.pop_skips():
+                try:
+                    link.add_member(gid, f"{gid}.skip{s0.index}", w, s0.index, s0.visit, time.time(), state="skipped")
+                except Exception as e:  # noqa: BLE001
+                    log(f"group {gid}: skip of slot {s0.index} not registered: {e}")
 
         def launch_one(pick):
-            task, trial, selector = pick
+            task, trial, selector, member = pick
             try:
-                p = launch(task, trial, ep, a, logs, selector=selector)
+                p = launch(task, trial, ep, a, logs, selector=selector, member=member)
             except Exception as e:  # e.g. the record snapshot or the host grader failed: a failed trial, not a dead dispatcher
                 log(f"LAUNCH ERROR {trial}: {type(e).__name__}: {e}")
                 stop_helpers(trial)
@@ -952,7 +1054,7 @@ def main() -> int:
             launched = list(launcher.map(launch_one, picks))
         else:
             launched = [launch_one(x) for x in picks]
-        for (task, trial, selector), (p, t_start) in zip(picks, launched):
+        for (task, trial, selector, _member), (p, t_start) in zip(picks, launched):
             pool_of[trial] = pools.pool(task, selector)
             n_pool[pool_of[trial]] += 1
             running[trial] = p
@@ -971,6 +1073,26 @@ def main() -> int:
                                                                             if infra else ""))
                 del running[trial]
                 pool_of.pop(trial, None)
+                straggler = trial in stragglers
+                if member_of.pop(trial, None) is not None:   # a task group member: its slot moves on
+                    try:
+                        link.member_ended(trial, time.time(), p.returncode)
+                        if straggler:   # cancelled: out of the record, acknowledged; never trained, never a peer
+                            cancelling.pop(trial, None)
+                            retract_records(a.run_dir / "records", trial.split("__")[0], trial, log)
+                            link.member_cancelled(trial, time.time())
+                    except Exception as e:  # noqa: BLE001
+                        log(f"group member {trial}: end not reported: {type(e).__name__}: {e}")
+                    calls = 0
+                    try:
+                        calls = link.n_steps(trial)
+                    except Exception:  # noqa: BLE001 - counted as the lab counts an experiment without calls
+                        pass
+                    gsched.ended(trial, calls)
+                if straggler:
+                    n_done += 1
+                    stop_helpers(trial)
+                    continue   # cancelled on purpose: no index, not a launch failure
                 if LAB_RECORD and EXTERNAL:
                     index_external(trial, a, is_selector(trial))
                 elif LAB_RECORD and is_selector(trial):

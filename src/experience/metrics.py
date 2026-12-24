@@ -62,4 +62,39 @@ def run_metrics(store, run: str) -> dict:
     return {"run": run, "policy_version": store.run_view(run)["policy_version"], "experiences_by_status": by_status,
             "finished_per_hour": [{"hour": h * 3600, "n": n} for h, n in sorted(per_hour.items())],
             "finished_to_ready_s": _q(f2r), "ready_to_claimed_s": _q(r2c), "claims": claims,
-            "reclaimed": reclaimed, "queue": queue}
+            "reclaimed": reclaimed, "queue": queue, **({"groups": group_metrics(store, run)}
+                                                       if store._has_groups(run) else {})}
+
+
+def group_metrics(store, run: str) -> dict:
+    """Task groups (src/experience/groups.py): group fill time (open -> close), group size at close (trainable
+    finished members kept), the start-time spread within a group, close reasons, dropped groups, and the stragglers
+    cancelled per task."""
+    store.tick_groups(run)
+    db = store.db
+    rows = db.execute("SELECT grp, task, state, opened_at, closed_at, reason, kept FROM groups WHERE run=?",
+                      (run,)).fetchall()
+    closed = [r for r in rows if r[2] != "open"]
+    spread = []
+    for (grp,) in db.execute("SELECT grp FROM groups WHERE run=?", (run,)).fetchall():
+        st = [t for (t,) in db.execute("SELECT launched_at FROM group_members WHERE run=? AND grp=? AND state!='skipped' "
+                                       "AND launched_at IS NOT NULL", (run, grp)).fetchall()]
+        if len(st) > 1:
+            spread.append(max(st) - min(st))
+    strag: dict[str, int] = {}
+    for task, n in db.execute("SELECT g.task, COUNT(*) FROM group_members m JOIN groups g ON g.run=m.run AND "
+                              "g.grp=m.grp WHERE m.run=? AND m.state IN ('straggler','cancelled') GROUP BY g.task",
+                              (run,)).fetchall():
+        strag[task] = n
+    reasons: dict[str, int] = {}
+    for r in closed:
+        reasons[r[5]] = reasons.get(r[5], 0) + 1
+    sizes: dict[int, int] = {}
+    for r in closed:
+        if r[2] == "closed":
+            sizes[r[6]] = sizes.get(r[6], 0) + 1
+    return {"n": len(rows), "open": len(rows) - len(closed), "closed": sum(r[2] == "closed" for r in closed),
+            "dropped": sum(r[2] == "dropped" for r in closed),
+            "fill_s": _q([r[4] - r[3] for r in closed]), "size_at_close": {str(k): v for k, v in sorted(sizes.items())},
+            "start_spread_s": _q(spread), "close_reasons": reasons,
+            "stragglers_cancelled": sum(strag.values()), "stragglers_by_task": strag}

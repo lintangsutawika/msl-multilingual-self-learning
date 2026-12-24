@@ -5,14 +5,20 @@ docs/agents/EXPERIENCE_AND_CREDIT.md §3.10).
     <trainer run>/run-config.yaml   the resolved copy the launcher writes (service url, run, token file filled in)
 
 Sections:
+    dispatch     group_size (G: episodes per task group: ceil(G / K) lab visits of K = the preset's LAB_PARALLEL)
     credit       estimator (lab | engine | fixed | module:Class) and its options (lab: LabCreditOptions' fields: alpha,
                  frontier_ref, frontier_k, normalize, window, min_peers, peer_timeout, fallback_n, reward_split,
                  validate, noval_r, auto_submit_factor, frontier_bonus, selector, sel_weight, sel_nonom, score_keys_dir,
                  tasks_dir, directions_file, reward_backfill, assign_timeout_s); the frontend adds the service source
-    trainer      steps, batch_experiences, lr, kl_coef, max_staleness, max_tokens, loss_norm, version_shift,
+    trainer      steps, batch_groups (B: groups per step), lr, kl_coef, max_staleness, max_tokens, loss_norm, version_shift,
                  critic_only_steps, checkpoint_every, sample_timeout_s, wandb_{name,project,mode}
     experience   store, run, url, token_file (a path; the token never enters the config), consumer, prefetch, kinds,
-                 prefer_kinds, lease_s, ready {min_peers, window, peer_timeout}
+                 prefer_kinds, lease_s, ready {min_peers, window, peer_timeout, group_min_finished,
+                 straggler_grace_s, group_max_s}
+
+Terms (docs/agents/EXPERIENCE_AND_CREDIT.md §0): an EPISODE is one agent trajectory; a GROUP is the episodes of one task
+produced together (G = dispatch.group_size); a BATCH is B = trainer.batch_groups groups per step. Deprecated:
+trainer.batch_experiences: N reads as dispatch.group_size 1, trainer.batch_groups N (today's behaviour), with a warning.
 
 The new path (src/experience/frontend.py, ExperienceWorkflow, LabCreditEstimator) reads only this file; a SPOOL_LAB_*
 variable beside it is refused (check_env), so no setting is silently overridden. options_from_env / from_env stay as
@@ -26,6 +32,8 @@ from __future__ import annotations
 
 import argparse
 import copy
+import math
+import warnings
 import json
 import os
 import shlex
@@ -38,19 +46,22 @@ import yaml
 
 DEFAULTS: dict[str, Any] = {
     "name": None,
+    "dispatch": {"group_size": 4},
     "credit": {"estimator": "lab", "options": {}},
-    "trainer": {"steps": 20, "batch_experiences": 49, "lr": 2e-6, "kl_coef": 0.01, "max_staleness": 6,
+    "trainer": {"steps": 20, "batch_groups": 32, "batch_experiences": None, "lr": 2e-6, "kl_coef": 0.01, "max_staleness": 6,
                 "max_tokens": 131072, "loss_norm": "experiment", "version_shift": -1, "critic_only_steps": 0,
                 "min_ready": None, "min_ready_timeout_s": 0,
                 "checkpoint_every": None, "sample_timeout_s": 86400, "wandb_name": None,
                 "wandb_project": "msl-lifelong", "wandb_mode": "offline"},
     "experience": {"store": None, "run": None, "url": None, "token_file": None, "consumer": "platoon", "prefetch": 4,
                    "kinds": ["experiment", "selector"], "prefer_kinds": [], "lease_s": 1800.0,
-                   "ready": {"min_peers": 2, "window": None, "peer_timeout": 10800.0}},
+                   "ready": {"min_peers": 2, "window": None, "peer_timeout": 10800.0, "group_min_finished": 3,
+                             "straggler_grace_s": 1800.0, "group_max_s": 10800.0}},
 }
 ESTIMATORS = {"lab": "src.lab_credit.estimator:LabCreditEstimator", "engine": "src.credit.engine_lab:EngineLabCredit",
               "fixed": "src.credit.fixed:FixedCredit"}
 CONFLICT_PREFIXES = ("SPOOL_LAB_",)
+TRAINING_PRESET = "deep"   # lab format v2 deep (docs/labsel/LAB_V2.md §3): the training default (LAB_PRESET overrides)
 
 
 class RunConfigError(ValueError):
@@ -75,17 +86,39 @@ def load(path: str | os.PathLike) -> dict:
     """The config with every default filled in; unknown keys are refused; credit options are checked against the
     estimator's schema (lab: LabCreditOptions)."""
     raw = yaml.safe_load(Path(path).read_text()) or {}
+    if (raw.get("trainer") or {}).get("batch_experiences") is not None:
+        both = [k for k, v in (("dispatch.group_size", (raw.get("dispatch") or {}).get("group_size")),
+                               ("trainer.batch_groups", (raw.get("trainer") or {}).get("batch_groups"))) if v is not None]
+        if both:
+            raise RunConfigError(f"trainer.batch_experiences (deprecated) beside {', '.join(both)}: use "
+                                 "dispatch.group_size + trainer.batch_groups only")
     return validate(_merge(DEFAULTS, raw))
 
 
 def validate(cfg: dict) -> dict:
-    t, x = cfg["trainer"], cfg["experience"]
+    t, x, d = cfg["trainer"], cfg["experience"], cfg["dispatch"]
+    if t["batch_experiences"] is not None:  # deprecated: one experience per group, N groups per step (today's)
+        warnings.warn(f"run config: trainer.batch_experiences is deprecated; read as dispatch.group_size 1, "
+                      f"trainer.batch_groups {t['batch_experiences']}", DeprecationWarning, stacklevel=2)
+        print(f"run config: WARNING trainer.batch_experiences is deprecated: read as dispatch.group_size 1, "
+              f"trainer.batch_groups {t['batch_experiences']}", file=sys.stderr)
+        d["group_size"], t["batch_groups"], t["batch_experiences"] = 1, int(t["batch_experiences"]), None
+    g, r = d["group_size"], x["ready"]
+    for k, v in (("dispatch.group_size", g), ("trainer.batch_groups", t["batch_groups"])):
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+            raise RunConfigError(f"{k}: an integer >= 1, got {v!r}")
+    if g > 1:
+        m = r["group_min_finished"]
+        if isinstance(m, bool) or not isinstance(m, int) or not 1 <= m <= g:
+            raise RunConfigError(f"experience.ready.group_min_finished {m!r}: in [1, dispatch.group_size {g}]")
+        if float(r["straggler_grace_s"]) < 0 or float(r["group_max_s"]) <= 0:
+            raise RunConfigError("experience.ready: straggler_grace_s >= 0, group_max_s > 0")
     if t["loss_norm"] not in ("platoon", "experiment"):
         raise RunConfigError(f"trainer.loss_norm {t['loss_norm']!r}: platoon | experiment")
     if x["ready"]["window"] is None:
         x["ready"]["window"] = t["max_staleness"]
     if t["min_ready"] is not None and int(t["min_ready"]) < 1:
-        raise RunConfigError("trainer.min_ready: >= 1 (unset = batch_experiences)")
+        raise RunConfigError("trainer.min_ready: >= 1 (unset = batch_groups)")
     if cfg["credit"]["estimator"] == "lab":
         lab_options(cfg, check_only=True)
     return cfg
@@ -160,19 +193,56 @@ def plugin_lab_env(cfg: dict, paths: dict) -> dict:
 
 
 def min_ready(cfg: dict) -> int:
-    """How many ready experiences the trainer algorithm waits for before its first step (unset: one batch)."""
+    """How many ready groups (an ungrouped experience counts as one) the trainer algorithm waits for before its
+    first step (unset: one batch)."""
     t = cfg["trainer"]
-    return int(t["min_ready"] if t["min_ready"] is not None else t["batch_experiences"])
+    return int(t["min_ready"] if t["min_ready"] is not None else t["batch_groups"])
+
+
+def group_options(cfg: dict) -> dict:
+    """The service's group rule (src/experience/groups.py GroupRule) of this config; {} without groups (G = 1)."""
+    g, r = cfg["dispatch"]["group_size"], cfg["experience"]["ready"]
+    if g <= 1:
+        return {}
+    return {"size": g, "min_finished": int(r["group_min_finished"]), "straggler_grace_s": float(r["straggler_grace_s"]),
+            "max_s": float(r["group_max_s"])}
+
+
+def lab_settings(env=None) -> dict:
+    """The training lab's LAB_* settings: env's, with the preset (LAB_PRESET, default deep) filled in where env sets
+    none (src/agents/lab_presets.py, as the LabAgent resolves them)."""
+    from src.agents.lab_presets import preset_env
+
+    env = os.environ if env is None else env
+    return preset_env(env, None if env.get("LAB_PRESET") else TRAINING_PRESET)
+
+
+def visit_parallel(cfg: dict, env=None) -> int:
+    """K, a lab visit's parallel experiments: LAB_PARALLEL, else the preset's (deep 2 / wide 4)."""
+    return int(lab_settings(env)["LAB_PARALLEL"])
+
+
+def visits_per_group(cfg: dict, env=None) -> int:
+    """ceil(G / K): the concurrent lab visits whose slots make a task's groups."""
+    return math.ceil(cfg["dispatch"]["group_size"] / visit_parallel(cfg, env))
+
+
+def dispatch_env(cfg: dict, env=None) -> dict:
+    """The dispatcher's group settings (client job environment), from the config."""
+    return {"DISPATCH_GROUP_SIZE": str(cfg["dispatch"]["group_size"])}
 
 
 def service_run_config(cfg: dict) -> dict:
     """The service-side run config the launcher creates and the trainer algorithm's handshake checks."""
     t, x = cfg["trainer"], cfg["experience"]
-    return {"version_shift": t["version_shift"], "max_staleness": t["max_staleness"],
-            "critic_only_steps": t["critic_only_steps"], "ready_policy": "lab_peers",
-            "ready_options": {"window": x["ready"]["window"], "min_peers": x["ready"]["min_peers"],
-                              "peer_timeout": x["ready"]["peer_timeout"]},
-            "kinds": list(x["kinds"])}
+    out = {"version_shift": t["version_shift"], "max_staleness": t["max_staleness"],
+           "critic_only_steps": t["critic_only_steps"], "ready_policy": "lab_peers",
+           "ready_options": {"window": x["ready"]["window"], "min_peers": x["ready"]["min_peers"],
+                             "peer_timeout": x["ready"]["peer_timeout"]},
+           "kinds": list(x["kinds"])}
+    if group_options(cfg):  # task groups: grouped experiments are ready by the group rule (ungrouped ones as before)
+        out["group_options"] = group_options(cfg)
+    return out
 
 
 def write_plugin_env(cfg: dict, rollout_dir, exclude: str, out) -> Path:
@@ -195,7 +265,9 @@ def from_env(env, name: str | None = None) -> dict:
     for k in ("source", "source_options", "assign_timeout_s"):
         o.pop(k, None)
     ms = LabConfig.from_env(dict(env)).max_staleness
-    cfg = _merge(DEFAULTS, {"name": name, "credit": {"estimator": "lab", "options": o}})
+    # an environment is an old run: one experience per group (today's), the old default of 49 per step
+    cfg = _merge(DEFAULTS, {"name": name, "credit": {"estimator": "lab", "options": o}, "dispatch": {"group_size": 1},
+                            "trainer": {"batch_groups": 49}})
     t = cfg["trainer"]
     t["max_staleness"] = ms if ms is not None else t["max_staleness"]
     for key, var, cast in (("max_tokens", "SPOOL_MAX_TOKENS", int), ("loss_norm", "SPOOL_LOSS_NORM", str),
@@ -218,7 +290,8 @@ def shell(cfg: dict) -> str:
                                   "peer_timeout": x["ready"]["peer_timeout"]}),
           "RC_MAX_STALENESS": t["max_staleness"], "RC_VERSION_SHIFT": t["version_shift"],
           "RC_CRITIC_ONLY": t["critic_only_steps"], "RC_KINDS": json.dumps(x["kinds"]),
-          "KL_COEF": t["kl_coef"], "RC_STEPS": t["steps"], "RC_BATCH": t["batch_experiences"]}
+          "KL_COEF": t["kl_coef"], "RC_STEPS": t["steps"], "RC_BATCH": t["batch_groups"],
+          "RC_GROUP_SIZE": cfg["dispatch"]["group_size"], "RC_GROUP_OPTIONS": json.dumps(group_options(cfg))}
     return "\n".join(f"export {k}={shlex.quote(str(v))}" for k, v in kv.items())
 
 

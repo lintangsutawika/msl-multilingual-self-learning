@@ -149,6 +149,45 @@ def create_app(store: Store) -> FastAPI:
             raise HTTPException(status_code=400, detail="as_of is for replays (run config clock: client)")
         return store.peers(run, exp, consumer, as_of)
 
+    # ---- task groups (src/experience/groups.py): the dispatcher registers, the rule closes and flags stragglers ----
+    @app.post("/v1/runs/{run}/groups")
+    def register_group(run: str, body: dict = Body(...), authorization: str | None = Header(None)) -> dict:
+        auth(run, authorization)
+        return store.register_group(run, body["grp"], body["task"], body.get("size"), body.get("opened_at"),
+                                    body.get("meta"))
+
+    @app.post("/v1/runs/{run}/groups/{grp}/members")
+    def add_member(run: str, grp: str, body: dict = Body(...), authorization: str | None = Header(None)) -> dict:
+        auth(run, authorization)
+        return store.add_member(run, grp, body["exp"], body.get("wave"), body.get("slot"), body.get("visit"),
+                                body.get("launched_at"), body.get("state", "running"))
+
+    @app.post("/v1/runs/{run}/members/{exp}/ended")
+    def member_ended(run: str, exp: str, body: dict = Body(default={}), authorization: str | None = Header(None)) -> dict:
+        auth(run, authorization)
+        return store.member_ended(run, exp, body.get("at"), body.get("exit"))
+
+    @app.post("/v1/runs/{run}/members/{exp}/cancelled")
+    def member_cancelled(run: str, exp: str, body: dict = Body(default={}),
+                         authorization: str | None = Header(None)) -> dict:
+        auth(run, authorization)
+        return store.member_cancelled(run, exp, body.get("at"))
+
+    @app.get("/v1/runs/{run}/group_actions")
+    def group_actions(run: str, authorization: str | None = Header(None)) -> dict:
+        auth(run, authorization)
+        return store.group_actions(run)
+
+    @app.get("/v1/runs/{run}/groups/{grp}")
+    def group_view(run: str, grp: str, authorization: str | None = Header(None)) -> dict:
+        auth(run, authorization)
+        return store.group_view(run, grp)
+
+    @app.get("/v1/runs/{run}/groups")
+    def groups(run: str, task: str | None = None, authorization: str | None = Header(None)) -> list:
+        auth(run, authorization)
+        return store.groups(run, task)
+
     @app.post("/v1/lessons")
     def put_lessons(body: dict = Body(...), authorization: str | None = Header(None)) -> dict:
         admin(authorization)

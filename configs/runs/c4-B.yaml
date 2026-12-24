@@ -23,9 +23,11 @@ credit:
     score_keys_dir: /groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward/tasks
     tasks_dir: /groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward/tasks
     directions_file: /groups/gai51740/aci18914wh/msl/base/metric_directions_dojo_v2.json
+dispatch:
+  group_size: 1          # recorded run: one experience per group (before task groups)
 trainer:
   steps: 20
-  batch_experiences: 49
+  batch_groups: 49
   lr: 2.0e-06
   kl_coef: 0.01
   max_staleness: 6
