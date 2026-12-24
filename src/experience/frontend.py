@@ -83,6 +83,9 @@ def main(argv=None) -> int:
         raise SystemExit(f"backend not ready: {g.get('status')}")
     if rc["trainer"]["loss_norm"] == "experiment":
         os.environ["PLATOON_EXPERIMENT_NORM"] = "1"   # the platoon patch's switch, set from the config
+        # the per-token weights only feed the trainer engine's KL term: mainline refuses loss_fn_inputs a loss does not
+        # read, so without a KL (the 35B LoRA recipe) they are not sent (platoon-0.7-msl.patch)
+        os.environ.setdefault("PLATOON_EXPERIMENT_NORM_WEIGHTS", "1" if float(rc["trainer"]["kl_coef"] or 0) > 0 else "0")
     cfg = platoon_config(run_dir, g["url"], rc)
     path = run_dir / "platoon-train.json"
     path.write_text(json.dumps(cfg, indent=1) + "\n")
