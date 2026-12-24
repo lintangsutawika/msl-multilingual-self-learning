@@ -531,3 +531,20 @@ TP1 engines of SGLang 0.5.20 (`miles.sif`) vs 1.0.1 (`miles-dev`), same weights.
 The 9B is numerically the same model across the two SGLang versions; the 35B MoE moved more on prefill logprobs (kernel
 / routing changes between 0.5.20 and 1.0.1). Eval baselines measured on 0.5.20 are not directly comparable for the 35B;
 re-measure the 35B base on 1.0.1 before comparing new 35B evals to them.
+
+### 35B stage (b) on the new stack (2026-12-24, `scripts/port/lora_parity_test.py`, `PARITY_FRESH=512`)
+
+8 recorded 35B prompts (42k-126k tokens) freshly sampled at the base on a lent SGLang 1.0.1 engine (trainer and sampler
+share weights and SGLang version; the old spool was recorded on 0.5.20), through the mainline LoRA trainer engine
+(TP2 x EP8, CP1, r16) at its initial adapter, one PPO step (lr 1e-5), again. `/groups/.../infra-design/stage-b-mainline/`.
+
+| | mainline LoRA (now) | msl-lora (2026-12-23) |
+|---|---|---|
+| trainer vs sampler mean abs dlogprob, init | 0.0201 | 0.0199 |
+| mean signed / ESS / max abs | -0.0043 / 0.9967 / 0.53 | -0.0008 / 0.997 / 0.51 |
+| one PPO step (530k tokens incl. a 126k datum) | 91.3 s, 10.9k tok/s, no OOM | 86.5 s, 6.2k tok/s |
+| after the step: mean abs / ESS | 0.0229 / 0.9957 | 0.0229 / 0.996 |
+
+Same-batch MILES-vs-miles-tinker LoRA parity: still not comparable. Mainline's native LoRA trains per-expert adapters
+(stacked 3D experts) and separate GDN q/k/v/z targets; the MILES LoRA path trained shared-outer expert adapters and the
+fused GDN in_proj. Grad norms differ by construction; the logprob gap above is the comparable part.
