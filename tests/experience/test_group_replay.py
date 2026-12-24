@@ -52,14 +52,19 @@ def test_g1_parity_with_the_recorded_credit_log(c4):
     assert len(recs) > 100
     src = service_source(o.rule(), client=LocalClient(c4, RUN))
     n = same = 0
+    diff = []
     for exp, rec in sorted(recs.items()):
         if rec.get("now") is None:          # selectors log no clock
             continue
         src.set_clock(rec["now"])
-        a, case, _ = LabCreditEstimator(None, o, source=src).advantage(exp)
+        a, case, audit = LabCreditEstimator(None, o, source=src).advantage(exp)
         n += 1
-        same += (a == rec["A"] and case == rec["case"])
-    print(f"G=1 parity on C4 arm B: {same}/{n} experiences equal to the credit log (A and case)")
+        if a == rec["A"] and case == rec["case"]:
+            same += 1
+        else:
+            diff.append((exp, rec["A"], rec["case"], len(rec.get("peers") or []), a, case, len(audit.get("peers") or []),
+                         sorted(set(rec.get("peers") or []) ^ set(audit.get("peers") or []))))
+    print(f"G=1 parity on C4 arm B: {same}/{n} experiences equal to the credit log (A and case); differ: {diff}")
     assert n > 100 and same == n
 
 

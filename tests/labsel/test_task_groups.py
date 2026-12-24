@@ -192,7 +192,7 @@ def test_dispatcher_cancels_stragglers_end_to_end(tmp_path):
     env.pop("SANDBOX", None)
     log = open(tmp_path / "dispatch.log", "w")
     p = subprocess.Popen([sys.executable, str(REPO / "src/rollout/dispatch.py"), "--run-dir", str(run), "--tasks", "T",
-                          "--tasks-dir", str(tasks), "--max-concurrent", "2", "--rounds", "0"], env=env, stdout=log,
+                          "--tasks-dir", str(tasks), "--max-concurrent", "2", "--rounds", "0", "--fast-fail-run", "0"], env=env, stdout=log,
                          stderr=subprocess.STDOUT, cwd=REPO)
     c = LocalClient(store, "r")
     try:

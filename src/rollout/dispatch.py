@@ -821,7 +821,7 @@ def main() -> int:
 
     gsched = link = None
     registered: set[str] = set()          # task groups registered with the service
-    open_groups: set[str] | None = None   # the service's open groups at the last poll (None: not polled yet)
+    closed_groups: set[str] = set()       # groups registered before a poll that the poll no longer lists as open
     member_of: dict[str, dict] = {}       # trial -> its {group, wave, slot, visit}
     cancelling: dict[str, float] = {}     # straggler trial -> when it was sent SIGTERM
     stragglers: set[str] = set()
@@ -935,8 +935,9 @@ def main() -> int:
         # batch count toward each pool's cap and each task's in-flight count. Selectors (labsel) go first when due.
         if link is not None:   # task groups: the service's open groups and the stragglers to cancel
             try:
+                known = set(registered)           # registered before this poll: a group registered later is open
                 act = link.group_actions()
-                open_groups = set(act.get("open") or [])
+                closed_groups |= known - set(act.get("open") or [])
                 for x in act.get("cancel") or []:
                     if x in running and x not in cancelling:
                         if running[x].poll() is None:
@@ -980,7 +981,7 @@ def main() -> int:
                     slot = None
                     for s0 in gsched.free_slots(ok=lambda t: pools.room(pools.pool(t), ri)):
                         gid = gsched.group_id(s0)
-                        if gid in registered and open_groups is not None and gid not in open_groups:
+                        if gid in closed_groups:
                             gsched.skip(s0)   # its wave's group closed before this slot got there
                             try:
                                 link.add_member(gid, f"{gid}.skip{s0.index}", s0.wave - 1, s0.index, s0.visit,

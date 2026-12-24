@@ -4,6 +4,7 @@ marks every member consumed at the next durable checkpoint; a late member is a f
 import asyncio
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -26,18 +27,19 @@ def gsetup(tmp_path):
     s.create_run("r", {"version_shift": 0, "max_staleness": 2,
                        "group_options": {"size": 3, "min_finished": 2, "straggler_grace_s": 1e6, "max_s": 1e7}})
     c = LocalClient(s, "r")
-    c.register_group("T__v1w0", "T", opened_at=0)
+    t0 = time.time() - 100     # the service's clock is the wall clock here
+    c.register_group("T__v1w0", "T", opened_at=t0)
     for i, x in enumerate(["a", "b", "c"]):
-        c.add_member("T__v1w0", x, wave=0, slot=i, visit=0, launched_at=float(i))
-    yield s, c, tmp_path
+        c.add_member("T__v1w0", x, wave=0, slot=i, visit=0, launched_at=t0 + i)
+    yield s, c, tmp_path, t0
     s.close()
 
 
 def test_a_draw_claims_the_whole_group(gsetup):
-    s, c, tmp = gsetup
+    s, c, tmp, t0 = gsetup
     convs = {"a": conversation(1, wv0=3), "b": conversation(2, wv0=3), "c": conversation(3, wv0=3)}
-    ingest(c, "a", convs["a"], fin=10.0)
-    ingest(c, "b", convs["b"], fin=20.0)
+    ingest(c, "a", convs["a"], fin=t0 + 10)
+    ingest(c, "b", convs["b"], fin=t0 + 20)
     adv = {"a": 0.5, "b": -0.25, "c": 1.0}
     wf = make_wf(c, tmp, version=3)
     wf.entry_credit = {None: FixedCredit(options={"advantages": adv})}
@@ -56,7 +58,7 @@ def test_a_draw_claims_the_whole_group(gsetup):
     wf.scan_checkpoints({})
     assert s.claim("r", "platoon", "a")["status"] == s.claim("r", "platoon", "b")["status"] == "consumed"
     # c finishes later (within the grace): a further unit of the same group
-    ingest(c, "c", convs["c"], fin=30.0)
+    ingest(c, "c", convs["c"], fin=t0 + 30)
     out2 = asyncio.run(wf.arun_episode({"task_id": "draw"}))
     assert [m.result.experience_id for m in out2.credit.group.members] == ["c"]
     lines = [json.loads(x) for x in (tmp / "experience_pipeline.jsonl").read_text().splitlines()]
