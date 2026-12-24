@@ -125,5 +125,5 @@ def test_unlend_removes_the_host_local_dir(setup):
     rp.write_text(json.dumps({"engine_local_dir": lent.engine_local_dir}))
     cfg = {"state_root": str(tmp / "pools"), "pool_id": "msl-pool-x"}
     logs = []
-    msl_lend._remove_host_local(cfg, [0, 1], rp, log=logs.append)
+    assert msl_lend._remove_host_local(cfg, [0, 1], rp, log=logs.append) == str(root)
     assert not root.exists(), logs
