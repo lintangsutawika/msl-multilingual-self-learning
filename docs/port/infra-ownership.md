@@ -462,3 +462,72 @@ re-exports), so the stages can land as separate PRs onto `defaults/new-stack` (o
 | 3289604 (`replay.sh`) | `local_checkpoint.pull` over `trainer-defaults-smoke1`'s stream v0..v5 on node-local disk | seed 12.5 s (19 GB); v2/v3/v4 3.2/2.9/2.8 s; checksums OK; fresh-stream `pull(1)` after v5: no-op (F1) |
 | 3289636 (`router_probe.py`) | sglang-router 0.3.2 (miles.sif) + stdlib stub engine: `POST /workers`, then `GET /workers`, stub request log | `POST /workers` 202, worker listed `is_healthy: true` and still healthy 45 s later; the stub saw only `GET /health`, `/server_info`, `/model_info` (once each); a non-fatal tokenizer-registration error for the fake `model_path` (the sink reports the real `hf_checkpoint`) |
 | gateway head log of `trainer-defaults-smoke1` (read only) | 9B disk-delta per step | density 1.8-2.2 %, 0.73-0.89 GB, `update_weights` 10.5-15.7 s |
+
+---------------------------------------------------------------------------------------------------------------------
+
+## 8. Implementation status (branch `infra/own`, 2026-12-24)
+
+Decisions taken (user / coordinator): D1 order pool -> trainer job -> weights (full) -> LoRA -> GPU smokes -> fleet ->
+removal; **D2 = (a) miles-tinker mainline** (native LoRA), one branch: neulab/miles-tinker `msl-kl` updated by a merge
+(`45a8974f2` = mainline `f8cf16be` + the ported KL term, history keeps `9c9bd0d39..a7714c298`); D3 labels as today
+(shift -1); D4 synchronous push; D5 base restore by reload from shared storage; D6 the miles patch is the KL term (+ the
+disk-delta dtype cast, finding 4); **one SGLang for pool and trainer: 1.0.1** (`miles-dev-202612110843.sif`).
+
+| piece | where | state |
+|---|---|---|
+| pool (S1) | `src/infra/{contracts,launch,pool}` | done; agents run `python -m src.infra.pool.agent` |
+| trainer-engine job (S3) | `src/infra/trainer_job` | done; serve_tinker args identical to harnessforge for msl-kl runs |
+| weights (S4/S5) | `src/infra/weights/{sink,pusher,records,stream,host_apply}` | done; parity replays of both smokes match |
+| mainline flavour | `BACKEND_MILES=mainline` (backend.py / backend.pbs / serve) | done; `msl-kl` flavour unchanged and still the default |
+| trainer image | `miles-dev-202612110843.sif` + `~/hf-dev/train/extra-site-mainline` (tinker 0.40.1 + pyqwest) | the image ships no tinker SDK |
+| miles-tinker | detached worktree `~/hf-dev/train/miles-tinker-msl-kl-<commit>`, pinned by commit in backend.py | `bd695fc99` = `45a8974f2` (pushed) + 3 local fixes (push pending) |
+| trainer algorithm | `~/hf-dev/train/platoon-msl-main-venv` (platoon 0.7.2 + tinker 0.40.1) + `docs/port/platoon-0.7-msl.patch` | mainline accepts only tinker 0.40.1 clients |
+| pool image | training-stack specs (`labsel*-plat`, `9b-lendtest`, `q36-lend`) on miles-dev; `POOL_SIF` overrides | eval specs keep `miles.sif` until decided |
+| fleet (S2), removal (S7) | | after the GPU smokes |
+
+### GPU findings (each fixed and covered by a test)
+
+1. mainline asserts the trainer loads the engines' frozen HF base: no `--ref-load` (torch_dist) for mainline full FT;
+2. ... it loads through megatron-bridge (`--megatron-to-hf-mode bridge`), as mainline's full-FT examples;
+3. mainline external rollout needs `--rollout-num-gpus` (its e2e test passes it; without it: no SGLang model group);
+4. mainline disk-delta refused Qwen3.5's F32 tensors trained in BF16 (`linear_attn.A_log`): msl-kl's disk-delta cast
+   ported onto mainline (`7b4d70fee`);
+5. tinker 0.40's LoRA client asks for `train_unembed=True`; mainline refuses a layout other than its targets: the
+   platoon patch passes `PLATOON_LORA_TRAIN_UNEMBED`, MSL sets 0 for LoRA (the old 35B recipe: attn + mlp);
+6. an auto-stop watcher outlived a manual `down trainer` + `up` and tore the new run down: it now exits when the run's
+   trainer job is no longer the one it watches, and `down trainer` clears the job;
+7. mainline's gateway refuses loss inputs a loss does not read: with `--tinker-kl-coef > 0` every loss but
+   cross_entropy now reads (and requires) `weights` (msl-kl `bda9bd66a`);
+8. without a KL (35B) the experiment-norm weights are not sent (`PLATOON_EXPERIMENT_NORM_WEIGHTS`, set from the run
+   config);
+9. tinker 0.40's client combines metrics by `name:reduction`: the KL term's per-datum metrics are reported as
+   `<key>:sum` (msl-kl `bd695fc99`);
+10. `down experience` no longer aborts the teardown when the service is already gone.
+
+### GPU smokes on the new stack (pool SGLang 1.0.1, mainline trainer engine, platoon 0.7.2, MSL pusher)
+
+| | 9B full FT + KL 0.01 (`infra-smoke9c`) | 35B LoRA r16 (`infra-smoke35b`) |
+|---|---|---|
+| stages | all 5 passed; 3 steps (9 / 11 / 12 datums), 24 experiences consumed | all 5 passed; 3 steps (9 / 12 / 13 datums), 24 consumed |
+| pushes | disk-delta via the sink: v1..v5 -> labels 0..4 (warmup, launch, 2 steps, final), 4.4-7.0 s each on 8 engines (host pull 2.0-2.3 s) | adapters `msl@1..5` (launch, 3 steps, final) loaded on 8 engines, 37-48 s each (2.4 GB, stacked 3D experts) |
+| forwarder records | 755 calls, 0 unaligned: engine versions 0 (490), 1 (118), 2 (120), 3 (24), 4 (3) | 678 calls, 0 unaligned: base v0 (285), then `msl@1..5` (48 / 137 / 195 / 12 / 1), source `adapter` |
+| KL | `optim/kl_ref_weighted` 0.0009 at step 3 | KL 0 (as the old recipe) |
+| exports | `hf/step_0` = v3, `step_1` = v4 | `hf/step_0..2` (adapter dirs) |
+| teardown | auto-stop: unlend (base reload verified), all jobs gone | adapters unloaded, base untouched (versions 0), all jobs gone |
+
+Open: the 35B adapter load is ~5x slower than msl-lora's 7-8 s (2.4 GB per engine from /groups, 8 engines at once,
+plus the 3D expert layout): a host-local staging of the adapter via the node agent is the S7 candidate fix.
+
+### Old-vs-new pool parity (for the record; job 3291579)
+
+Fixed prompts (32 chat prompts, tokenized once and sent as input_ids), greedy, 64 new tokens, prompt + output logprobs;
+TP1 engines of SGLang 0.5.20 (`miles.sif`) vs 1.0.1 (`miles-dev`), same weights. `/groups/.../infra-design/pool-parity/`.
+
+| model | exact sequence match | token match | mean abs dlogprob, generated (common prefix) | mean abs dlogprob, prompt tokens (max) |
+|---|---|---|---|---|
+| Qwen3.5-9B base | 30/32 (93.8 %) | 99.4 % | 0.0026 | 0.0099 (0.19) |
+| Qwen3.6-35B-A3B base | 24/32 (75 %) | 89.6 % | 0.0045 | 0.074 (0.84) |
+
+The 9B is numerically the same model across the two SGLang versions; the 35B MoE moved more on prefill logprobs (kernel
+/ routing changes between 0.5.20 and 1.0.1). Eval baselines measured on 0.5.20 are not directly comparable for the 35B;
+re-measure the 35B base on 1.0.1 before comparing new 35B evals to them.

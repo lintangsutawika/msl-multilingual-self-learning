@@ -27,7 +27,11 @@ ap.add_argument("--out", required=True)
 ap.add_argument("--n", type=int, default=8)
 ap.add_argument("--max-tokens", type=int, default=131072)
 ap.add_argument("--lr", type=float, default=1e-5)
+ap.add_argument("--fresh-sample", type=int, default=0,
+                help="N > 0: replace each recorded response by N new tokens sampled (temperature 1) on a lent engine at "
+                     "the base, with its logprobs (trainer and sampler then share weights and SGLang version)")
 a = ap.parse_args()
+MAINLINE = os.environ.get("BACKEND_MILES") == "mainline"
 g = json.loads((Path(a.run_dir) / "gateway.json").read_text())
 run = json.loads((Path(a.run_dir) / "run.json").read_text())
 os.environ.setdefault("TINKER_API_KEY", "tml-local")
@@ -51,6 +55,23 @@ for f in sorted(glob.glob(f"{a.spool}/*.jsonl")):
         recs.append(last)
     if len(recs) >= a.n:
         break
+if a.fresh_sample:
+    import urllib.request
+    lend = json.loads((Path(a.run_dir).parent / "rollout.json").read_text())
+    key = Path(lend["api_key_file"]).read_text().strip()
+    url = lend["engine_urls"][0].rstrip("/")
+    for r in recs:
+        req = urllib.request.Request(url + "/generate", data=json.dumps({
+            "input_ids": r["prompt_token_ids"], "return_logprob": True,
+            "sampling_params": {"temperature": 1.0, "max_new_tokens": a.fresh_sample, "skip_special_tokens": False}}).encode(),
+            headers={"content-type": "application/json", "Authorization": f"Bearer {key}"})
+        with urllib.request.urlopen(req, timeout=1800) as resp:
+            meta = json.loads(resp.read())["meta_info"]
+        r["response_token_ids"] = [int(t[1]) for t in meta["output_token_logprobs"]]
+        r["response_logprobs"] = [float(t[0]) for t in meta["output_token_logprobs"]]
+        r["fresh_weight_version"] = meta.get("weight_version")
+    log(f"fresh samples from {url}: {[len(r['response_token_ids']) for r in recs]} tokens, "
+        f"engine versions {sorted({str(r.get('fresh_weight_version')) for r in recs})}")
 datums, ce, plen = [], [], []
 for i, r in enumerate(recs):
     toks = r["prompt_token_ids"] + r["response_token_ids"]
@@ -59,15 +80,18 @@ for i, r in enumerate(recs):
     ce.append(types.Datum(model_input=types.ModelInput.from_ints(toks[:-1]),
                           loss_fn_inputs={"target_tokens": toks[1:], "weights": mask}))
     adv = 1.0 if i % 2 == 0 else -1.0
-    datums.append(types.Datum(model_input=types.ModelInput.from_ints(toks[:-1]), loss_fn_inputs={
-        "target_tokens": toks[1:], "weights": [m / n_r for m in mask],
-        "logprobs": [0.0] * (n_p - 1) + [float(x) for x in r["response_logprobs"]],
-        "advantages": [adv * m for m in mask]}))
+    inputs = {"target_tokens": toks[1:], "weights": [m / n_r for m in mask],
+              "logprobs": [0.0] * (n_p - 1) + [float(x) for x in r["response_logprobs"]],
+              "advantages": [adv * m for m in mask]}
+    if MAINLINE:   # KL 0: the weights fed only the KL term, and mainline refuses inputs a loss does not read
+        inputs.pop("weights")
+    datums.append(types.Datum(model_input=types.ModelInput.from_ints(toks[:-1]), loss_fn_inputs=inputs))
     plen.append(n_p)
 log(f"{len(recs)} datums, tokens {[len(d.model_input.to_ints()) for d in ce]}")
 sc = tinker.ServiceClient(base_url=g["url"])
-tc = sc.create_lora_training_client(base_model=run["model"]["name"], rank=int(run["gateway"]["lora"]["rank"]))
-res = {"n": len(recs), "tokens": [len(d.model_input.to_ints()) + 1 for d in ce], "ids": [r["id"] for r in recs]}
+tc = sc.create_lora_training_client(base_model=run["model"]["name"], rank=int(run["gateway"]["lora"]["rank"]),
+                                    **({"train_unembed": False} if MAINLINE else {}))
+res = {"fresh_sample": a.fresh_sample, "mainline": MAINLINE, "n": len(recs), "tokens": [len(d.model_input.to_ints()) + 1 for d in ce], "ids": [r["id"] for r in recs]}
 arrays = {}
 
 
