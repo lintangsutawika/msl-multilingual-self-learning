@@ -1,0 +1,84 @@
+{
+ "_comment": "MSL TRAINER_BACKEND=platoon backend (src/platoon_spool/backend.py); written from rollout.json",
+ "run_id": "backend",
+ "runs_root": "@ROOT@",
+ "python": "/home/aci18914wh/hf-dev/remote-sandboxes/venv/bin/python",
+ "harnessforge_src": "/home/aci18914wh/hf-dev/train/harnessforge-main/src",
+ "launcher": {
+  "kind": "pbs",
+  "queue": "R9920261300",
+  "account": "gai51740"
+ },
+ "model": {
+  "name": "Qwen/Qwen3.5-9B",
+  "hf_checkpoint": "/home/aci18914wh/.cache/huggingface/hub/models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+  "ref_load": "/groups/gai51740/aci18914wh/msl/base/qwen3.5-9B_torch_dist",
+  "megatron_model_type": "qwen3.5-9B"
+ },
+ "gateway": {
+  "sif": "/home/aci18914wh/mho-model-harness-optimization/miles_latest.sif",
+  "miles_src": "/home/aci18914wh/hf-dev/train/miles-tinker-msl",
+  "extra_site": "/home/aci18914wh/hf-dev/train/extra-site",
+  "trainer_gpus": 8,
+  "rollout_nodes": 0,
+  "tp": 4,
+  "weight_sync": "disk-delta",
+  "walltime": "06:00:00",
+  "max_tokens_per_gpu": 131072,
+  "max_tokens_per_datum": 131072,
+  "log_probs_chunk_size": 1024,
+  "max_concurrent_samples": 512,
+  "sglang": {
+   "context-length": 262144
+  },
+  "env": {
+   "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"
+  },
+  "binds": [
+   "/groups",
+   "/home/aci18914wh/msl-defaults"
+  ],
+  "extra_args": [
+   "--engine-api-key-file",
+   "/groups/gai51740/aci18914wh/msl/pools/.keys/msl-pool-labsel-smoke-plat/api_key",
+   "--weight-version-offset",
+   "auto",
+   "--tinker-kl-coef",
+   "0.01",
+   "--tinker-kl-type",
+   "low_var_kl"
+  ]
+ },
+ "rollout": {
+  "mode": "external",
+  "engine_local_dir": "/dev/shm/aci18914wh-mslbackend-msl-backend-defaults-smoke1-20261224-075318/engine-local",
+  "lend_nodes": [
+   0
+  ],
+  "msl_rollout_json": "/groups/gai51740/aci18914wh/msl/runs/trainer-defaults-smoke1/rollout.json"
+ },
+ "train": {
+  "context_window_length": 131072,
+  "optimizer": {
+   "learning_rate": 2e-06
+  }
+ },
+ "export": {
+  "every": 1,
+  "version_offset": 2
+ },
+ "data": {
+  "dataset": "msl-spool"
+ },
+ "harness": {
+  "id": "msl-spool"
+ },
+ "driver": {
+  "where": "none"
+ },
+ "stats": {
+  "wandb": {
+   "mode": "disabled"
+  }
+ }
+}

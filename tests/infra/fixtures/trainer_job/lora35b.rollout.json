@@ -1,0 +1,21 @@
+{
+ "status": "attached-by-msl",
+ "engines": [
+  "10.0.86.73:31000",
+  "10.0.86.73:31020",
+  "10.0.86.73:31040",
+  "10.0.86.73:31060",
+  "10.0.86.73:31080",
+  "10.0.86.73:31100",
+  "10.0.86.73:31120",
+  "10.0.86.73:31140"
+ ],
+ "engine_local_dir": "/dev/shm/aci18914wh-mslbackend-msl-backend-lora35-smoke2-20261223-175804/engine-local",
+ "nodes": [
+  0
+ ],
+ "pool_id": "msl-pool-q36lend",
+ "policy": "0",
+ "lora": true,
+ "adapter_dir": "/groups/gai51740/aci18914wh/msl/runs/trainer-lora35-smoke2/adapters"
+}

@@ -34,8 +34,8 @@ from pathlib import Path
 
 HOME = Path.home()
 DEFAULTS = {
-    "harnessforge_src": str(HOME / "hf-dev/train/harnessforge-main/src"),
-    "abci_base": str(HOME / "hf-dev/train/harnessforge-main/configs/train/abci-base.json"),
+    # the trainer SIF's extra site-packages (formerly harnessforge-main configs/train/abci-base.json gateway.extra_site)
+    "extra_site": str(HOME / "hf-dev/train/extra-site"),
     "miles_src": str(HOME / "hf-dev/train/miles-tinker-msl"),
     "sif": str(HOME / "mho-model-harness-optimization/miles_latest.sif"),
     "model_name": "Qwen/Qwen3.5-9B",
@@ -71,7 +71,6 @@ def backend_run(rollout: dict, trainer_dir: Path, run_id: str) -> dict:
         raise SystemExit(f"rollout.json status {rollout.get('status')!r}: lend the pool nodes first (pool.sh lend)")
     if not rollout.get("engines") or not rollout.get("api_key_file") or not rollout.get("engine_local_dir"):
         raise SystemExit("rollout.json lacks engines / api_key_file / engine_local_dir")
-    base = json.loads(Path(env("BACKEND_ABCI_BASE", DEFAULTS["abci_base"])).read_text())
     hf = rollout.get("hf_checkpoint") or rollout.get("policy_path")
     if not hf:
         raise SystemExit("rollout.json lacks hf_checkpoint")
@@ -108,8 +107,6 @@ def backend_run(rollout: dict, trainer_dir: Path, run_id: str) -> dict:
         "run_id": run_id,
         "runs_root": str(trainer_dir),
         "python": sys.executable,
-        "harnessforge_src": env("HF_SRC", DEFAULTS["harnessforge_src"]),
-        "launcher": base.get("launcher", {}),
         "model": {"name": env("BACKEND_MODEL_NAME", L.get("model_name", DEFAULTS["model_name"])), "hf_checkpoint": hf,
                   "ref_load": env("REF_LOAD", DEFAULTS["ref_load"]),
                   "megatron_model_type": env("MEGATRON_MODEL_TYPE",
@@ -117,7 +114,7 @@ def backend_run(rollout: dict, trainer_dir: Path, run_id: str) -> dict:
         "gateway": {
             "sif": env("BACKEND_SIF", DEFAULTS["sif"]),
             "miles_src": env("MILES_TINKER_SRC", L.get("miles_src", DEFAULTS["miles_src"])),
-            "extra_site": base["gateway"]["extra_site"],
+            "extra_site": env("BACKEND_EXTRA_SITE", DEFAULTS["extra_site"]),
             "trainer_gpus": 8, "rollout_nodes": 0, "tp": tp, "weight_sync": "disk-delta",
             **gateway_lora,
             "walltime": env("WALLTIME", "06:00:00"),
@@ -168,16 +165,8 @@ def cmd_exporter_argv(a) -> int:
         print(json.dumps(["env", f"PYTHONPATH={repo}", sys.executable, "-m", "src.platoon_spool.export",
                           "--run-dir", str(a.run_dir), "--out", a.out, "--follow"]))
         return 0
-    from harnessforge.train.config import TrainRun
-    from harnessforge.train.gateway import container_argv, node_local_dir
-    run = TrainRun.load(Path(a.run_dir) / "run.json")
-    repo = str(Path(__file__).resolve().parents[2])
-    hf_src = run.get("harnessforge_src")
-    g = run.gateway
-    pp = ":".join([repo, "/root/miles", g["extra_site"], hf_src])
-    argv = container_argv(run, node_local=node_local_dir(), extra_env={"PYTHONPATH": pp})
-    argv += ["python3", "-m", "src.platoon_spool.export", "--run-dir", str(run.dir), "--out", a.out, "--follow"]
-    print(json.dumps(argv))
+    from src.infra.trainer_job.__main__ import exporter_argv
+    print(json.dumps(exporter_argv(a.run_dir, a.out)))
     return 0
 
 
