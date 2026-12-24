@@ -6,13 +6,21 @@ docs/agents/EXPERIENCE_AND_CREDIT.md §4).
         credit: lab                                   # or src.lab_credit.estimator:LabCreditEstimator
         credit_options: {alpha: 0.5, frontier_ref: topk, frontier_k: 5, normalize: true, window: 6, ...}
 
-Group = ONE experience (CreditGroup.task_id = its experiment / trial id, one member, its segments as rows). A selector
-trial is its own group. Every row's action tokens get the experience's advantage (TrainingSample.set_advantage):
+Two kinds of group (docs/agents/EXPERIENCE_AND_CREDIT.md §0, §4.5):
+  - an UNGROUPED experience (dispatch.group_size 1, and every selector run): the group is ONE experience
+    (CreditGroup.task_id = its experiment / trial id, one member, its segments as rows), credited exactly as before;
+  - a TASK GROUP unit (dispatch.group_size G > 1): the members are episodes of one group (wave n of the task's G slots),
+    each member's result carrying its experience id and group id (ExperienceWorkflow.build_result). Each member's
+    advantage uses the GROUP baseline (below); the frontier term and the selector rule are unchanged.
+Every row's action tokens get its experience's advantage (TrainingSample.set_advantage):
 
   experiment   A = (1 - alpha) * peer + alpha * F     (credit.combine_advantage; terms normalized with `normalize`)
                peer = R(e) - mean R of its peers (the task's other finished experiments with |t' - t| <= window),
                       credit.peer_term; F = credit.frontier_term over the snapshot's frontier (credit.frontier_ref)
   selector     A = sel_weight * [R_test(nominee) - R_test(best-validation candidate)], or sel_nonom (credit.sel_advantage)
+  group member peer = R(e) - mean R over B(e), B(e) = the group's finished trainable members as of the take (e among
+               them; stragglers never) + with lifelong_peers (default on) the task's other finished experiments with
+               |t' - t| <= window that are not of this group (today's peers); case "group" / "group+lifelong"
 
 The math is credit.py's, unchanged, and ALL of it is here: the PeerSource (src/lab_credit/peers.py) serves only facts
 (the experiment's and its peers' record dicts, the verifier's grades and rewards, finished times, versions) as of its
@@ -81,6 +89,7 @@ class LabCreditOptions:
     selector: bool = False             # SPOOL_LAB_SELECTOR
     sel_weight: float = 1.0            # SPOOL_SEL_WEIGHT
     sel_nonom: float = -0.1            # SPOOL_SEL_NONOM_A
+    lifelong_peers: bool = True        # task groups: the baseline also averages same-task episodes within +-window
     # Reward shaping inputs (RewardShaper): where the tasks' score keys are (signed validation lines), and, for replays
     # of runs graded before the verifier wrote rewards (SPOOL_REWARD_BACKFILL=verifier), the tasks and directions.
     score_keys_dir: str | None = None  # SCORE_KEYS_DIR
@@ -175,7 +184,9 @@ def check_options(options: LabCreditOptions, ctx: Any) -> None:
         if getattr(env, "label", None) == getattr(ctx, "entry", None):
             gs = _config_value(env, "workflow_config", "group_size") or gs
     if gs is not None and int(gs) != 1:
-        raise ValueError(f"group_size {gs}: the lab credit's group is one experience (group_size: 1)")
+        raise ValueError(f"group_size {gs}: platoon's workflow_config.group_size stays 1 on the experience path (one "
+                         "draw claims one unit: an experience or a whole task group, whose members the service "
+                         "gives; dispatch.group_size sets G)")
     ms = _config_value(config, "train", "max_staleness")
     if options.max_staleness is not None and ms is not None and int(ms) != options.max_staleness:
         raise ValueError(f"max_staleness {options.max_staleness} differs from train.max_staleness {ms}")
@@ -295,17 +306,79 @@ class LabCreditEstimator(CreditEstimatorBase):
         return a, case, {"task": task, "t": t, "R": R_e, "peers": peers, "frontier": rf, "F": F,
                          "now": now, "auto": bool(raw_e.get("auto"))}
 
+    def group_advantage(self, exp_id: str, grp: str) -> tuple[float, str, dict]:
+        """(A, case, audit) of a task group's member as of the source's clock: the group baseline (module docstring).
+        A selector member keeps its own rule."""
+        o, src = self.options, self.source
+        f = src.experiment(exp_id)
+        if f is None:
+            raise NotCreditable(f"{exp_id}: unknown to the peer source (not finished, excluded or unindexed)")
+        if f.get("status") != "scored":
+            raise NotCreditable(f"{exp_id}: outcome {f.get('status')} ({f.get('reason') or 'no reason'})")
+        if f.get("kind") == "selector":
+            a, case, audit = self.advantage(exp_id)
+            return a, case, {**audit, "group": grp}
+        group = src.group(grp) if callable(getattr(src, "group", None)) else None
+        if group is None:
+            raise NotCreditable(f"{exp_id}: group {grp} unknown to the peer source")
+        now = src.now()
+        task, t, w = f["task"], f["t"], o.window
+        raw_e = self._shaped(exp_id, task, f.get("facts"))
+        if raw_e is None:
+            raise NotCreditable(f"{exp_id}: no facts, or the verifier wrote no reward on the {o.reward_split} split")
+        R_e = self.shaper.reward(raw_e)
+        R = {exp_id: R_e}
+        mine, place = {exp_id}, {}
+        for m in group.get("members") or []:
+            place[m["exp"]] = (m.get("wave"), m.get("slot"))
+            if m["exp"] == exp_id or (m.get("kind") or "experiment") != "experiment" or m.get("status") != "scored" \
+                    or m.get("state") in ("straggler", "cancelled", "skipped") or m.get("finished_at") is None \
+                    or m["finished_at"] > now:
+                continue
+            fm = src.experiment(m["exp"])
+            if fm is None or fm.get("status") != "scored":
+                continue
+            raw = self._shaped(m["exp"], task, fm.get("facts"))
+            if raw is None:
+                continue
+            R[m["exp"]] = self.shaper.reward(raw)
+            mine.add(m["exp"])
+        members = sorted(mine)
+        group_ids = {m["exp"] for m in group.get("members") or []}
+        life = []
+        if o.lifelong_peers:
+            for p in src.peers(task, (t - w, t + w), exp_id):   # experiment-id order
+                if p.exp_id in group_ids or p.status != "scored":
+                    continue
+                raw = self._shaped(p.exp_id, task, p.facts)
+                if raw is None:
+                    continue
+                R[p.exp_id] = self.shaper.reward(raw)
+                life.append(p.exp_id)
+        base = members + life
+        baseline = sum(R[x] for x in base) / len(base)
+        a_peer = R_e - baseline
+        case = "group+lifelong" if life else "group"
+        rf = C.frontier_ref(exp_id, raw_e["snap_r"], o.frontier_ref, o.frontier_k)
+        F = C.frontier_term(R_e, rf, raw_e["test"] is not None, bool(o.normalize))
+        a = C.combine_advantage(a_peer, F, o.alpha, bool(o.normalize), o.noval_r)
+        wave, slot = place.get(exp_id, (None, None))
+        return a, case, {"task": task, "t": t, "R": R_e, "group": grp, "wave": wave, "slot": slot,
+                         "group_members": members, "lifelong": life, "peers": base, "baseline": baseline,
+                         "group_mean": sum(R[x] for x in members) / len(members), "frontier": rf, "F": F, "now": now,
+                         "auto": bool(raw_e.get("auto"))}
+
     def _shaped(self, exp_id: str, task: str, facts: dict | None) -> dict | None:
         if exp_id not in self._raw:
             self._raw[exp_id] = self.shaper.raw(task, facts or {})
         return self._raw[exp_id]
 
-    def _credit(self, exp_id: str) -> tuple[float, str, dict]:
+    def _credit(self, exp_id: str, grp: str | None = None) -> tuple[float, str, dict]:
         with self._lock:
             held = self._frozen.get(exp_id) or self._pending.get(exp_id)
             if held is not None:
                 return held[0], held[1], {"reused": True}
-            a, case, audit = self.advantage(exp_id)
+            a, case, audit = self.advantage(exp_id) if grp is None else self.group_advantage(exp_id, grp)
             self._pending[exp_id] = (a, case)
             log = getattr(self.source, "credit_log", None)
             if callable(log):
@@ -314,6 +387,10 @@ class LabCreditEstimator(CreditEstimatorBase):
 
     # --- platoon's estimator API ---------------------------------------------------------------------------------
     async def assign(self, group) -> None:
+        grp = next((g for g in (_member_group(m) for m in group.members) if g), None)
+        if grp is not None:
+            await self._assign_group(group, grp)
+            return
         exp_id = group.task_id
         a, case, audit = await asyncio.to_thread(self._credit, exp_id)
         for sample in group.samples():
@@ -325,10 +402,31 @@ class LabCreditEstimator(CreditEstimatorBase):
                           "credit/lab/peers": float(len(audit["peers"]))})
         group.stats.scalar(**stats)
 
+    async def _assign_group(self, group, grp: str) -> None:
+        """A task group unit: each member credited against the group baseline (all members, then the rows)."""
+        exps = [_member_exp(m, group.task_id) for m in group.members]
+        got = await asyncio.to_thread(lambda: [self._credit(x, grp) for x in exps])
+        for member, (a, _case, _audit) in zip(group.members, got):
+            for sample in member.samples:
+                sample.set_advantage(a)
+        for member, (a, case, audit) in zip(group.members, got):
+            stats = {"credit/lab/A": a, f"credit/lab/case/{case}": 1.0, "credit/lab/rows": float(len(member.samples)),
+                     "credit/lab/reused": float(bool(audit.get("reused")))}
+            if "R" in audit:
+                stats.update({"credit/lab/R": audit["R"], "credit/lab/F": audit["F"],
+                              "credit/lab/peers": float(len(audit["peers"]))})
+            if "group_members" in audit:
+                stats.update({"credit/lab/group/baseline_members": float(len(audit["group_members"])),
+                              "credit/lab/group/lifelong_peers": float(len(audit["lifelong"])),
+                              "credit/lab/group/baseline": audit["baseline"]})
+            group.stats.scalar(**stats)
+        group.stats.scalar(**{"credit/lab/group/unit_members": float(len(exps))})
+
     def settle(self, group) -> None:
-        held = self._pending.pop(group.task_id, None)
-        if held is not None:
-            self._frozen.setdefault(group.task_id, held)
+        for exp in _group_exps(group):
+            held = self._pending.pop(exp, None)
+            if held is not None:
+                self._frozen.setdefault(exp, held)
 
     def state(self) -> dict:
         return {"frozen": {k: [a, case] for k, (a, case) in self._frozen.items()}}
@@ -336,6 +434,22 @@ class LabCreditEstimator(CreditEstimatorBase):
     def load_state(self, state: dict) -> None:
         self._frozen = {k: (float(v[0]), str(v[1])) for k, v in (state or {}).get("frozen", {}).items()}
         self._pending = {}
+
+
+def _member_exp(member, default: str) -> str:
+    """A member's experience id (ExperienceWorkflow stamps it on the converted result); default: the group's id."""
+    return getattr(getattr(member, "result", None), "experience_id", None) or default
+
+
+def _member_group(member) -> str | None:
+    return getattr(getattr(member, "result", None), "experience_group", None)
+
+
+def _group_exps(group) -> list[str]:
+    members = list(getattr(group, "members", None) or [])
+    if members and any(_member_group(m) for m in members):
+        return [_member_exp(m, group.task_id) for m in members]
+    return [group.task_id]
 
 
 def _register() -> None:
