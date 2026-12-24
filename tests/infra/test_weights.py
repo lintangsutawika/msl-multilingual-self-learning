@@ -168,21 +168,32 @@ def test_adapter_load_failure_keeps_previous_current(tmp_path, lora_engines):
 
 
 def test_follow_mainline_sampler_commits(tmp_path, lora_engines):
-    """mainline: <tinker root>/<model>/sampler_weights/<n> -> .<n>.<commit>/ (only committed links count)."""
+    """mainline: <tinker root>/<model>/sampler_weights/<n> -> .<n>.<commit>/ (only committed links count); labels in
+    commit order whatever the names (a named checkpoint save is that step's version)."""
+    import time
     root = tmp_path / "tinker"
     sw = root / "model-a" / "sampler_weights"
     sw.mkdir(parents=True)
-    for n in (1, 2):
-        _adapter(sw / f".{n}.{'ab' * 8}", f"m{n}")
-        os.symlink(f".{n}.{'ab' * 8}", sw / str(n))
+
+    def commit(name, cid, tag):
+        _adapter(sw / f".{name}.{cid * 8}", tag)
+        os.symlink(f".{name}.{cid * 8}", sw / name)
+        time.sleep(0.01)
+    commit("1", "ab", "m1")
+    commit("2", "ac", "m2")
     _adapter(sw / f".3.{'cd' * 8}", "uncommitted")         # written, link not swapped in yet
     p = WeightPusher(_lent(tmp_path, lora_engines, lora=True), tmp_path / "rec", model_id="model-a",
                      log=lambda s: None)
     assert [r["label"] for r in p.follow_samplers(root)] == [1, 2]
     assert p.follow_samplers(root) == []
     os.symlink(f".3.{'cd' * 8}", sw / "3")
-    assert [r["label"] for r in p.follow_samplers(root)] == [3]
-    assert sorted(lora_engines[0].adapters) == ["model-a@1", "model-a@2", "model-a@3"]
+    time.sleep(0.01)
+    commit("checkpoint-000003", "ef", "named")              # platoon's checkpoint save of the next step
+    assert [r["label"] for r in p.follow_samplers(root)] == [3, 4]
+    assert sorted(lora_engines[0].adapters) == ["model-a@2", "model-a@3", "model-a@4"]
+    p2 = WeightPusher(_lent(tmp_path, lora_engines, lora=True), tmp_path / "rec", model_id="model-a",
+                      log=lambda s: None)
+    assert p2.follow_samplers(root) == []                   # a restarted pusher does not re-push
 
 
 def _req(url: str, method: str = "GET", body: dict | None = None) -> tuple[int, dict]:

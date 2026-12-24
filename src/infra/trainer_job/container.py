@@ -106,6 +106,10 @@ def serve_args(run: TrainerRun, *, port: int, addrs: list[str] | None = None) ->
                  "--target-modules", ",".join(L["targets"]),
                  "--megatron-to-hf-mode", "bridge", "--no-gradient-accumulation-fusion",
                  "--sglang-lora-backend", str(g.get("lora_backend", "triton"))]
+    if not lora and g.get("megatron_to_hf_mode"):
+        # mainline full FT loads the HF base through megatron-bridge (args.load falls back to --hf-checkpoint), as its
+        # own examples do; serve_tinker asserts the trainer loads the engines' frozen HF base
+        args += ["--megatron-to-hf-mode", str(g["megatron_to_hf_mode"])]
     if g.get("log_probs_chunk_size"):
         args += ["--log-probs-chunk-size", str(int(g["log_probs_chunk_size"]))]
     for k, v in sg.items():

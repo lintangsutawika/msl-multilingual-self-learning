@@ -119,7 +119,8 @@ def mainline_run(rollout: dict, trainer_dir: Path, run_id: str, sink_addr: str) 
     miles_src = env("MILES_TINKER_SRC", M["miles_src"])
     check_miles_pin(miles_src, env("MILES_TINKER_COMMIT", M["miles_commit"]))
     g.update(sif=env("BACKEND_SIF", M["sif"]), miles_src=miles_src,
-             extra_site=env("BACKEND_EXTRA_SITE", M["extra_site"]), extra_args=extra, rollout_external_flag=False)
+             extra_site=env("BACKEND_EXTRA_SITE", M["extra_site"]), extra_args=extra, rollout_external_flag=False,
+             megatron_to_hf_mode="bridge")
     if lora:
         g["lora"]["targets"] = list(M["lora_targets"])
         g["extra_args"] += ["--expert-model-parallel-size", env("BACKEND_EP", LORA_DEFAULTS["ep"]),

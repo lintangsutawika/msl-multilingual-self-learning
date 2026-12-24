@@ -281,30 +281,39 @@ class WeightPusher:
 
     # ------------------------------------------------------------------ mainline sampler dirs (watch mode)
     @staticmethod
-    def committed_samplers(tinker_root: str | Path) -> dict[int, Path]:
-        """mainline miles-tinker's committed sampler exports: <root>/<model_id>/sampler_weights/<name> (a symlink to
-        .<name>.<commit_id>/), name = the sampler version (1 = the launch save). {version: resolved dir}."""
-        out: dict[int, Path] = {}
+    def committed_samplers(tinker_root: str | Path) -> list[tuple[int, str, Path]]:
+        """mainline miles-tinker's committed sampler exports, oldest commit first: (commit time ns, name, resolved dir)
+        for every <root>/<model_id>/sampler_weights/<name> link to a .<name>.<commit_id>/ PEFT dir. Names are the
+        sampler version for unnamed saves (1 = the launch save) or the client's name (platoon's checkpoint saves)."""
+        out = []
         for link in Path(tinker_root).glob("*/sampler_weights/*"):
-            if link.name.startswith(".") or not link.name.isdigit():
+            if link.name.startswith("."):
                 continue
             try:
                 target = link.resolve(strict=True)
+                t = os.lstat(link).st_mtime_ns
             except (OSError, RuntimeError):
                 continue
             if (target / "adapter_config.json").exists():
-                out[int(link.name)] = target
-        return out
+                out.append((t, link.name, target))
+        return sorted(out)
 
     def follow_samplers(self, tinker_root: str | Path) -> list[dict]:
-        """Push every committed sampler version above the last pushed label, in order (label = the version)."""
-        last = self.rec.state().get("last_label")
+        """Push every newly committed sampler adapter, in commit order. Label = the previous label + 1 (one sampler
+        save per step, named or not: launch = 1, after k steps = k + 1, SPOOL_VERSION_SHIFT -1); a commit is pushed
+        once (keyed by its physical dir, so a re-save under a name is a new version)."""
+        st = self.rec.state()
+        seen = set(st.get("pushed_dirs") or [])
+        last = st.get("last_label")
         done = []
-        for v, path in sorted(self.committed_samplers(tinker_root).items()):
-            if last is not None and v <= int(last):
+        for _t, name, path in self.committed_samplers(tinker_root):
+            if path.name in seen:
                 continue
-            done.append(self.push_adapter(path, v))
-            last = v
+            label = 1 if last is None else int(last) + 1
+            done.append(self.push_adapter(path, label))
+            seen.add(path.name)
+            last = label
+            self.rec.save_state(pushed_dirs=sorted(seen), last_sampler_name=name)
         return done
 
 

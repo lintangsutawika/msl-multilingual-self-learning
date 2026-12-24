@@ -71,6 +71,8 @@ def _expected_from_mslkl(args: list[str], lora: bool) -> list[str]:
     args = _drop(args, "--rollout-external", 0)
     if not lora:
         args = _drop(args, "--ref-load")        # mainline loads the HF base (GPU-validated case full9b_no_ref_load)
+        i = args.index("--attention-backend") + 2   # ... through megatron-bridge, as mainline's full-FT examples
+        args = args[:i] + ["--megatron-to-hf-mode", "bridge"] + args[i:]
         i = args.index("--update-weight-local-checkpoint-dir")
         args[i + 1] = backend.MAINLINE["sink_local_dir"]
     return args
