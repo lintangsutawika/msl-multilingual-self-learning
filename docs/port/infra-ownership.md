@@ -482,7 +482,7 @@ disk-delta dtype cast, finding 4); **one SGLang for pool and trainer: 1.0.1** (`
 | trainer image | `miles-dev-202612110843.sif` + `~/hf-dev/train/extra-site-mainline` (tinker 0.40.1 + pyqwest) | the image ships no tinker SDK |
 | miles-tinker | detached worktree `~/hf-dev/train/miles-tinker-msl-kl-<commit>`, pinned by commit in backend.py | `bd695fc99` = `45a8974f2` + 3 fixes (findings 4, 7, 9); pushed to `msl-kl` (fast-forward) |
 | trainer algorithm | `~/hf-dev/train/platoon-msl-main-venv` (platoon 0.7.2 + tinker 0.40.1) + `docs/port/platoon-0.7-msl.patch` | mainline accepts only tinker 0.40.1 clients |
-| pool image | training-stack specs (`labsel*-plat`, `9b-lendtest`, `q36-lend`) on miles-dev; `POOL_SIF` overrides | eval specs keep `miles.sif` until decided |
+| pool image | training-stack specs (`labsel*-plat`, `9b-lendtest`, `q36-lend`) and the eval specs (`q36-eval*`, `9b-eval*`, `mlexpert-eval`, `q36-cc`, `mlexpert-cc`) on miles-dev (SGLang 1.0.1) | `POOL_SIF=/home/aci18914wh/mho-model-harness-optimization/miles.sif` (or the spec's `sif`) brings back SGLang 0.5.20 to reproduce old numbers |
 | host-local weight work (S7) | `src/infra/weights/agent_channel.py` + the node agent (`weights` feature) | done; adapters staged per host, deltas applied by the agents (no `/pull_weights`), host-local dir removed at unlend |
 | fleet (S2) | `src/infra/fleet` (+ `src/sandbox/fleet_client.py`) | done; host jobs run `python -m src.infra.fleet`, `harnessforge_src` dropped from the specs |
 | removal (S7) | `third_party/harnessforge` deleted; `tests/infra/test_no_harnessforge.py` | done |
@@ -539,7 +539,7 @@ S2 checks: `tests/infra/test_fleet.py` (fake-provider host: exec / stdin / uploa
 controller pings hosts still running the old daemon (same protocol).
 
 Known gaps: replaying weights into an engine that restarted mid-run (F1's stream-keyed host checkpoint is done, the
-replay is not); the eval specs stay on `miles.sif` (SGLang 0.5.20) until decided.
+replay is not). The eval specs moved to SGLang 1.0.1 (below); the 35B base is re-measured on it after the merge.
 
 ### Old-vs-new pool parity (for the record; job 3291579)
 
@@ -554,6 +554,16 @@ TP1 engines of SGLang 0.5.20 (`miles.sif`) vs 1.0.1 (`miles-dev`), same weights.
 The 9B is numerically the same model across the two SGLang versions; the 35B MoE moved more on prefill logprobs (kernel
 / routing changes between 0.5.20 and 1.0.1). Eval baselines measured on 0.5.20 are not directly comparable for the 35B;
 re-measure the 35B base on 1.0.1 before comparing new 35B evals to them.
+
+**Eval specs on 1.0.1 (2026-12-24).** The Lite / lab eval pools (`msl-pool-q36-eval*`, `msl-pool-9b-eval*`,
+`msl-pool-mlexpert-eval`) and the Claude Code pools (`msl-pool-q36-cc`, `msl-pool-mlexpert-cc`) now start on
+`miles-dev-202612110843.sif`. CPU check in both images (`~/infra-work/eval_spec_probe.{sh,py}`): every switched spec's
+engine argv (rendered by the agent + the keyed launcher's keys) parses, the CC pools' parsers exist (reasoning `qwen3`,
+tool calls `qwen3_coder`), the router args parse, and each `msl.request_defaults` validates as an SGLang chat request,
+with its `chat_template_kwargs` rendering through the model's chat template. Baselines measured on 0.5.20 are
+comparable to 1.0.1 numbers only within seed noise (the lpdiff investigation of the 35B prefill differences); the 35B base
+is re-measured on 1.0.1 right after the merge. To reproduce an old number exactly, start the pool with
+`POOL_SIF=/home/aci18914wh/mho-model-harness-optimization/miles.sif` (SGLang 0.5.20); the spec's `sif` can be set the same way.
 
 ### 35B stage (b) on the new stack (2026-12-24, `scripts/port/lora_parity_test.py`, `PARITY_FRESH=512`)
 
