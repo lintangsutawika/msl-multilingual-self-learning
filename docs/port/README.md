@@ -76,8 +76,9 @@ and pushes each adapter version with disk-lora: every lent engine `/load_lora_ad
 `<trainer run>/adapters/current.json` names it (the forwarder sends it per call and records its version). Use the
 LoRA lend pool `configs/pool/msl-pool-q36-lend.json` (per-expert layout; a multi-node copy for a full run) with
 `configs/runs/labsel-35b.yaml` (lr 1e-5, KL 0: the engine refuses KL under LoRA); the smoke is
-`scripts/port/run_labsel35_smoke.sh` (`labsel-35b-smoke.yaml`). The stage-3 gate for a LoRA pool is the launch adapter
-push: adapter v1 loaded on every lent engine. Refused only when the engines cannot take the adapters: a LoRA run on a pool
+`scripts/port/run_labsel35_smoke.sh` (`labsel-35b-smoke.yaml`). The lent LoRA engines serve the base until the trainer algorithm's
+first sampler save pushes adapter v1 (after the min_ready gate), so stage 3 gates on the engines answering and
+`up train --wait-ready` on the launch adapter push (adapter v1 loaded on every lent engine). Refused only when the engines cannot take the adapters: a LoRA run on a pool
 without `--enable-lora` engines (the old `run_q36*.sh` pools, merged-weight sync) or a shared-outer expert-LoRA pool
 (`msl-pool-q36-lora.json`). The old MILES LoRA path stays: `TRAINER_KIND=miles scripts/port/run_q36lab3.sh start`.
 The trainer algorithm loads the tokenizer offline from the HF hub cache: on ABCI

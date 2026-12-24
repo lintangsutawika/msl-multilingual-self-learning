@@ -49,11 +49,7 @@ class FakeOps:
             eng.mkdir(parents=True, exist_ok=True)
             if self.engine == "ok":
                 (eng / "gateway.json").write_text(json.dumps({"status": "ready", "url": "http://e:1"}))
-                if self.lora and self.adapter == "ok":   # the launch push: adapter v1 loaded on every lent engine
-                    ad = Path(env["TRAINER_DIR"]) / "adapters"
-                    ad.mkdir(parents=True, exist_ok=True)
-                    (ad / "current.json").write_text(json.dumps({"name": "m@1", "version": 1, "engines": [
-                        f"http://n:{i}" for i in range(2)]}))
+
             elif self.engine == "dies":
                 self.jobs[job]["state"] = "F"
         return job
@@ -137,7 +133,15 @@ class FakeOps:
         if path.name == "START_ALGORITHM":
             G.write_status(path.parent, "connected")
         elif path.name == "GO":
-            G.write_status(path.parent, "waiting", ready=0, threshold=8, policy_version=0)
+            if self.lora:   # threshold met at once; the first step's sampler save pushes adapter v1
+                G.write_status(path.parent, "training", ready=8, threshold=8, policy_version=0)
+                if self.adapter == "ok":
+                    ad = path.parent.parent / "adapters"
+                    ad.mkdir(parents=True, exist_ok=True)
+                    (ad / "current.json").write_text(json.dumps({"name": "m@1", "version": 1, "engines": [
+                        f"http://n:{i}" for i in range(2)]}))
+            else:
+                G.write_status(path.parent, "waiting", ready=0, threshold=8, policy_version=0)
         elif path.name == "STOP_ALGORITHM":
             G.write_status(path.parent, "ended", rc=0)
 
@@ -326,21 +330,25 @@ LORA = {"POOL_SPEC": str(REPO / "configs/pool/msl-pool-q36-lend.json"),
         "RUN_CONFIG": str(REPO / "configs/runs/labsel-35b-smoke.yaml")}
 
 
-def test_lora_trainer_stage_waits_for_the_launch_adapter_push(env):
+def test_lora_trainer_stage_and_the_launch_adapter_push(env):
+    """LoRA: the lent engines serve the base until the algorithm's first sampler save pushes adapter v1, so stage 3
+    gates on the engines, and `up train --wait-ready` on training + adapter v1 on every lent engine."""
     ops = FakeOps(lora=True)
     x = ctx(env, ops, **LORA)
-    S.up_all(x)
+    S.up_inference(x); S.up_experience(x); S.up_trainer(x)
     eng = next(v for v in ops.jobs.values() if v["script"].endswith("backend.pbs"))["env"]
     assert (eng["LR"], eng["KL_COEF"], eng["ALGORITHM_GATE"]) == ("1e-05", "0.0", "1")
+    S.up_train(x, wait_ready=True)
+    S.up_dispatch(x)
     assert set(x.st.stages) == set(S.ORDER)
 
 
-def test_lora_adapter_never_pushed_stops_before_the_algorithm(env):
+def test_lora_adapter_never_pushed_fails_the_train_gate(env):
     ops = FakeOps(lora=True, adapter="never")
     x = ctx(env, ops, **LORA)
+    S.up_inference(x); S.up_experience(x); S.up_trainer(x)
     with pytest.raises(S.StageError, match="adapter v1"):
-        S.up_all(x)
-    assert ("touch", "START_ALGORITHM") not in ops.calls and "rollout-t1" not in [c[1] for c in ops.calls if c[0] == "qsub"]
+        S.up_train(x, wait_ready=True)
 
 
 def test_launched_switches_win_over_a_later_shell(env):

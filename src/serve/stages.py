@@ -305,14 +305,13 @@ def up_trainer(x: Ctx, restart: bool = False) -> None:
         mine = _lent_mine(x)
         vs = {u: v for n in mine.values() for u, v in (n.get("engines") or {}).items()}
         recs = {n.get("adapter_record") for n in mine.values() if n.get("adapter_record")}
-        if recs:   # LoRA: the launch adapter push (v1) is loaded on every lent engine (current.json is written after)
+        ok = bool(vs) and all(v is not None for v in vs.values())
+        if recs:   # LoRA: the engines serve the base until the trainer algorithm's first sampler save pushes adapter v1
             cur = [ops.read_json(Path(r)) or {} for r in recs]
-            loaded = {e for c in cur for e in (c.get("engines") or [])}
-            ok = all(int(c.get("version") or 0) >= 1 for c in cur) and len(loaded) >= len(vs) > 0
-            return ok, f"adapter {[c.get('name') for c in cur]} v{[c.get('version') for c in cur]} on {len(loaded)} engines"
-        return bool(vs) and all(v is not None for v in vs.values()), f"engine versions {sorted(set(map(str, vs.values())))}"
-    x.wait("launch push: every lent engine holds the launch weights (LoRA: adapter v1 loaded)", pushed,
-           L.wait_s("PUSH_WAIT", 900))
+            return ok, (f"engine versions {sorted(set(map(str, vs.values())))}; adapter "
+                        f"{[c.get('version') for c in cur] if any(cur) else 'not pushed yet (v1 comes with the first step)'}")
+        return ok, f"engine versions {sorted(set(map(str, vs.values())))}"
+    x.wait("lent engines answer with their weight version (full FT: the launch sync)", pushed, L.wait_s("PUSH_WAIT", 900))
     if L.experience:
         ops.touch(eng / "START_ALGORITHM")
 
@@ -358,6 +357,15 @@ def up_train(x: Ctx, wait_ready: bool = False) -> None:
         x.wait("enough ready experiences: training", lambda: (
             (ops.read_json(eng / "algorithm.json") or {}).get("status") == "training",
             f"{(ops.read_json(eng / 'algorithm.json') or {}).get('ready', 0)} ready"), L.wait_s("TRAIN_WAIT", 86400))
+        recs = {n.get("adapter_record") for n in _lent_mine(x).values() if n.get("adapter_record")}
+        if recs:   # LoRA: the launch adapter push, done by the algorithm's first sampler save
+            def adapter_v1():
+                cur = [ops.read_json(Path(r)) or {} for r in recs]
+                n_eng = len({u for v in _lent_mine(x).values() for u in (v.get("engines") or {})})
+                loaded = {e for c in cur for e in (c.get("engines") or [])}
+                return (all(int(c.get("version") or 0) >= 1 for c in cur) and len(loaded) >= n_eng > 0,
+                        f"adapter {[c.get('name') for c in cur]} v{[c.get('version') for c in cur]} on {len(loaded)} engines")
+            x.wait("launch adapter push: adapter v1 loaded on every lent engine", adapter_v1, L.wait_s("PUSH_WAIT", 900))
 
 
 # --- 5 dispatch -------------------------------------------------------------------------------------------------------
@@ -452,6 +460,7 @@ def _gone(x: Ctx, job: str, timeout: float) -> None:
 def down_dispatch(x: Ctx, user: str | None = None, drain: bool = False) -> None:
     L, st, ops = x.L, x.st, x.ops
     users = [user] if user else list(st.clients)
+    stopped = set()
     for u in users:
         job, run = st.clients.get(u, ""), st.client_runs.get(u, _user_run(L, u))
         if drain and job and x.alive(job):
@@ -460,10 +469,11 @@ def down_dispatch(x: Ctx, user: str | None = None, drain: bool = False) -> None:
             _gone(x, job, L.wait_s("DRAIN_WAIT", 86400))
         elif job:
             x.log(f"dispatcher {u}: qdel {job}" + ("" if ops.qdel(job) else " (not running)"))
+        stopped.add(job)
         st.clients.pop(u, None)
-    if user is None:
+    if user is None:   # jobs of this run's dispatchers the state does not know (an earlier launch's, a lost state)
         pre = L.rollout_run
-        _leftovers(x, lambda n: n == pre or n.startswith(pre + "-"), set())
+        _leftovers(x, lambda n: n == pre or n.startswith(pre + "-"), stopped)
     st.stages.pop("dispatch", None)
     x.sf.save(st)
 
@@ -493,7 +503,8 @@ def down_trainer(x: Ctx) -> None:
     _leftovers(x, lambda n: n == L.trainer_run, {st.trainer_job})
     if L.trainer_kind == "platoon" and L.pool_spec:
         p = ops.pool(L.pool_spec, "unlend", "--to", L.backend_run_id, "--run-dir", str(L.trainer_dir))
-        x.log("unlend: nodes back to the pool (base reloaded + verified)" if p.returncode == 0 else
+        x.log("unlend: nodes back to the pool (full FT: base reloaded + verified; LoRA: adapters unloaded; a no-op "
+              "if the Trainer job already returned them)" if p.returncode == 0 else
               f"unlend failed: retry POOL_SPEC={L.pool_spec} scripts/port/pool.sh unlend --to {L.backend_run_id}")
     st.stages.pop("trainer", None)
     st.stages.pop("train", None)
@@ -599,11 +610,12 @@ READINESS = {
     "experience": "service /v1/health answers; the run exists with the run config's ready policy; resolved config "
                   "written",
     "trainer": "pool nodes lent to the run (drained, checked, forward; LoRA pools: adapter checks); trainer engine "
-               "gateway ready (attached to the lent engines; LoRA: disk-lora mode); launch push: every lent engine "
-               "reports a weight version (LoRA: adapter v1 loaded on every lent engine, adapters/current.json); "
-               "trainer algorithm connected (algorithm.json)",
+               "gateway ready (attached to the lent engines; LoRA: disk-lora mode); lent engines answer with their "
+               "weight version (full FT: the launch sync; LoRA: the base until the first step); trainer algorithm "
+               "connected (algorithm.json)",
     "train": "GO -> the algorithm's handshake (ready policy / config + policy version) passed (registered); it then "
-             "waits for trainer.min_ready ready experiences (default one batch) before its first step",
+             "waits for trainer.min_ready ready experiences (default one batch) before its first step (--wait-ready: "
+             "until training; LoRA: then the launch adapter push, adapter v1 loaded on every lent engine)",
     "dispatch": "client job known to PBS (--wait: running and endpoint.env written); restartable on its own; "
                 "`--user U` adds another user with its own experience run and token",
 }
