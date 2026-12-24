@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .agent_channel import AgentChannel, ChannelError
 from .records import Records, read_json, write_json
 
 
@@ -60,6 +61,8 @@ class LentEngines:
     lora: bool = False
     adapter_dir: str | None = None
     lora_keep: int = 3
+    pool_dir: str | None = None          # <state_root>/<pool_id>: the node agents' weights channel
+    nodes: list[int] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -70,7 +73,15 @@ class LentEngines:
         return cls(urls=[u.rstrip("/") for u in r["engine_urls"]], engine_local_dir=r["engine_local_dir"],
                    hf_checkpoint=r["hf_checkpoint"], admin_key_file=r.get("admin_api_key_file"),
                    lora=bool(r.get("lora")), adapter_dir=r.get("adapter_dir"), lora_keep=int(r.get("lora_keep") or 3),
-                   raw=r)
+                   pool_dir=(str(Path(r["state_root"]) / r["pool_id"]) if r.get("state_root") and r.get("pool_id")
+                             else None),
+                   nodes=[int(n) for n in r.get("nodes") or []], raw=r)
+
+    @property
+    def host_root(self) -> str:
+        """The run's host-local dir on every lent host (engine_local_dir's parent; adapters/ and the streams live
+        under it)."""
+        return os.path.dirname(self.engine_local_dir.rstrip("/"))
 
     def hosts(self) -> dict[str, list[str]]:
         out: dict[str, list[str]] = {}
@@ -117,6 +128,12 @@ class WeightPusher:
         key = Path(lent.admin_key_file).read_text().strip() if lent.admin_key_file else None
         self._client = client or (lambda url, k=key: EngineClient(url, k))
         self.log = log
+        # host-local work through the pool's node agents (stock SGLang only; adapters loaded from local disk) when every
+        # lent node's agent offers it; else the engines' own /pull_weights and adapters read from /groups
+        self.channel = (AgentChannel(lent.pool_dir, lent.nodes)
+                        if lent.pool_dir and AgentChannel.supported(lent.pool_dir, lent.nodes) else None)
+        if self.channel is not None:
+            self.log(f"[pusher] host-local work through the node agents of nodes {lent.nodes}")
 
     # ------------------------------------------------------------------ helpers
     def _each(self, urls: list[str], fn: Callable[[str], Any]) -> dict[str, str]:
@@ -154,13 +171,25 @@ class WeightPusher:
         """pull_weights(0) on one engine per host: materialize the host-local base for this stream (miles' warmup)."""
         sid = stream_id(source_dir)
         _, st = self.label_for(sid, self.label_shift)
-        res = self._each([us[0] for us in self.lent.hosts().values()], lambda u: self._client(u).call(
-            "POST", "/pull_weights", {"target_version": 0, "local_checkpoint_dir": st["local_dir"],
-                                      "source_dir": str(source_dir)}))
+        res = self._pull(source_dir, 0, st["local_dir"], sid)
         if any(r != "ok" for r in res.values()):
             raise PushError(f"seed failed: {res}")
         self._save_stream(st, last_label=st.get("last_label"))
         return res
+
+    def _pull(self, source_dir: str | Path, version: int, local: str, sid: str) -> dict[str, str]:
+        """Bring every lent host's local copy to `version`: by the node agents (host_apply, stock SGLang), else by
+        SGLang's /pull_weights on one engine per host. {host or url: "ok" | error}."""
+        if self.channel is not None:
+            try:
+                out = self.channel.run("delta", local_dir=local, base_dir=self.lent.hf_checkpoint,
+                                       source_dir=str(source_dir), target_version=int(version), stream_id=sid)
+                return {f"node{n}": "ok" for n in out}
+            except ChannelError as e:
+                return {"agents": str(e)[:500]}
+        return self._each([us[0] for us in self.lent.hosts().values()], lambda u: self._client(u).call(
+            "POST", "/pull_weights", {"target_version": int(version), "local_checkpoint_dir": local,
+                                      "source_dir": str(source_dir)}))
 
     def push_delta(self, source_dir: str | Path, file_version: int) -> dict:
         t0 = time.time()
@@ -170,9 +199,7 @@ class WeightPusher:
         vdir = Path(source_dir) / f"weight_v{int(file_version):06d}"
         if not (vdir / "model.safetensors.index.json").exists():
             raise PushError(f"{vdir} is not published (no index)")
-        pulls = self._each([us[0] for us in self.lent.hosts().values()], lambda u: self._client(u).call(
-            "POST", "/pull_weights", {"target_version": int(file_version), "local_checkpoint_dir": local,
-                                      "source_dir": str(source_dir)}))
+        pulls = self._pull(source_dir, int(file_version), local, sid)
         if any(r != "ok" for r in pulls.values()):
             self.rec.append({"label": label, "kind": "delta", "stream_id": sid, "file_version": int(file_version),
                              "path": str(vdir), "engines": pulls, "stage": "pull", "push_s": round(time.time() - t0, 3)})
@@ -236,20 +263,33 @@ class WeightPusher:
         os.replace(tmp, dest)
         return dest
 
+    def local_adapter(self, name: str) -> str:
+        return f"{self.lent.host_root}/adapters/{name}"
+
     def push_adapter(self, src_dir: str | Path, label: int) -> dict:
         t0 = time.time()
         path = self.stage_adapter(src_dir, label)
         name = self.adapter_name(label)
+        t_stage = 0.0
+        load_path = str(path)
+        if self.channel is not None:
+            # one copy per host to local disk, then the host's engines load it from there (not 8 reads of /groups)
+            try:
+                self.channel.run("adapter", src=str(path), dest=self.local_adapter(name), timeout=900)
+                load_path = self.local_adapter(name)
+            except ChannelError as e:
+                self.log(f"[pusher] host-local staging of {name} failed, engines read {path}: {e}")
+            t_stage = time.time() - t0
 
         def load(u: str) -> None:
             try:
-                self._client(u).call("POST", "/load_lora_adapter", {"lora_name": name, "lora_path": str(path)})
+                self._client(u).call("POST", "/load_lora_adapter", {"lora_name": name, "lora_path": load_path})
             except PushError as e:
                 if "already loaded" not in str(e):
                     raise
         res = self._each(self.lent.urls, load)
         rec = {"label": int(label), "kind": "adapter", "name": name, "path": str(path), "source": str(src_dir),
-               "engines": res, "push_s": round(time.time() - t0, 3)}
+               "load_path": load_path, "engines": res, "stage_s": round(t_stage, 3), "push_s": round(time.time() - t0, 3)}
         self.rec.append(rec)
         if any(r != "ok" for r in res.values()):
             raise PushError(f"adapter {name} failed on {[u for u, r in res.items() if r != 'ok']}")
@@ -257,7 +297,8 @@ class WeightPusher:
                                                         "engines": list(self.lent.urls), "t": time.time()})
         self.rec.save_state(mode="lora", last_label=int(label), last_name=name)
         self.retire()
-        self.log(f"[pusher] adapter {name} on {len(res)} engines in {rec['push_s']:.1f}s")
+        self.log(f"[pusher] adapter {name} on {len(res)} engines in {rec['push_s']:.1f}s"
+                 + (f" (host-local staging {t_stage:.1f}s)" if load_path != str(path) else ""))
         return rec
 
     def loaded_labels(self) -> list[int]:
@@ -277,6 +318,11 @@ class WeightPusher:
                 "POST", "/unload_lora_adapter", {"lora_name": n}))
             self.rec.append({"label": lb, "kind": "retire", "name": name, "engines": res})
             out.append(name)
+            if self.channel is not None:
+                try:   # the host-local copy (the /groups dir stays for the exports)
+                    self.channel.submit("remove", paths=[self.local_adapter(name)])
+                except OSError:
+                    pass
         return out
 
     # ------------------------------------------------------------------ mainline sampler dirs (watch mode)

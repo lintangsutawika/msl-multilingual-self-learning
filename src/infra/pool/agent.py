@@ -38,7 +38,8 @@ from ..pool.state import PoolDir, write_json
 POLL = float(os.environ.get("HF_POOL_POLL", 5))
 #: what this agent supports; the controller checks it before lending a node (an older agent
 #: would route lent engines or restart them on the base policy)
-FEATURES = ("lend",)
+# "weights": host-local weight work for the WeightPusher (src/infra/weights/agent_channel.py)
+FEATURES = ("lend", "weights")
 
 
 _LOG_FILE: Path | None = None      # live agent log (the batch log only lands at job end on PBS)
@@ -397,6 +398,9 @@ class NodeAgent:
         log(f"node {self.i} on {self.host} ({self.ip}): {len(self.gpus)} GPUs, "
             f"tp={self.tp} dp={self.dp}")
         self.publish("starting")
+        from ..weights.agent_channel import WeightsWorker   # stdlib; numpy/zstandard only when a delta is applied
+        weights = WeightsWorker(self.d.dir, self.i, log=log)
+        weights.start()
         for e in self.engines:
             self.start_engine(e)
         status = "starting"

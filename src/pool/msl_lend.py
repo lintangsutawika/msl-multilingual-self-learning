@@ -256,6 +256,7 @@ def unlend(cfg: dict[str, Any], *, to: str | None = None, nodes: list[int] | Non
             _write(rec_path, rec)
         raise
     vs = {u: v for u, v in mp.engine_versions(cfg, urls).items()}
+    _remove_host_local(cfg, mine, rec_path, log)
     if rec_path:
         rec = _read(rec_path)
         rec.update(status="returned", returned_at=time.time(), returned_versions=vs)
@@ -267,6 +268,27 @@ def unlend(cfg: dict[str, Any], *, to: str | None = None, nodes: list[int] | Non
     if mp.lora_mode(cfg):
         out.update(unloaded=unloaded, base_reloaded=reload)
     return out
+
+
+def _remove_host_local(cfg: dict[str, Any], nodes: list[int], rec_path: Path | None,
+                       log: Callable[[str], None] = mp.log) -> None:
+    """After an unlend: the run's host-local dir on the returned hosts (its delta-stream checkpoints and staged
+    adapters, e.g. 18 GB of /dev/shm per 9B stream) is removed by the node agents. Best effort, never fails the unlend."""
+    rec = _read(rec_path) if rec_path else {}
+    eld = rec.get("engine_local_dir")
+    if not eld:
+        return
+    root = os.path.dirname(str(eld).rstrip("/"))
+    try:
+        from src.infra.weights.agent_channel import AgentChannel
+        d = mp.pool_dir(cfg).dir
+        if not AgentChannel.supported(d, nodes):
+            log(f"host-local {root}: left in place (node agents without the weights feature)")
+            return
+        AgentChannel(d, nodes).run("remove", paths=[root], timeout=120)
+        log(f"host-local {root} removed on nodes {nodes}")
+    except Exception as e:  # noqa: BLE001
+        log(f"host-local {root} not removed: {e}")
 
 
 def _unload_run_adapters(cfg: dict[str, Any], p, nodes: list[int], *, log: Callable[[str], None] = mp.log,
