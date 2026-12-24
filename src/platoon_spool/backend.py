@@ -127,6 +127,7 @@ def mainline_run(rollout: dict, trainer_dir: Path, run_id: str, sink_addr: str) 
         m["megatron_model_type"] = env("MEGATRON_MODEL_TYPE", M["lora_megatron_model_type"])
     else:
         m["megatron_model_type"] = env("MEGATRON_MODEL_TYPE", M["megatron_model_type"])
+    m["ref_load"] = None     # mainline: the trainer loads the HF base (serve_tinker asserts load == hf_checkpoint)
     run["rollout"]["engine_local_dir"] = M["sink_local_dir"]
     run["export"]["version_offset"] = 2 if lora else M["export_version_offset"]
     run["msl_push"] = {"flavour": "mainline", "sink": sink_addr, "label_shift": 0 if lora else M["label_shift"],

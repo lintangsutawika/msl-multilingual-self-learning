@@ -74,7 +74,9 @@ def serve_args(run: TrainerRun, *, port: int, addrs: list[str] | None = None) ->
     args = [
         "--hf-checkpoint", m["hf_checkpoint"],
         # LoRA: the frozen base comes from --hf-checkpoint (the bridge's HF load hides the adapters)
-        *([] if lora else ["--ref-load", m["ref_load"]]),
+        # mainline loads the trainer from --hf-checkpoint (it asserts trainer and engines load the same frozen HF base):
+        # no --ref-load there (model.ref_load null)
+        *([] if lora or not m.get("ref_load") else ["--ref-load", m["ref_load"]]),
         "--tinker-train-mode", train_mode(run), "--tinker-server-port", str(port),
         "--tinker-checkpoint-root", str(run.paths.tinker_root),
         "--tinker-base-model", m["name"],
