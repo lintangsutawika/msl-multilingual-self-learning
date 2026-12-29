@@ -11,7 +11,7 @@
 # R = test-split percentile of the submitted file; A = R - mean R of the task's finished experiments within
 # window = +-SPOOL_LAB_WINDOW record indices (default: SPOOL_MAX_STALENESS) (>= SPOOL_LAB_MIN_PEERS, else after SPOOL_LAB_PEER_TIMEOUT the task's running mean);
 # accum2: A = (1-SPOOL_LAB_ALPHA)*peer/1.1 + SPOOL_LAB_ALPHA*headroom-closed vs R_frontier (SPOOL_LAB_FRONTIER_REF best|randk|topk, K);
-# every experiment is trained. Budget per experiment: 60 min, 200 calls, 600 s commands, 2 CPUs / 16 GB.
+# every experiment is trained. Budget per experiment (deep): 150 min, 500 calls, 600 s commands, 2 CPUs / 16 GB.
 # Mixed GPU/CPU sandboxes (LAB_MIXED=1, default; docs/labsel/DESIGN.md §8): the GPU/memory-bound tasks of LAB_GPU_TASKS
 # (base/gpu_tasks_dojo.json, 21 of 113) run in shared-GPU sandboxes (4 experiments per H200, 5 CPUs / 55 GB each, CUDA
 # PyTorch image, prompt states the shared GPU) on 2 rt_HF hosts x 32 = 64 (LAB_INFLIGHT_GPU); the rest and every selector
@@ -23,7 +23,7 @@
 # Default stack (scripts/port/launch_lab.sh, docs/port/README.md "Defaults and opt-outs"): trainer algorithm (platoon) +
 # miles-tinker Trainer on the lent pool nodes (single-key pool msl-pool-labsel1-plat.json), the external LabAgent, the
 # experience service and the run config RUN_CONFIG (default configs/runs/labsel1.yaml: `credit: lab`, per-experiment loss
-# norm, batch_experiences, steps, lr, KL; on this path the SPOOL_* / batch / NUM_ROLLOUT / LR exports below are the old
+# norm, task groups (dispatch.group_size, trainer.batch_groups), steps, lr, KL; on this path the SPOOL_* / batch / NUM_ROLLOUT / LR exports below are the old
 # path's and are NOT read by the trainer: change the run config instead). Check with
 #   scripts/port/run_labsel.sh dry-run
 # Opt-out, the old path: TRAINER_KIND=miles (alias TRAINER_BACKEND=miles) (MILES trainer + weight watcher, installed agent, forwarder spool,
@@ -54,8 +54,12 @@ export DISPATCH_EXCLUDE_SATURATED=${DISPATCH_EXCLUDE_SATURATED:-1}
 export LAB_INFLIGHT=${LAB_INFLIGHT:-160} LAB_PER_TASK=${LAB_PER_TASK:-4} LAB_TASK_QUOTA=${LAB_TASK_QUOTA:-8}
 export ROUNDS_IN_FLIGHT=$LAB_INFLIGHT DISPATCH_LAUNCH_BATCH=${DISPATCH_LAUNCH_BATCH:-16}
 export LAB_CPUS=${LAB_CPUS:-2} LAB_MEMORY_MB=${LAB_MEMORY_MB:-16384}
-export LAB_EXP_MAX_SECONDS=${LAB_EXP_MAX_SECONDS:-3600} LAB_EXP_MAX_ITER=${LAB_EXP_MAX_ITER:-200} TERMINAL_MAX_TIMEOUT=${TERMINAL_MAX_TIMEOUT:-600}
-export AGENT_TIMEOUT_MULTIPLIER=${AGENT_TIMEOUT_MULTIPLIER:-1} TRIAL_MAX_SECONDS=${TRIAL_MAX_SECONDS:-9000} DISPATCH_TRIAL_TIMEOUT=${DISPATCH_TRIAL_TIMEOUT:-10800}
+# Lab format v2 deep (docs/labsel/LAB_V2.md §3; the training default): 2 parallel experiments per visit, 150 min / 500
+# steps per experiment (LAB_EXP_MAX_SECONDS / LAB_EXP_MAX_ITER override); a visit runs for the lab's budget
+# (LAB_TOTAL_SECONDS / LAB_TOTAL_STEPS, the lab's defaults 41400 s / 3000 steps). Threads stay the sandbox's CPUs.
+export LAB_PRESET=${LAB_PRESET:-deep} LAB_THREADS=${LAB_THREADS:-$LAB_CPUS} TERMINAL_MAX_TIMEOUT=${TERMINAL_MAX_TIMEOUT:-600}
+# The task's agent timeout (7200 s) x 2 covers a 150-min experiment + its 5-min watchdog grace; the outer kill above it.
+export AGENT_TIMEOUT_MULTIPLIER=${AGENT_TIMEOUT_MULTIPLIER:-2} TRIAL_MAX_SECONDS=${TRIAL_MAX_SECONDS:-14400} DISPATCH_TRIAL_TIMEOUT=${DISPATCH_TRIAL_TIMEOUT:-18000}
 export LAB_MIN_FIELD_CHARS=${LAB_MIN_FIELD_CHARS:-20} LAB_VALIDATE_CAP=${LAB_VALIDATE_CAP:-5} LAB_DIR_CODE_LEN=${LAB_DIR_CODE_LEN:-16}
 export LAB_KEEP_MAX_MB=${LAB_KEEP_MAX_MB:-200} LAB_CODE_MAX_MB=${LAB_CODE_MAX_MB:-10} DISPATCH_LAB_RECORD=${DISPATCH_LAB_RECORD:-1}
 export ROLLOUT_BATCH_SIZE=${ROLLOUT_BATCH_SIZE:-128} GLOBAL_BATCH_SIZE=${GLOBAL_BATCH_SIZE:-128} SPOOL_MAX_STALENESS=${SPOOL_MAX_STALENESS:-6}

@@ -13,7 +13,11 @@ environments[].workflow: "src.experience.workflow:ExperienceWorkflow", with work
     shared_payload                                  read token files on the shared filesystem (else via the service)
     kinds                                           experience kinds to train (default: the run's)
 
-One draw = one group = one experience (group_size 1). The workflow claims an experience, converts its steps with
+One draw = one platoon group = one claimed UNIT (platoon's workflow_config.group_size stays 1: the service gives the
+members). A claim is either an ungrouped experience (dispatch.group_size 1, selectors), exactly as before, or a TASK
+GROUP's ready members (dispatch.group_size G > 1, src/experience/groups.py): the members are run as the group's
+rollouts, each converted alone and stamped with its experience and group ids (the estimator's group baseline reads
+them). For each experience the workflow converts its steps with
 platoon's own converter (get_train_data_for_trajectory_collection: TITO prefix-merging, so rows = MSL segments; the
 segments today's seg_ok drops -- unaligned, over max_tokens, stale at claim -- are excluded steps), and lets
 GroupRolloutWorkflow run the rest: the entry's credit estimator (src/credit), the error-token filter, the verdict.
@@ -180,6 +184,7 @@ class ExperienceWorkflow(GroupRolloutWorkflow):
         self._take_lock: asyncio.Lock | None = None
         self._lock_loop = None
         self.groups: dict[str, int] = {}
+        self._group_exps: dict[str, list[str]] = {}   # a task group's id -> its member experiences
         self._entry_credit: dict = {}
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -197,7 +202,8 @@ class ExperienceWorkflow(GroupRolloutWorkflow):
                               for k, v in dict(value or {}).items()}
 
     def settled_add(self, exp: str) -> None:
-        self.settled.add(exp)
+        """An experience, or a task group (all its member experiences), is settled."""
+        self.settled |= set(self._group_exps.get(exp) or [exp])
 
     def resumed(self, settled: list[str]) -> None:
         """load_state of a resumed checkpoint: its settled experiences are durable (trained, or kept to be trained)."""
@@ -283,8 +289,10 @@ class ExperienceWorkflow(GroupRolloutWorkflow):
         if self.inert:
             raise RuntimeError("ExperienceWorkflow without a service (the eval phase's): it claims nothing")
         m = await self._claim()
-        exp = m["exp"]
+        exp = m["exp"]   # a task group's manifest has exp = its group id
         self._taken[exp] = m
+        if m.get("kind") == "group":
+            self._group_exps[exp] = [x["exp"] for x in m["members"]]
         self.last_exp = exp
         try:
             out = await super().arun_episode({**data, "task_id": exp, "experience_task": m.get("task")})
@@ -294,6 +302,14 @@ class ExperienceWorkflow(GroupRolloutWorkflow):
             self.settled_add(exp)
         self._log_group(m, out)
         return out
+
+    async def _run_group_rollouts(self, data: dict) -> list:
+        """A task group: its members, one rollout each (claims, converted concurrently); an ungrouped experience:
+        platoon's own path (group_size 1), as before."""
+        m = self._taken.get(data["task_id"]) or {}
+        if m.get("kind") != "group":
+            return await super()._run_group_rollouts(data)
+        return list(await asyncio.gather(*(self.arun_episode_single(data, i) for i in range(len(m["members"])))))
 
     def build_result(self, m: dict, steps: list[dict]):
         """(TrajectoryCollectionResult, info) of one claimed experience: its kept segments as platoon's converter
@@ -343,10 +359,15 @@ class ExperienceWorkflow(GroupRolloutWorkflow):
                 d.loss_fn_inputs[NORM_GROUP_KEY] = tinker.TensorData.from_torch(torch.tensor([gid], dtype=torch.int64))
         info = {"segments": len(segs), "rows": len(result.datums), "dropped": dropped, "staleness": staleness,
                 "calls": len(calls)}
+        result.experience_id = exp                    # the estimator's member -> experience map
+        result.experience_group = m.get("_group")     # None: an ungrouped experience
         return result, info
 
     async def arun_episode_single(self, data: dict, rollout_number: int = 0) -> MemberOutcome:
         m = self._taken[data["task_id"]]
+        if m.get("kind") == "group":   # member rollout_number of the group
+            m = {**m["members"][rollout_number], "_group": m["group"], "_claim_rtt": m.get("_claim_rtt", 0.0)}
+            self._taken[data["task_id"]]["members"][rollout_number] = m
         try:
             steps = await asyncio.to_thread(manifest_steps, self.client, m, self.shared_payload)
             result, info = await asyncio.to_thread(self.build_result, m, steps)
@@ -370,6 +391,8 @@ class ExperienceWorkflow(GroupRolloutWorkflow):
 
     # ---- the pipeline log -----------------------------------------------------------------------------------------
     def _log_group(self, m: dict, out) -> None:
+        if m.get("kind") == "group":
+            return self._log_task_group(m, out)
         act = zero = 0
         for d in list(out or []):
             mask = d.loss_fn_inputs["mask"].to_torch() > 0
@@ -399,6 +422,51 @@ class ExperienceWorkflow(GroupRolloutWorkflow):
                 self._group_stats().scalar(**{"experience/zero_adv_token_frac": zero / act})
             except Exception:  # noqa: BLE001 - outside a group (tests)
                 pass
+
+    def _log_task_group(self, m: dict, out) -> None:
+        """A task group's pipeline line: the group's facts (fill time, size at close, start-time spread, each
+        member's wave / slot / state) and each member's conversion."""
+        act = zero = 0
+        for d in list(out or []):
+            mask = d.loss_fn_inputs["mask"].to_torch() > 0
+            adv = d.loss_fn_inputs["advantages"].to_torch()
+            act += int(mask.sum())
+            zero += int((adv[mask] == 0).sum())
+        g = m.get("group_info") or {}
+        mem = [{"exp": x["exp"], **{k: (x.get("_info") or {}).get(k) for k in ("segments", "rows", "dropped", "calls")},
+                "reward": (x.get("outcome") or {}).get("reward"), "finished_at": (x.get("outcome") or {}).get("finished_at"),
+                **{k: (x.get("group") or {}).get(k) for k in ("wave", "slot", "visit")}} for x in m["members"]]
+        rec = {"at": time.time(), "group": m.get("group"), "task": m.get("task"), "kind": "group",
+               "policy_version": self.version, "claim_rtt_s": m.get("_claim_rtt"), "claim_batch": m.get("_claim_batch"),
+               "taken_at": m.get("taken_at"), "members": mem, "group_size": g.get("size"),
+               "group_kept": g.get("kept"), "group_fill_s": g.get("fill_s"), "group_reason": g.get("reason"),
+               "group_start_spread_s": g.get("start_spread_s"),
+               "group_stragglers": sum(1 for x in g.get("members") or [] if x.get("state") in ("straggler", "cancelled")),
+               "rows_out": len(list(out or [])), "action_tokens": act, "zero_adv_tokens": zero,
+               "verdict": getattr(out, "verdict", None)}
+        try:
+            if self._pipeline_log is None and self.log_path:
+                Path(self.log_path).mkdir(parents=True, exist_ok=True)
+                self._pipeline_log = open(Path(self.log_path) / "experience_pipeline.jsonl", "a")
+            if self._pipeline_log is not None:
+                self._pipeline_log.write(json.dumps(rec) + "\n")
+                self._pipeline_log.flush()
+        except OSError as e:
+            logger.warning("experience: pipeline log: %s", e)
+        try:
+            st = {"experience/group/members": float(len(mem))}
+            if g.get("fill_s") is not None:
+                st["experience/group/fill_s"] = float(g["fill_s"])
+            if g.get("kept") is not None:
+                st["experience/group/size_at_close"] = float(g["kept"])
+            if g.get("start_spread_s") is not None:
+                st["experience/group/start_spread_s"] = float(g["start_spread_s"])
+            st["experience/group/stragglers"] = float(rec["group_stragglers"])
+            if act:
+                st["experience/zero_adv_token_frac"] = zero / act
+            self._group_stats().scalar(**st)
+        except Exception:  # noqa: BLE001 - outside a group (tests)
+            pass
 
     def close(self) -> None:
         self._stop.set()

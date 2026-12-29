@@ -107,6 +107,33 @@ class ExperienceClient:
         params = {k: v for k, v in (("consumer", consumer), ("as_of", as_of)) if v is not None}
         return self._call("GET", f"/v1/runs/{self.run}/peers/{exp}", params=params)
 
+    # ---- task groups ---------------------------------------------------------------------------------------------
+    def register_group(self, grp: str, task: str, size: int | None = None, opened_at: float | None = None,
+                       meta: dict | None = None) -> dict:
+        return self._call("POST", f"/v1/runs/{self.run}/groups",
+                          json={"grp": grp, "task": task, "size": size, "opened_at": opened_at, "meta": meta})
+
+    def add_member(self, grp: str, exp: str, wave=None, slot=None, visit=None, launched_at=None,
+                   state: str = "running") -> dict:
+        return self._call("POST", f"/v1/runs/{self.run}/groups/{grp}/members",
+                          json={"exp": exp, "wave": wave, "slot": slot, "visit": visit, "launched_at": launched_at,
+                                "state": state})
+
+    def member_ended(self, exp: str, at: float | None = None, exit_code: int | None = None) -> dict:
+        return self._call("POST", f"/v1/runs/{self.run}/members/{exp}/ended", json={"at": at, "exit": exit_code})
+
+    def member_cancelled(self, exp: str, at: float | None = None) -> dict:
+        return self._call("POST", f"/v1/runs/{self.run}/members/{exp}/cancelled", json={"at": at})
+
+    def group_actions(self) -> dict:
+        return self._call("GET", f"/v1/runs/{self.run}/group_actions")
+
+    def group(self, grp: str) -> dict:
+        return self._call("GET", f"/v1/runs/{self.run}/groups/{grp}")
+
+    def groups(self, task: str | None = None) -> list[dict]:
+        return self._call("GET", f"/v1/runs/{self.run}/groups", params={"task": task} if task else {})
+
     def lessons(self, lid: str) -> dict:
         return self._call("GET", f"/v1/lessons/{lid}", params={"run": self.run})
 
@@ -180,6 +207,29 @@ class LocalClient:
 
     def peers(self, exp: str, consumer: str | None = None, as_of: float | None = None) -> dict:
         return self.store.peers(self.run, exp, consumer, as_of)
+
+    def register_group(self, grp: str, task: str, size: int | None = None, opened_at: float | None = None,
+                       meta: dict | None = None) -> dict:
+        return self.store.register_group(self.run, grp, task, size, opened_at, meta)
+
+    def add_member(self, grp: str, exp: str, wave=None, slot=None, visit=None, launched_at=None,
+                   state: str = "running") -> dict:
+        return self.store.add_member(self.run, grp, exp, wave, slot, visit, launched_at, state)
+
+    def member_ended(self, exp: str, at: float | None = None, exit_code: int | None = None) -> dict:
+        return self.store.member_ended(self.run, exp, at, exit_code)
+
+    def member_cancelled(self, exp: str, at: float | None = None) -> dict:
+        return self.store.member_cancelled(self.run, exp, at)
+
+    def group_actions(self, now: float | None = None) -> dict:
+        return self.store.group_actions(self.run, now)
+
+    def group(self, grp: str) -> dict:
+        return self.store.group_view(self.run, grp)
+
+    def groups(self, task: str | None = None) -> list[dict]:
+        return self.store.groups(self.run, task)
 
     def lessons(self, lid: str) -> dict:
         return self.store.get_lessons(lid)

@@ -20,6 +20,10 @@ frontier bonus), the peer baseline, the frontier -- lives in the estimator. A so
         reward of the candidate's record}, nominee}; None if not creditable (skipped by the runner, no grades, ...).
     credited(experiment_id) -> bool
         whether this consumer already credited it (the credit log).
+    group(group_id) -> dict | None  (optional; task groups)
+        the group's facts: {grp, task, size, opened_at, closed_at, state, members: [{exp, wave, slot, visit, state
+        (running | ended | skipped | straggler | cancelled), kind, status (outcome), finished_at, launched_at}]}; a
+        straggler is never a peer, so peers() leaves stragglers out too.
     credit_log(record)  (optional)
         the estimator's audit record of each credited group.
 
@@ -192,7 +196,9 @@ class ServicePeerSource:
         got = self._tasks.get(task)
         if got is None or (self._clock is not None and got[1] != now) or \
                 (self._clock is None and time.time() - got[0] >= self.refresh_s):
-            exps = sorted(self.client.experiences(task=task, kind="experiment", status="scored", facts=True),
+            exps = sorted((v for v in self.client.experiences(task=task, kind="experiment", status="scored",
+                                                              facts=True)
+                           if (v.get("group") or {}).get("state") not in ("straggler", "cancelled")),
                           key=lambda v: v["exp"])
             got = self._tasks[task] = (time.time(), now if self._clock is not None else None, exps)
         return now, got[2]
@@ -237,6 +243,12 @@ class ServicePeerSource:
 
     def credited(self, experiment_id: str) -> bool:
         return bool(self.client.credited(self.consumer, experiment_id))
+
+    def group(self, group_id: str) -> dict | None:
+        try:
+            return self.client.group(group_id)
+        except Exception:
+            return None
 
     def credit_log(self, record: dict) -> None:
         try:

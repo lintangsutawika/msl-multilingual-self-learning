@@ -241,7 +241,7 @@ def engine_env(L: C.Launch, st: State) -> dict:
         rc = RC.load(st.resolved_config)
         t = rc["trainer"]
         env.update(KL_COEF=str(t["kl_coef"]), LR=str(t["lr"]), NUM_ROLLOUT=str(t["steps"]),
-                   GLOBAL_BATCH_SIZE=str(t["batch_experiences"]), ROLLOUT_BATCH_SIZE=str(t["batch_experiences"]), ALGORITHM_GATE="1",
+                   GLOBAL_BATCH_SIZE=str(t["batch_groups"]), ROLLOUT_BATCH_SIZE=str(t["batch_groups"]), ALGORITHM_GATE="1",
                    FRONTEND_CMD=f"{L.trainer_py} -m src.experience.frontend --run-dir $TRAINER_DIR/backend "
                                 f"--config {st.resolved_config}")
     return env
@@ -374,7 +374,6 @@ def client_env(L: C.Launch, st: State, run: str, exp: dict) -> dict:
     env = {**L.env,
            "DISPATCH_AGENT_KIND": L.agent_kind, "CAPTURE": str(L.capture), "DISPATCH_EXCLUDE": L.exclude,
            "SANDBOX": "hpcsb", "DISPATCH_LAB": "1", "LAB_K": g("LAB_K", "4"), "LAB_M": g("LAB_M", "4"),
-           "LAB_EXP_MAX_ITER": g("LAB_EXP_MAX_ITER", "200"), "LAB_EXP_MAX_SECONDS": g("LAB_EXP_MAX_SECONDS", "3600"),
            "LAB_MEMORY_MB": g("LAB_MEMORY_MB", "65536"), "LAB_DIRECTIONS": L.directions, "RUN_NAME": run,
            "DISPATCH_STOP_AFTER_VALIDATES": "0", "DISPATCH_TASKS": g("DISPATCH_TASKS", "all"),
            "DISPATCH_TASKS_DIR": L.tasks, "SCORE_KEYS_DIR": L.tasks, "DISPATCH_SHUFFLE": "1",
@@ -384,6 +383,12 @@ def client_env(L: C.Launch, st: State, run: str, exp: dict) -> dict:
            "DISPATCH_ROUNDS": "0", "DISPATCH_MAX_CONCURRENT": g("ROUNDS_IN_FLIGHT", "8"),
            "DISPATCH_LAUNCH_BATCH": g("DISPATCH_LAUNCH_BATCH", "16"), "CONDENSER_MAX_EVENTS": "120",
            "MAX_GEN_TOKENS": "16384", "TERMINAL_MAX_TIMEOUT": g("TERMINAL_MAX_TIMEOUT", "600"), "POOL_SPEC": L.pool_spec}
+    # The training lab: lab format v2 deep by default (LAB_PRESET; docs/labsel/LAB_V2.md §3): its parallel experiments
+    # (a visit's K), experiment budget (150 min / 500 steps) unless set; threads default to the sandbox's CPUs (the
+    # preset's 20 / K is the Lite GPU sandbox's).
+    from src.experience import runconfig as RC
+
+    env.update(RC.lab_settings({**L.env, "LAB_THREADS": g("LAB_THREADS", g("LAB_CPUS", ""))}))
     for k, v in (("HPCSB_FLEET_SPEC", L.fleet_spec), ("HPCSB_FLEET_SPEC_GPU", L.fleet_spec_gpu)):
         if v:
             env[k] = v
@@ -397,6 +402,8 @@ def client_env(L: C.Launch, st: State, run: str, exp: dict) -> dict:
     if exp:
         env.update(DISPATCH_EXPERIENCE_URL=exp["url"], DISPATCH_EXPERIENCE_RUN=exp["run"],
                    DISPATCH_EXPERIENCE_TOKEN_FILE=exp["token_file"], DISPATCH_EXPERIENCE_LAB_ENV=exp["lab_env"])
+        if st.resolved_config:   # task groups (dispatch.group_size) from the config
+            env.update(RC.dispatch_env(RC.load(st.resolved_config), L.env))
     return env
 
 

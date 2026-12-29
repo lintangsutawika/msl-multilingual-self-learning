@@ -118,21 +118,62 @@ def test_default_labsel_config_is_c4_arm_b_at_labsel_length():
     assert RC.lab_options(lab) == env_options(LABSEL_ENV) == RC.lab_options(c4)
     assert RC.estimator_ref(lab) == "src.lab_credit.estimator:LabCreditEstimator"
     t = lab["trainer"]
-    assert (t["steps"], t["batch_experiences"], t["kl_coef"], t["max_staleness"]) == (100, 35, 0.01, 6)
+    assert (t["steps"], t["batch_groups"], t["kl_coef"], t["max_staleness"]) == (100, 32, 0.01, 6)
+    assert lab["dispatch"]["group_size"] == 4 and c4["dispatch"]["group_size"] == 1 and c4["trainer"]["batch_groups"] == 49
     assert (t["loss_norm"], t["version_shift"], t["max_tokens"]) == ("experiment", -1, 131072)
     o = lab["credit"]["options"]
     assert (o["alpha"], o["frontier_ref"], o["frontier_k"], o["normalize"], o["reward_split"], o["selector"]) == \
         (0.5, "topk", 5, True, "val", True)
-    assert {k: v for k, v in lab["trainer"].items() if k not in ("steps", "wandb_name", "batch_experiences")} == \
-        {k: v for k, v in c4["trainer"].items() if k not in ("steps", "wandb_name", "batch_experiences")}
+    assert {k: v for k, v in lab["trainer"].items() if k not in ("steps", "wandb_name", "batch_groups")} == \
+        {k: v for k, v in c4["trainer"].items() if k not in ("steps", "wandb_name", "batch_groups")}
     assert lab["experience"] == c4["experience"]
     text = (REPO / "configs/runs/labsel1.yaml").read_text()
-    assert "OPEN DECISION" not in text and "batch_experiences: 35" in text
+    assert "OPEN DECISION" not in text and "batch_groups: 32" in text and "batch_experiences" not in \
+        text.split("dispatch:")[1]
 
 
 def test_default_smoke_config_is_e2():
+    """The smoke keeps E2's credit and trainer settings, with small task groups (G = 2, B = 4, m = 1)."""
     sm = RC.load(REPO / "configs/runs/labsel-smoke.yaml")
     e2 = RC.load(REPO / "configs/runs/e2-labsel-smoke.yaml")
-    assert sm["name"] == "labsel-smoke" and sm["trainer"]["steps"] == 3 and sm["trainer"]["batch_experiences"] == 8
-    strip = lambda c: {**c, "name": None, "trainer": {**c["trainer"], "wandb_name": None}}  # noqa: E731
+    assert sm["name"] == "labsel-smoke" and sm["trainer"]["steps"] == 3
+    assert (sm["dispatch"]["group_size"], sm["trainer"]["batch_groups"], sm["experience"]["ready"]["group_min_finished"]) \
+        == (2, 4, 1)
+    assert (e2["dispatch"]["group_size"], e2["trainer"]["batch_groups"]) == (1, 8)
+    strip = lambda c: {**c, "name": None, "dispatch": None, "experience": {**c["experience"], "ready": None},  # noqa: E731
+                       "trainer": {**c["trainer"], "wandb_name": None, "batch_groups": None}}
     assert strip(sm) == strip(e2)
+    for name in ("labsel-35b.yaml", "labsel-35b-smoke.yaml"):
+        c = RC.load(REPO / "configs/runs" / name)
+        assert (c["dispatch"]["group_size"], c["trainer"]["batch_groups"]) == ((4, 32) if "smoke" not in name else (2, 4))
+
+
+def test_group_keys_defaults_and_deprecation(tmp_path):
+    """dispatch.group_size / trainer.batch_groups / ready.group_* (defaults 4 / 32 / 3, 1800 s, 10800 s); the old
+    trainer.batch_experiences: N reads as G = 1, B = N with a warning; both at once are refused."""
+    f = tmp_path / "c.yaml"
+    f.write_text("name: x\n")
+    c = RC.load(f)
+    assert (c["dispatch"]["group_size"], c["trainer"]["batch_groups"]) == (4, 32)
+    assert RC.group_options(c) == {"size": 4, "min_finished": 3, "straggler_grace_s": 1800.0, "max_s": 10800.0}
+    assert RC.service_run_config(c)["group_options"] == RC.group_options(c)
+    assert RC.min_ready(c) == 32 and RC.visit_parallel(c, {}) == 2 and RC.visits_per_group(c, {}) == 2
+    assert RC.visit_parallel(c, {"LAB_PRESET": "wide"}) == 4 and RC.visits_per_group(c, {"LAB_PARALLEL": "3"}) == 2
+    assert RC.dispatch_env(c, {}) == {"DISPATCH_GROUP_SIZE": "4"}
+    lab = RC.lab_settings({"LAB_CPUS": "2", "LAB_THREADS": "2"})   # training: lab v2 deep unless LAB_PRESET says
+    assert (lab["LAB_PRESET"], lab["LAB_PARALLEL"], lab["LAB_EXP_MAX_SECONDS"], lab["LAB_EXP_MAX_ITER"],
+            lab["LAB_THREADS"]) == ("deep", "2", "9000", "500", "2")
+    assert RC.lab_settings({"LAB_EXP_MAX_SECONDS": "600"})["LAB_EXP_MAX_SECONDS"] == "600"   # explicit wins
+    f.write_text("name: x\ntrainer: {batch_experiences: 35}\n")
+    with pytest.warns(DeprecationWarning, match="batch_experiences"):
+        c = RC.load(f)
+    assert (c["dispatch"]["group_size"], c["trainer"]["batch_groups"], c["trainer"]["batch_experiences"]) == (1, 35, None)
+    assert RC.group_options(c) == {} and "group_options" not in RC.service_run_config(c)   # G = 1: today's service run
+    f.write_text("name: x\ndispatch: {group_size: 4}\ntrainer: {batch_experiences: 35}\n")
+    with pytest.raises(RC.RunConfigError, match="batch_experiences"):
+        RC.load(f)
+    for bad in ("dispatch: {group_size: 0}", "dispatch: {waves_per_visit: 2}", "experience: {ready: {group_min_finished: 5}}",
+                "trainer: {batch_groups: 0}", "dispatch: {group_size: 2}\nexperience: {ready: {group_max_s: 0}}"):
+        f.write_text(f"name: x\n{bad}\n")
+        with pytest.raises(RC.RunConfigError):
+            RC.load(f)

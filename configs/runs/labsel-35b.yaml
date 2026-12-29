@@ -24,9 +24,11 @@ credit:
     score_keys_dir: /groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward/tasks
     tasks_dir: /groups/gai51740/aci18914wh/msl/data/mle-dojo-harbor-tasks-v2-nokaggle-accum-reward/tasks
     directions_file: /groups/gai51740/aci18914wh/msl/base/metric_directions_dojo_v2.json
+dispatch:
+  group_size: 4          # task groups: 2 deep visits x 2 (docs/agents/EXPERIENCE_AND_CREDIT.md §0)
 trainer:
   steps: 20
-  batch_experiences: 35
+  batch_groups: 32       # B groups per step = 128 episodes
   lr: 1.0e-05
   kl_coef: 0.0
   max_staleness: 6
@@ -37,4 +39,5 @@ trainer:
 experience:
   prefetch: 4
   kinds: [experiment, selector]
-  ready: {min_peers: 2, window: 6, peer_timeout: 10800.0}
+  ready: {min_peers: 2, window: 6, peer_timeout: 10800.0, group_min_finished: 3, straggler_grace_s: 1800.0,
+          group_max_s: 10800.0}

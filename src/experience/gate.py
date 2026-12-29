@@ -88,7 +88,7 @@ def wait_ready(client, run_dir: Path, consumer: str, policy_version: int, thresh
     while True:
         n = client.ready_count(consumer, policy_version)
         if n != last:
-            log(f"[gate] {n}/{threshold} ready experiences")
+            log(f"[gate] {n}/{threshold} ready (task groups, or experiences without groups)")
             last = n
         write_status(run_dir, "waiting" if n < threshold else "training", ready=n, threshold=threshold,
                      policy_version=policy_version)
