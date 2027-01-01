@@ -37,12 +37,19 @@ SPLIT_DIFFICULTY = {"low": "low", "medium": "medium", "high": "high"}
 DEFAULT_OUTPUT = Path("harbor_tasks")
 
 
+def splits_dir() -> Path:
+    """MLE-bench's experiments/splits dir; a pip-installed mlebench (the prepare env) lacks it, so a copy of its
+    low/medium/high.txt ships here (without it every competition would be filed under "low")."""
+    d = registry.get_splits_dir()
+    return d if (d / "high.txt").exists() else Path(__file__).resolve().parent / "splits"
+
+
 def _load_splits() -> dict[str, list[str]]:
     """Load competition ids per split from the mlebench experiments/splits dir."""
-    splits_dir = registry.get_splits_dir()
+    splits_dir_ = splits_dir()
     out: dict[str, list[str]] = {}
     for name in SPLIT_DIFFICULTY:
-        p = splits_dir / f"{name}.txt"
+        p = splits_dir_ / f"{name}.txt"
         if p.exists():
             out[name] = [ln.strip() for ln in p.read_text().splitlines() if ln.strip()]
     return out
@@ -77,11 +84,14 @@ def main() -> None:
                     help="download + prepare missing competition data first (needs Kaggle credentials)")
     ap.add_argument("--output", default=str(DEFAULT_OUTPUT),
                     help="output dir (default harbor_tasks); written under mlebench-<split>/ subdirs")
+    ap.add_argument("--mount-data", action="store_true",
+                    help="Babel / Singularity: don't copy the data into the task; the public data is bind-mounted "
+                         "read-only at run time (run_babel.sh) and the test answers go to tests/")
     args = ap.parse_args()
 
     output = Path(args.output)
     targets = _resolve_targets(args)
-    made, failed = generate_all(targets, output, prepare_data=args.prepare)
+    made, failed = generate_all(targets, output, prepare_data=args.prepare, mount_data=args.mount_data)
 
     for cid, diff, d in made:
         print(f"generated {diff:6s} {cid} -> {d}")
